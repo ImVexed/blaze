@@ -14,11 +14,14 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-anyhow.workspace = true
-cargo-util-schemas = "=0.14.3"
-glob = "0.3.3"
-pathdiff = "0.2.3"
-toml_edit = { version = "=0.25.12", default-features = false, features = ["display", "parse"] }
+blaze-own.workspace = true
+blaze-data.workspace = true
+blaze-toml.workspace = true
+blaze-manifest.workspace = true
+# The blaze editions and their spellings (`edition = "blaze-2026.11"`).
+edition.workspace = true
+blaze-glob.workspace = true
+pathdiff.workspace = true
 
 [lints]
 workspace = true

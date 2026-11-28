@@ -40,31 +40,7 @@ impl NamedTempFile {
 impl Drop for NamedTempFile {
     fn drop(&mut self) {
         if self.delete_on_drop && std::fs::remove_file(&self.path).is_err() {
-            tracing::info!("cannot remove temporary file {}", self.path.display());
-        }
-    }
-}
-
-pub struct NamedTempDir {
-    path: PathBuf,
-}
-
-impl NamedTempDir {
-    pub fn new(prefix: &str) -> io::Result<NamedTempDir> {
-        general_imp::create(prefix, |_options, path| std::fs::create_dir(path))
-            .map(|((), path)| NamedTempDir { path })
-    }
-
-    #[inline]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for NamedTempDir {
-    fn drop(&mut self) {
-        if std::fs::remove_dir_all(&self.path).is_err() {
-            tracing::info!("cannot remove temporary directory {}", self.path.display());
+            blaze_trace::info!(target: "blaze", "cannot remove temporary file {}", self.path.display());
         }
     }
 }
@@ -83,7 +59,9 @@ mod general_imp {
         prefix: &str,
         mut create: impl FnMut(OpenOptions, &Path) -> io::Result<T>,
     ) -> io::Result<(T, PathBuf)> {
-        let temp_dir = std::env::temp_dir().canonicalize()?;
+        // A temporary file goes next to the system's temporary directory; a directory is
+        // `blaze_core::temp::TempDir` (rule `blaze::tmp_path`).
+        let temp_dir = blaze_core::temp::base().canonicalize()?;
         let pid = std::process::id();
         loop {
             let path = temp_dir.join(format!(
@@ -143,6 +121,8 @@ mod imp {
             // Unlinking the file will *not* remove it per the POSIX specification since it is open.
             // We cannot use `std::fs::remove_file()`, since, while currently using `unlink()`, it does
             // not guarantee it will use it.
+            // SAFETY: `original_path` is a `CString`, so the pointer is to a NUL-terminated string
+            // that lives until the end of this block; `unlink` only reads it.
             if unsafe { libc::unlink(original_path.as_ptr()) } == 0 {
                 path = path_after_unlink(file.as_raw_fd());
                 delete_on_drop = false;

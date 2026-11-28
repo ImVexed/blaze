@@ -2,7 +2,7 @@ use crate::grammar::attributes::OUTER_ATTR_FIRST;
 
 use super::*;
 
-pub(super) fn opt_generic_param_list(p: &mut Parser<'_>) {
+pub(super) fn opt_generic_param_list<S: Sink>(p: &mut Parser<'_, S>) {
     if p.at(T![<]) {
         generic_param_list(p);
     }
@@ -13,7 +13,7 @@ pub(super) fn opt_generic_param_list(p: &mut Parser<'_>) {
 
 // test_err generic_param_list_recover
 // fn f<T: Clone,, U:, V>() {}
-pub(super) fn generic_param_list(p: &mut Parser<'_>) {
+pub(super) fn generic_param_list<S: Sink>(p: &mut Parser<'_, S>) {
     assert!(p.at(T![<]));
     let m = p.start();
     delimited(
@@ -37,7 +37,7 @@ pub(super) fn generic_param_list(p: &mut Parser<'_>) {
 
 const GENERIC_PARAM_FIRST: TokenSet = TokenSet::new(&[IDENT, LIFETIME_IDENT, T![const]]);
 
-fn generic_param(p: &mut Parser<'_>, m: Marker) -> bool {
+fn generic_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> bool {
     match p.current() {
         LIFETIME_IDENT => lifetime_param(p, m),
         IDENT => type_param(p, m),
@@ -53,7 +53,7 @@ fn generic_param(p: &mut Parser<'_>, m: Marker) -> bool {
 
 // test lifetime_param
 // fn f<'a: 'b>() {}
-fn lifetime_param(p: &mut Parser<'_>, m: Marker) {
+fn lifetime_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     assert!(p.at(LIFETIME_IDENT));
     lifetime(p);
     if p.eat(T![:]) {
@@ -64,7 +64,7 @@ fn lifetime_param(p: &mut Parser<'_>, m: Marker) {
 
 // test type_param
 // fn f<T: Clone>() {}
-fn type_param(p: &mut Parser<'_>, m: Marker) {
+fn type_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     assert!(p.at(IDENT));
     name(p);
     if p.at(T![:]) {
@@ -81,7 +81,7 @@ fn type_param(p: &mut Parser<'_>, m: Marker) {
 
 // test const_param
 // struct S<const N: u32>;
-fn const_param(p: &mut Parser<'_>, m: Marker) {
+fn const_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     p.bump(T![const]);
     name(p);
     if p.at(T![:]) {
@@ -105,7 +105,7 @@ fn const_param(p: &mut Parser<'_>, m: Marker) {
     m.complete(p, CONST_PARAM);
 }
 
-fn lifetime_bounds(p: &mut Parser<'_>) {
+fn lifetime_bounds<S: Sink>(p: &mut Parser<'_, S>) {
     let marker = p.start();
     while {
         if !matches!(p.current(), LIFETIME_IDENT | T![>] | T![,]) {
@@ -123,17 +123,17 @@ fn lifetime_bounds(p: &mut Parser<'_>) {
 
 // test type_param_bounds
 // struct S<T: 'a + ?Sized + (Copy) + [const] Drop>;
-pub(super) fn bounds(p: &mut Parser<'_>) {
+pub(super) fn bounds<S: Sink>(p: &mut Parser<'_, S>) {
     p.expect(T![:]);
     bounds_without_colon(p);
 }
 
-pub(super) fn bounds_without_colon(p: &mut Parser<'_>) {
+pub(super) fn bounds_without_colon<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
     bounds_without_colon_m(p, m);
 }
 
-pub(super) fn bounds_without_colon_m(p: &mut Parser<'_>, marker: Marker) -> CompletedMarker {
+pub(super) fn bounds_without_colon_m<S: Sink>(p: &mut Parser<'_, S>, marker: Marker) -> CompletedMarker {
     while type_bound(p) {
         if !p.eat(T![+]) {
             break;
@@ -142,7 +142,7 @@ pub(super) fn bounds_without_colon_m(p: &mut Parser<'_>, marker: Marker) -> Comp
     marker.complete(p, TYPE_BOUND_LIST)
 }
 
-fn type_bound(p: &mut Parser<'_>) -> bool {
+fn type_bound<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     let m = p.start();
     let has_paren = p.eat(T!['(']);
     match p.current() {
@@ -197,25 +197,49 @@ fn type_bound(p: &mut Parser<'_>) -> bool {
     true
 }
 
-fn path_type_bound(p: &mut Parser<'_>) -> Result<(), ()> {
-    if p.eat(T![~]) {
+/// rustc's `parse_trait_bound_modifiers` and the path after them. The modifiers' names are
+/// rustc's `as_str`, for its `PolarityAndModifiers` error.
+fn path_type_bound<S: Sink>(p: &mut Parser<'_, S>) -> Result<(), ()> {
+    let constness = if p.eat(T![~]) {
         p.expect(T![const]);
+        "[const]"
     } else if p.eat(T!['[']) {
         // test maybe_const_trait_bound
         // const fn foo(_: impl [const] Trait) {}
         p.expect(T![const]);
         p.expect(T![']']);
-    } else {
+        "[const]"
+    } else if p.eat(T![const]) {
         // test const_trait_bound
         // const fn foo(_: impl const Trait) {}
-        p.eat(T![const]);
-    }
+        "const"
+    } else {
+        ""
+    };
     // test async_trait_bound
     // fn async_foo(_: impl async Fn(&i32)) {}
-    p.eat(T![async]);
+    let asyncness = if p.eat(T![async]) { "async" } else { "" };
     // test question_for_type_trait_bound
     // fn f<T>() where T: for<> ?Sized {}
-    p.eat(T![?]);
+
+    // test negative_trait_bound
+    // fn f<T: !Copy>() where T: ?Sized + !Send {}
+    let polarity = if p.eat(T![?]) {
+        "?"
+    } else if p.eat(T![!]) {
+        "!"
+    } else {
+        ""
+    };
+    // test_err polarity_and_modifiers_trait_bound
+    // fn f<T: const ?Sized, U: [const] async !Trait, V: async ?Sized>() {}
+    if !polarity.is_empty() && !(constness.is_empty() && asyncness.is_empty()) {
+        let glue = if !constness.is_empty() && !asyncness.is_empty() { " " } else { "" };
+        // alloc: error path only, rustc's formatted `PolarityAndModifiers` message
+        p.error(format!(
+            "`{constness}{glue}{asyncness}` trait not allowed with `{polarity}` trait polarity modifier"
+        ));
+    }
 
     // test_err invalid_question_for_type_trait_bound
     // fn f<T>() where T: ?for<> Sized {}
@@ -247,7 +271,7 @@ fn path_type_bound(p: &mut Parser<'_>) -> Result<(), ()> {
 //    Iterator::Item: 'a,
 //    <T as Iterator>::Item: 'a
 // {}
-pub(super) fn opt_where_clause(p: &mut Parser<'_>) {
+pub(super) fn opt_where_clause<S: Sink>(p: &mut Parser<'_, S>) {
     if !p.at(T![where]) {
         return;
     }
@@ -271,16 +295,18 @@ pub(super) fn opt_where_clause(p: &mut Parser<'_>) {
 
     m.complete(p, WHERE_CLAUSE);
 
-    fn is_where_predicate(p: &mut Parser<'_>) -> bool {
+    fn is_where_predicate<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         match p.current() {
             LIFETIME_IDENT => true,
             T![impl] => false,
+            // `where const { .. }`; a `const` before anything else starts no predicate.
+            T![const] => p.nth_at(1, T!['{']),
             token => types::TYPE_FIRST.contains(token),
         }
     }
 }
 
-fn where_predicate(p: &mut Parser<'_>) {
+fn where_predicate<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
     match p.current() {
         LIFETIME_IDENT => {
@@ -293,6 +319,14 @@ fn where_predicate(p: &mut Parser<'_>) {
         }
         T![impl] => {
             p.error("expected lifetime or type");
+        }
+        // `where const { COND }` (blaze's `#![feature(blaze_comptime)]`,
+        // docs/v2/plan/design/ownership.md): the predicate is a `const` block, a `bool` over
+        // the generic parameters that holds when it evaluates to `true`. No Rust program has
+        // it: no type starts with `const`, so rustc refuses the token here. Lowering refuses
+        // it without the feature.
+        T![const] if p.nth_at(1, T!['{']) => {
+            expressions::const_block(p);
         }
         _ => {
             if p.at(T![for]) {

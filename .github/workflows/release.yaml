@@ -1,21 +1,25 @@
 name: release
 
-# A tag `v0.YYYYMMDD.N` (a dated version, .github/scripts/train_release.py) builds blaze for
-# Linux (x86_64, aarch64) and macOS (aarch64) and makes a GitHub release of that name: one tarball per target, a `.sha256` per tarball, SHA256SUMS,
-# the standard library's source `library-<digest>.tar.xz` (docs/toolchain.md), and the
-# notes (what CHANGELOG.md's [Unreleased] gained and what was merged since the release before). The release is a prerelease, the canary channel's,
-# until promote.yaml makes it stable (docs/release.md). Every tag (canary.yaml's, train_release.py's)
-# is on a commit of main as it is: no release commits a version to main, whose Cargo.toml stays
-# at `0.0.0`. The build is told which release it is by `BLAZE_RELEASE`, the tag, which only
-# crates/blaze-engine/build.rs reads, so a release changes no other crate and no build of main
-# misses blaze's store after it. The notes are .github/scripts/canary.py notes's. A tag pushed by
-# hand starts it; the trains' and canary.yaml's tags start it by dispatch on the tag, since a tag
-# the workflow's own token makes starts no workflow. A manual run on a branch builds and checks
-# the same archives without releasing, as `0.0.0-dev`.
+# Builds and publishes self-contained v2 `blaze` (`blaze-cli`), `blaze-launcher`, `blaze-fact-shim`,
+# and the pinned v2 toolchain shelf (`crates/blaze-toolchain/PINNED` + source packs) for macOS ARM64
+# and Linux ARM64 using pinned v2 `blaze` (zero cargo, zero rustc).
+# Uploads all release assets + SHA256SUMS + B3SUMS + library archive to Cloudflare R2
+# (`blaze-releases`, served at https://blaze-releases.ix.dev) and GitHub Releases, and updates
+# the `canary` (and optionally `stable`) channel pointers.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v0.*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.20261127.0)"
+        required: true
+        type: string
+      promote_stable:
+        description: "Also promote this release to the stable channel and Latest"
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: release-${{ github.ref }}
@@ -25,186 +29,246 @@ permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_NET_RETRY: 10
+  BLAZE_CORES: all
 
 jobs:
-  notes:
-    name: version and notes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+  prepare:
+    name: prepare release
+    runs-on: [ix, arm64]
+    timeout-minutes: 20
     outputs:
-      version: ${{ steps.notes.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      promote_stable: ${{ steps.meta.outputs.promote_stable }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      # On a tag: its version, and what changed since the release before. On a branch: the
-      # tree's `0.0.0-dev`, and notes that say it is no release.
-      - id: notes
+      - id: meta
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_STABLE: ${{ inputs.promote_stable }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          jq -n --arg tag "$TAG" --arg notes "$RUNNER_TEMP/notes.md" '{tag: $tag, notes: $notes}' > "$RUNNER_TEMP/notes.json"
-          python3 -I .github/scripts/canary.py notes "$RUNNER_TEMP/notes.json"
-      - uses: actions/upload-artifact@v7
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            PROMOTE="true"
+          else
+            TAG="$INPUT_TAG"
+            PROMOTE="${INPUT_STABLE:-true}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          name: notes
-          path: ${{ runner.temp }}/notes.md
-          if-no-files-found: error
-      # library/, which a blaze with no checkout of its commit downloads once and checks
-      # against its digest (crates/blaze-cargo/src/cargo/toolchain/library.rs).
+          version: '0.13.5'
+          checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403
+          enable-cache: false
       - run: |
-          python3 -I harness/library.py archive "{\"out\": \"$RUNNER_TEMP/library\"}"
+          uv run --frozen python harness/library.py archive "{\"out\": \"$RUNNER_TEMP/library\"}"
       - uses: actions/upload-artifact@v7
         with:
           name: library
           path: ${{ runner.temp }}/library/library-*.tar.xz
           if-no-files-found: error
+      - uses: ./.github/actions/script
+        with:
+          job: release
+      - name: Cut pinned v2 toolchain shelf
+        run: |
+          set -euo pipefail
+          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+          shelf="$RUNNER_TEMP/toolchain-shelf"
+          mkdir -p "$shelf" "$RUNNER_TEMP/crate-cache"
+          sources=""
+          if [ -d "$HOME/.blaze/v2/sources" ]; then
+            sources="$HOME/.blaze/v2/sources"
+          fi
+          timeout -k 30 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}"
+          if [ ! -f "$shelf/$pinned" ]; then
+            echo "::error::crates/blaze-toolchain/PINNED ($pinned) does not match toolchain_cut output in $shelf" >&2
+            exit 1
+          fi
+          ls -lh "$shelf/$pinned"
+          du -sh "$shelf"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-shelf
+          path: ${{ runner.temp }}/toolchain-shelf
+          if-no-files-found: error
 
   build:
     name: ${{ matrix.target }}
-    needs: notes
+    needs: prepare
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          # The oldest hosted Ubuntu, so that the binaries ask for an old glibc.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, os: [macos-15] }
+          - { target: aarch64-unknown-linux-gnu, os: [ix, arm64, ix-cpu-64, blaze] }
     env:
-      # `cargo binstall` and install.sh find the archive and its binaries by this name
-      # ([package.metadata.binstall] in crates/blaze-engine/Cargo.toml).
-      NAME: blaze-v${{ needs.notes.outputs.version }}-${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@v7
-      - run: tc=$(cat harness/toolchain) && rustup toolchain install "$tc" --profile minimal && rustup default "$tc"
-      # `blaze --version` names the commit and its date (UTC), as rustc does:
-      # `blaze 0.20261028.9 (fb82b09 2026-10-28)` (crates/blaze-engine/build.rs).
-      - run: |
-          echo "BLAZE_GIT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-          echo "BLAZE_GIT_DATE=$(TZ=UTC0 git show -s --date=format-local:%Y-%m-%d --format=%cd HEAD)" >> "$GITHUB_ENV"
-      # Which release this is, the one place it is said: blaze-engine's build.rs makes it the
-      # version `--version` prints and a pin names, and a release's builds fetch the standard
-      # library from the release's assets (the step `Standard library` below; shipped.rs).
-      - if: github.ref_type == 'tag'
-        run: echo "BLAZE_RELEASE=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
-      # No build cache: release binaries come from a clean build. With the `llvm` feature, so
-      # every user gets the LLVM tiers: build_release.py fetches the LLVM llvm.json pins and
-      # links it in statically, and refuses a binary that loads libLLVM or a C++ runtime. The recipe the flake's build runs too, with the profile tools/pgo/profiles.json pins; a
-      # release refuses a profile trained on other crates (Cargo.lock or the toolchain moved
-      # since the pgo workflow last ran). The blaze it built then builds blaze's
-      # proc-macro server (`--server`), which the archive has beside it: the server that
-      # expands with the proc-macro libraries blaze links, so no user's machine builds it.
-      # PGO is off for now (pgo.yaml runs by hand only): releases ship the plain `dist` build, so a
-      # fix reaches users minutes after release-cut. To turn it back on, `--strict` instead of `--no-pgo`.
-      - run: python3 .github/scripts/build_release.py --target ${{ matrix.target }} --out shipped --no-pgo --server
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-      - name: Archive
-        run: |
-          mkdir "$NAME"
-          cp LICENSE-APACHE LICENSE-MIT README.md CHANGELOG.md "$NAME"
-          cp shipped/* "$NAME"
-          "$NAME/blaze-engine" --version | tee /dev/stderr | sed -n 1p | grep -E "^blaze ${{ needs.notes.outputs.version }} \([0-9a-f]{7}( [0-9]{4}-[0-9]{2}-[0-9]{2})?\)$"
-          # `blaze` runs the one beside it.
-          "$NAME/blaze" --version | grep -F "blaze ${{ needs.notes.outputs.version }} "
-          RUST_ANALYZER_INTERNALS_DO_NOT_USE=1 "$NAME/blaze-proc-macro-srv" --version | grep -F "rust-analyzer-proc-macro-srv "
-          tar czf "$NAME.tar.gz" "$NAME"
-          shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.NAME }}
-          path: ${{ env.NAME }}.tar.gz*
-          if-no-files-found: error
-      # The standard library a build with nothing of rustc's starts from, made by the binary
-      # just archived for the toolchain the README pins, so that no user's first build makes
-      # it. The release's assets are the remote its builds fetch it from: each file of the
-      # remote under its path with `.` for `/`. A release without them builds it on the
-      # user's machine, so this does not hold the release up.
-      - name: Standard library
-        continue-on-error: true
-        run: |
-          shipped/blaze-engine std "$RUNNER_TEMP/std" "$(rustc +"$(cat harness/toolchain)" --print sysroot)"
-          mkdir std-assets
-          cd "$RUNNER_TEMP/std"
-          find manifests packs keys -type f ! -name '*.lock' | while read -r file; do
-            cp "$file" "$GITHUB_WORKSPACE/std-assets/${file//\//.}"
-          done
-      - uses: actions/upload-artifact@v7
-        with:
-          name: std-${{ matrix.target }}
-          path: std-assets/*
-          if-no-files-found: warn
-
-  # blaze's crate and the forks it depends on (`blaze-hir`, `blaze-rustc_abi`, ...) on crates.io, as
-  # its own job so it can be rerun alone: versions already published are skipped. Each crate is
-  # built first; crates.io's limit on new crates is waited out (a first release takes hours).
-  crates:
-    name: crates.io
-    needs: [notes, build]
-    # Off: it would publish 60 permanent `blaze-*` names and `blaze`, both retired (#270);
-    # whether and under which names blaze goes to crates.io is decided after the rename.
-    if: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 340
-    steps:
-      - uses: actions/checkout@v7
-      - run: tc=$(cat harness/toolchain) && rustup toolchain install "$tc" --profile minimal && rustup default "$tc"
-      # crates.io needs the manifests to say the release's version: written into this job's
-      # checkout only, never committed (main's stays `0.0.0`).
-      - run: |
-          python3 -I .github/scripts/canary.py stamp "{\"tag\": \"$GITHUB_REF_NAME\"}"
-      - run: python3 -I .github/scripts/publish_crates.py --publish --max-hours 5
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-
-  publish:
-    name: GitHub release
-    needs: [notes, build]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      actions: write
+      NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
+      BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
+          name: toolchain-shelf
+          path: ${{ runner.temp }}/toolchain-shelf
+      - uses: ./.github/actions/blaze
+      - name: Build release blaze, blaze-launcher, and blaze-fact-shim with blaze
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          run_bounded() {
+            local secs=$1; shift
+            if command -v timeout >/dev/null 2>&1; then
+              timeout -k 30 "$secs" "$@"
+            elif command -v gtimeout >/dev/null 2>&1; then
+              gtimeout -k 30 "$secs" "$@"
+            else
+              "$@"
+            fi
+          }
+          run_bounded 9000 blaze build --release -p blaze-cli --bin blaze -o target/release/blaze
+          run_bounded 1800 blaze build --release -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          run_bounded 1800 blaze build --release -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+      - name: Archive and checksum
+        run: |
+          set -euo pipefail
+          mkdir -p "$NAME"
+          cp LICENSE-APACHE LICENSE-MIT README.md "$NAME/"
+          cp target/release/blaze "$NAME/blaze-${BLAZE_RELEASE}"
+          ln -s "blaze-${BLAZE_RELEASE}" "$NAME/blaze"
+          cp target/release/blaze-launcher "$NAME/blaze-launcher"
+          cp target/release/blaze-fact-shim "$NAME/blaze-fact-shim"
+          chmod 755 "$NAME/blaze-${BLAZE_RELEASE}" "$NAME/blaze-launcher" "$NAME/blaze-fact-shim"
+          cp -R "$RUNNER_TEMP/toolchain-shelf" "$NAME/toolchain"
+          chmod 644 "$NAME/toolchain/"*
+          pinned="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+          [ -f "$NAME/toolchain/$pinned" ] || { echo "::error::bundled toolchain shelf missing pinned manifest $pinned" >&2; exit 1; }
+          "$NAME/blaze" --version
+          "$NAME/blaze" toolchain
+          if ! command -v xz >/dev/null 2>&1; then
+            if command -v brew >/dev/null 2>&1; then
+              brew install xz
+            else
+              sudo apt-get update && sudo apt-get install -y xz-utils
+            fi
+          fi
+          tar cf - "$NAME" | xz -9e -T0 > "$NAME.tar.xz"
+          tar czf "$NAME.tar.gz" "$NAME"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
+            sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          else
+            shasum -a 256 "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
+            shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          fi
+          ls -lh "$NAME.tar.xz" "$NAME.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            ${{ env.NAME }}.tar.xz*
+            ${{ env.NAME }}.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    name: publish release and channels
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PROMOTE_STABLE: ${{ needs.prepare.outputs.promote_stable }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: blaze-*
           path: out
           merge-multiple: true
-      - name: Checksums
-        working-directory: out
-        run: sha256sum blaze-*.tar.gz | tee SHA256SUMS
-      - name: Release
+      - uses: actions/download-artifact@v8
+        with:
+          name: library
+          path: out
+      - name: Generate SHA256SUMS and B3SUMS
+        run: |
+          uv run --frozen python - <<'EOF'
+          import hashlib, pathlib, blake3
+          out = pathlib.Path("out")
+          archives = sorted(
+              p for p in out.iterdir()
+              if p.is_file() and p.name.startswith("blaze-") and (p.name.endswith(".tar.gz") or p.name.endswith(".tar.xz"))
+          )
+          sha_lines = []
+          b3_lines = []
+          for p in archives:
+              data = p.read_bytes()
+              sha_lines.append(f"{hashlib.sha256(data).hexdigest()}  {p.name}\n")
+              b3_lines.append(f"{blake3.blake3(data).hexdigest()}  {p.name}\n")
+          (out / "SHA256SUMS").write_text("".join(sha_lines))
+          (out / "B3SUMS").write_text("".join(b3_lines))
+          EOF
+          cat out/SHA256SUMS
+          cat out/B3SUMS
+      - name: Upload release assets to R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python3 -I .github/scripts/r2.py "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true, \"s3\": true}"
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          # GitHub refuses a release body over 125,000 characters; the full section stays in CHANGELOG.md.
-          python3 - <<'EOF'
-          import os
-          p = "out/notes.md"; text = open(p).read(); cap = 120_000
-          if len(text) > cap:
-              url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_REF_NAME']}/CHANGELOG.md"
-              text = text[: text.rfind("\n", 0, cap)] + f"\n\n... The full notes are in [CHANGELOG.md]({url}).\n"
-              open(p, "w").write(text)
-          EOF
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "blaze $GITHUB_REF_NAME" --notes-file out/notes.md \
-            out/blaze-*.tar.gz out/blaze-*.tar.gz.sha256 out/SHA256SUMS out/library-*.tar.xz \
-            out/manifests.* out/packs.* out/keys.*
-      # A canary: the canary pointer names it (what a workspace pinned to canary reads), and
-      # promote.yaml tests the archives just published and makes this same release stable when
-      # they pass (docs/release.md). By dispatch, since a release this token publishes starts no
-      # `release:` workflow.
-      - name: Promotion
+          ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/blaze-*.tar.gz out/blaze-*.tar.gz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
+          NOTES="Blaze $TAG — native zero-Wasm proc-macro & hermetic build-script pipeline, Sota AArch64 backend (memory, spilling, scalar FP), ThinArc/ThinVec, Rust Lean 4 kernel checker, and blaze-lint jank rules."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
+            if [ "$PROMOTE_STABLE" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+            fi
+          else
+            FLAGS=(--title "blaze $TAG" --notes "$NOTES")
+            if [ "$PROMOTE_STABLE" = "true" ]; then
+              FLAGS+=(--latest)
+            else
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
+          fi
+      - name: Update stable and canary channel pointers
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -I .github/scripts/promote.py pointer "{\"channel\": \"canary\", \"tag\": \"$GITHUB_REF_NAME\"}"
-          gh workflow run promote.yaml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$GITHUB_REF_NAME"
+          mkdir -p channels
+          printf '%s\n' "$VERSION" > channels/canary
+          if [ "$PROMOTE_STABLE" = "true" ]; then
+            printf '%s\n' "$VERSION" > channels/stable
+          else
+            curl -fsSL https://blaze-releases.ix.dev/channels/stable > channels/stable
+          fi
+          gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
+      - name: Upload channel pointers to R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels", "run": true, "s3": true}'

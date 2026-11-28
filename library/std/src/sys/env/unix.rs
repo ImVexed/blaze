@@ -68,9 +68,65 @@ pub fn env_read_lock() -> impl Drop {
     ENV_LOCK.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// blaze: tells blaze's sandbox, when its interposer is loaded, that the environment is about to
+/// be read whole, so a traced run is keyed by all of it (`__blaze_environ_walked`, which only
+/// blaze's interposers define). Resolved at run time; where nothing defines it, nothing is called
+/// and the program does what it does without it.
+pub fn walked() {
+    cfg_select! {
+        all(target_os = "linux", target_env = "gnu") => {
+            crate::sys::weak::dlsym! { fn __blaze_environ_walked() -> (); }
+            if let Some(walked) = __blaze_environ_walked.get() {
+                // SAFETY: blaze's interposers define it as `void __blaze_environ_walked(void)`,
+                // which takes nothing and touches no memory of the caller's.
+                unsafe { walked() }
+            }
+        }
+        any(target_vendor = "apple", target_os = "linux", target_os = "android") => {
+            crate::sys::weak::weak! { fn __blaze_environ_walked() -> (); }
+            if let Some(walked) = __blaze_environ_walked.get() {
+                // SAFETY: as above, the interposer's `void __blaze_environ_walked(void)`.
+                unsafe { walked() }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// blaze: makes the entry of `environ` that starts with `name_eq` (a name and its `=`) be
+/// `entry`, a nul-terminated string that outlives the process's use of its environment.
+/// Whether there was one. Only `sys::provider::spawning` calls it, under a given provider, to
+/// hand each child its own seed (docs/v2/plan/design/end-state.md, D177); the array is the
+/// process's own, and std's readers hold `ENV_LOCK`.
+pub fn replace_entry(name_eq: &[u8], entry: *const c_char) -> bool {
+    let _guard = ENV_LOCK.write().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: `environ` is an array of pointers to nul-terminated strings ended by a null
+    // pointer, in memory the process may write (its stack, or the C library's heap), and the
+    // write lock keeps std's readers and writers away while one slot is replaced.
+    unsafe {
+        let environ_ptr = environ();
+        if environ_ptr.is_null() {
+            return false;
+        }
+        let mut slot = (*environ_ptr).cast_mut();
+        if slot.is_null() {
+            return false;
+        }
+        while !(*slot).is_null() {
+            if CStr::from_ptr(*slot).to_bytes().starts_with(name_eq) {
+                *slot = entry;
+                return true;
+            }
+            slot = slot.add(1);
+        }
+    }
+    false
+}
+
 /// Returns a vector of (variable, value) byte-vector pairs for all the
 /// environment variables of the current process.
 pub fn env() -> Env {
+    walked();
     unsafe {
         let _guard = env_read_lock();
         let mut result = Vec::new();

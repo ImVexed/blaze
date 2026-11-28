@@ -20,7 +20,7 @@ use crate::ast::token::{Delimiter, Token, TokenKind};
 use crate::ast::tokenstream::{TokenStream, TokenStreamIter, TokenTree};
 use crate::ast_pretty as pprust;
 use crate::span::{BytePos, DUMMY_SP, Ident, Pos, Span, Symbol};
-use tracing::debug;
+use blaze_trace::debug;
 
 use crate::comment::{
     CharClasses, FindUncommented, FullCodeCharKind, LineClasses, contains_comment,
@@ -217,7 +217,7 @@ fn rewrite_macro_inner(
         original_style
     };
 
-    let ts = mac.args.tokens.clone();
+    let ts = &mac.args.tokens;
     let has_comment = contains_comment(context.snippet(mac.span()));
     if ts.is_empty() && !has_comment {
         return match style {
@@ -237,7 +237,7 @@ fn rewrite_macro_inner(
             && macro_name == "lazy_static::lazy_static!"))
         && !has_comment
     {
-        match format_lazy_static(context, shape, ts.clone(), mac.span(), &macro_name) {
+        match format_lazy_static(context, shape, ts, mac.span(), &macro_name) {
             Ok(rw) => return Ok(rw),
             Err(err) => match err {
                 // We will move on to parsing macro args just like other macros
@@ -251,7 +251,7 @@ fn rewrite_macro_inner(
     }
 
     if is_nightly_channel!() && macro_name.ends_with("cfg_select!") {
-        match format_cfg_select(context, shape, mac.span(), &macro_name, style, ts.clone()) {
+        match format_cfg_select(context, shape, mac.span(), &macro_name, style, ts) {
             Ok(rw) => return Ok(rw),
             Err(err) => match err {
                 // We will move on to parsing macro args just like other macros
@@ -303,7 +303,7 @@ fn rewrite_macro_inner(
         Delimiter::Parenthesis => {
             // Handle special case: `vec!(expr; expr)`
             if vec_with_semi {
-                handle_vec_semi(context, shape, arg_vec, macro_name, style, mac.span())
+                handle_vec_semi(context, shape, &arg_vec, &macro_name, style, mac.span())
             } else {
                 // Format macro invocation as function call, preserve the trailing
                 // comma because not all macros support them.
@@ -329,7 +329,7 @@ fn rewrite_macro_inner(
         Delimiter::Bracket => {
             // Handle special case: `vec![expr; expr]`
             if vec_with_semi {
-                handle_vec_semi(context, shape, arg_vec, macro_name, style, mac.span())
+                handle_vec_semi(context, shape, &arg_vec, &macro_name, style, mac.span())
             } else {
                 // If we are rewriting `vec!` macro or other special macros,
                 // then we can rewrite this as a usual array literal.
@@ -379,8 +379,8 @@ fn rewrite_macro_inner(
 fn handle_vec_semi(
     context: &RewriteContext<'_>,
     shape: Shape,
-    arg_vec: Vec<MacroArg>,
-    macro_name: String,
+    arg_vec: &[MacroArg],
+    macro_name: &str,
     delim_token: Delimiter,
     span: Span,
 ) -> RewriteResult {
@@ -448,7 +448,7 @@ pub(crate) fn rewrite_macro_def(
         return snippet;
     }
 
-    let ts = def.body.tokens.clone();
+    let ts = blaze_own::Share::share(&def.body.tokens);
     let mut parser = MacroParser::new(ts.iter());
     let parsed_def = match parser.parse() {
         Some(def) => def,
@@ -481,7 +481,7 @@ pub(crate) fn rewrite_macro_def(
         shape
     };
 
-    if parsed_def.branches.len() == 0 {
+    if parsed_def.branches.is_empty() {
         let lo = context.snippet_provider.span_before(span, "{");
         result += " ";
         result += &rewrite_empty_macro_def_body(context, span.with_lo(lo), shape)?;
@@ -590,6 +590,61 @@ fn replace_names(input: &str) -> Option<(String, HashMap<String, String>)> {
     debug!("replace_names `{}` {:?}", result, substs);
 
     Some((result, substs))
+}
+
+/// The column a macro branch's body is indented from in the source, the source's twin of the
+/// `body_indent` the branch is formatted with: the column the branch starts its line at, one
+/// level in when the body is not itself a block. `None` when something other than spaces comes
+/// before the branch on its line (a one-line `macro_rules!`, a `macro` with one branch), where
+/// no source column matches the formatter's.
+fn source_body_indent(
+    context: &RewriteContext<'_>,
+    branch: Span,
+    has_block_body: bool,
+) -> Option<usize> {
+    let provider = context.snippet_provider;
+    let at = branch
+        .lo()
+        .to_usize()
+        .checked_sub(provider.start_pos().to_usize())?;
+    let before = provider.entire_snippet().get(..at)?;
+    let line = &before[before.rfind('\n').map_or(0, |newline| newline + 1)..];
+    if !line.bytes().all(|byte| byte == b' ') {
+        return None;
+    }
+    Some(if has_block_body {
+        line.len()
+    } else {
+        line.len() + context.config.tab_spaces()
+    })
+}
+
+/// `body` (trimmed, so its first line starts at column 0) with `indent` spaces taken off each
+/// later line that the reindent after formatting indents: every line but an empty one and one
+/// inside a string literal, decided by `indent_next_line` as the reindent decides it. `None`
+/// when such a line starts with fewer than `indent` spaces: no whole shift moves it right, and
+/// the body is formatted from its source columns.
+fn dedent_macro_body(body: &str, indent: usize, config: &crate::config::Config) -> Option<String> {
+    if indent == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut need_indent = true;
+    for (i, (kind, line)) in LineClasses::new(body).enumerate() {
+        let mut kept = line.as_str();
+        if i > 0 {
+            out.push('\n');
+            if need_indent && !is_empty_line(kept) {
+                if kept.len() < indent || !kept.as_bytes()[..indent].iter().all(|&b| b == b' ') {
+                    return None;
+                }
+                kept = &kept[indent..];
+            }
+        }
+        out.push_str(kept);
+        need_indent = indent_next_line(kind, &line, config);
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone)]
@@ -790,9 +845,8 @@ impl MacroArgParser {
             "".to_owned()
         };
         self.result.push(ParsedMacroArg {
-            kind: MacroArgKind::Separator(self.buf.clone(), prefix),
+            kind: MacroArgKind::Separator(core::mem::take(&mut self.buf), prefix),
         });
-        self.buf.clear();
     }
 
     fn add_other(&mut self) {
@@ -802,9 +856,8 @@ impl MacroArgParser {
             "".to_owned()
         };
         self.result.push(ParsedMacroArg {
-            kind: MacroArgKind::Other(self.buf.clone(), prefix),
+            kind: MacroArgKind::Other(core::mem::take(&mut self.buf), prefix),
         });
-        self.buf.clear();
     }
 
     fn add_meta_variable(&mut self, iter: &mut TokenStreamIter<'_>) -> Option<()> {
@@ -817,10 +870,9 @@ impl MacroArgParser {
                 _,
             )) => {
                 self.result.push(ParsedMacroArg {
-                    kind: MacroArgKind::MetaVariable(name, self.buf.clone()),
+                    kind: MacroArgKind::MetaVariable(name, core::mem::take(&mut self.buf)),
                 });
 
-                self.buf.clear();
                 self.is_meta_var = false;
                 Some(())
             }
@@ -938,7 +990,7 @@ impl MacroArgParser {
     }
 
     /// Returns a collection of parsed macro def's arguments.
-    fn parse(mut self, tokens: TokenStream) -> Option<Vec<ParsedMacroArg>> {
+    fn parse(mut self, tokens: &TokenStream) -> Option<Vec<ParsedMacroArg>> {
         let mut iter = tokens.iter();
 
         while let Some(tok) = iter.next() {
@@ -983,7 +1035,7 @@ impl MacroArgParser {
 
                     // Parse the stuff inside delimiters.
                     let parser = MacroArgParser::new();
-                    let delimited_arg = parser.parse(tts.clone())?;
+                    let delimited_arg = parser.parse(tts)?;
 
                     if self.is_meta_var {
                         self.add_repeat(delimited_arg, delimited, &mut iter)?;
@@ -1059,10 +1111,10 @@ fn wrap_macro_args_inner(
 // and `(`/`)` have special meaning.
 fn format_macro_args(
     context: &RewriteContext<'_>,
-    token_stream: TokenStream,
+    token_stream: &TokenStream,
     shape: Shape,
 ) -> RewriteResult {
-    let span = span_for_token_stream(&token_stream);
+    let span = span_for_token_stream(token_stream);
     if !context.config.format_macro_matchers() {
         return Ok(match span {
             Some(span) => context.snippet(span).to_owned(),
@@ -1184,11 +1236,9 @@ pub(crate) fn convert_try_mac(
 ) -> Option<ast::Expr> {
     let path = &pprust::path_to_string(&mac.path);
     if path == "try" || path == "r#try" {
-        let ts = mac.args.tokens.clone();
-
         Some(ast::Expr {
             id: ast::NodeId::root(), // dummy value
-            kind: ast::ExprKind::Try(parse_expr(context, ts)?),
+            kind: ast::ExprKind::Try(parse_expr(context, &mac.args.tokens)?),
             span: mac.span(), // incorrect span, but shouldn't matter too much
             attrs: ast::AttrVec::new(),
             tokens: None,
@@ -1330,7 +1380,7 @@ impl MacroBranch {
         }
         let mut result = format_macro_args(
             context,
-            self.args.clone(),
+            &self.args,
             shape.sub_width(prefix_width, self.span)?,
         )?;
 
@@ -1350,19 +1400,34 @@ impl MacroBranch {
         // `$$`). We'll try and format like an AST node, but we'll substitute
         // variables for new names with the same length first.
 
-        let (body_str, substs) =
-            replace_names(old_body).macro_error(MacroErrorKind::ReplaceMacroVariable, self.span)?;
+        let body_indent = if has_block_body {
+            shape.indent
+        } else {
+            shape.indent.block_indent(context.config)
+        };
+
+        // The body is formatted as a file of its own, at column 0, and indented by `body_indent`
+        // after. A span the formatter keeps as written (an attribute that is no meta item, such
+        // as `#[tracked(returns(ref))]`) keeps the columns its lines had in the source, so those
+        // lines are moved to the formatter's columns first: in by the source's own body indent
+        // less, which the reindent below adds back as `body_indent`. Without it each run moved
+        // such lines right by `body_indent` again, and the formatter was not idempotent.
+        let dedent = source_body_indent(context, self.span, has_block_body).and_then(|indent| {
+            dedent_macro_body(old_body, indent, context.config).map(|body| (body, indent))
+        });
+        let (old_body_at_zero, source_indent) = match dedent {
+            Some((body, indent)) => (Cow::Owned(body), indent),
+            None => (Cow::Borrowed(old_body), 0),
+        };
+
+        let (body_str, substs) = replace_names(&old_body_at_zero)
+            .macro_error(MacroErrorKind::ReplaceMacroVariable, self.span)?;
 
         let mut config = context.config.clone();
         config.set().show_parse_errors(false);
 
         result += " {";
 
-        let body_indent = if has_block_body {
-            shape.indent
-        } else {
-            shape.indent.block_indent(&config)
-        };
         config.reduce_max_width(body_indent.width());
 
         // First try to format as items, then as statements.
@@ -1396,16 +1461,20 @@ impl MacroBranch {
 
         // Indent the body since it is in a block.
         let indent_str = body_indent.to_string(&config);
+        // A line left unformatted (a macro call the formatter could not parse, a skipped item)
+        // goes back to the column it had in the source: what `dedent_macro_body` took off.
+        let source_indent_str = " ".repeat(source_indent);
         let mut new_body = LineClasses::new(new_body_snippet.snippet.trim_end())
             .enumerate()
             .fold(
                 (String::new(), true),
                 |(mut s, need_indent), (i, (kind, ref l))| {
-                    if !is_empty_line(l)
-                        && need_indent
-                        && !new_body_snippet.is_line_non_formatted(i + 1)
-                    {
-                        s += &indent_str;
+                    if !is_empty_line(l) && need_indent {
+                        if new_body_snippet.is_line_non_formatted(i + 1) {
+                            s += &source_indent_str;
+                        } else {
+                            s += &indent_str;
+                        }
                     }
                     (s + l + "\n", indent_next_line(kind, l, &config))
                 },
@@ -1462,7 +1531,7 @@ impl MacroBranch {
 fn format_lazy_static(
     context: &RewriteContext<'_>,
     shape: Shape,
-    ts: TokenStream,
+    ts: &TokenStream,
     span: Span,
     macro_name: &str,
 ) -> RewriteResult {
@@ -1565,7 +1634,7 @@ fn format_cfg_select(
     span: Span,
     name: &str,
     delim_token: Delimiter,
-    ts: TokenStream,
+    ts: &TokenStream,
 ) -> RewriteResult {
     let mut rewrite = String::with_capacity((span.hi() - span.lo()).to_usize() * 2);
     rewrite.push_str(name);

@@ -1,5 +1,15 @@
-//! Thin wrappers around [`camino::Utf8PathBuf`], distinguishing
+//! Thin wrappers around [`Utf8PathBuf`], distinguishing
 //! between absolute and relative paths.
+
+// `#![blaze::trust]` below names blaze's tool; inert under rustc.
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::trust(
+    unsafe,
+    reason = "`&Utf8Path` viewed as `&AbsPath` or `&RelPath`, and `&Path` as `&Utf8Path`, each `#[repr(transparent)]` over the other, so they share layout and pointer metadata; a UTF-8 path's text lent as `&str` unchecked (`utf8`)"
+)]
+
+mod utf8;
 
 use std::{
     borrow::Borrow,
@@ -8,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use camino::{Utf8Component, Utf8Components, Utf8Path, Utf8PathBuf, Utf8Prefix};
+pub use utf8::{Utf8Component, Utf8Components, Utf8Path, Utf8PathBuf};
 
 /// A [`Utf8PathBuf`] that is guaranteed to be absolute.
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, Hash)]
@@ -208,6 +218,9 @@ impl AbsPath {
     /// Panics if `path` is not absolute.
     pub fn assert(path: &Utf8Path) -> &AbsPath {
         assert!(is_absolute(path.as_ref()), "{path} is not absolute");
+        // SAFETY: `AbsPath` is `#[repr(transparent)]` over `Utf8Path`, so the two share layout
+        // and pointer metadata (the length of the unsized path), and the reference keeps
+        // `path`'s lifetime; the assert above upholds `AbsPath`'s one invariant, being absolute.
         unsafe { &*(path as *const Utf8Path as *const AbsPath) }
     }
 
@@ -391,6 +404,10 @@ impl AsRef<Path> for RelPath {
 impl RelPath {
     /// Creates a new `RelPath` from `path`, without checking if it is relative.
     pub fn new_unchecked(path: &Utf8Path) -> &RelPath {
+        // SAFETY: `RelPath` is `#[repr(transparent)]` over `Utf8Path`, so the two share layout
+        // and pointer metadata (the length of the unsized path), and the reference keeps
+        // `path`'s lifetime. Being relative is not a memory-safety invariant, so it goes
+        // unchecked here as the name says.
         unsafe { &*(path as *const Utf8Path as *const RelPath) }
     }
 
@@ -410,13 +427,29 @@ impl RelPath {
 
 /// Taken from <https://github.com/rust-lang/cargo/blob/79c769c3d7b4c2cf6a93781575b7f592ef974255/src/cargo/util/paths.rs#L60-L85>
 fn normalize_path(path: &Utf8Path) -> Utf8PathBuf {
+    // On Windows the daemon's `/C:/a` has no prefix: pushed part by part, its `C:` would take the
+    // root's place (`C:a`). It stays `/`-separated, as the daemon names it.
+    if cfg!(windows) && path.has_root() && !matches!(path.components().next(), Some(Utf8Component::Prefix(..))) {
+        let mut parts: Vec<&str> = Vec::new();
+        for component in path.components() {
+            match component {
+                Utf8Component::ParentDir => {
+                    parts.pop();
+                }
+                Utf8Component::Normal(c) => parts.push(c),
+                _ => {}
+            }
+        }
+        return Utf8PathBuf::from(format!("/{}", parts.join("/")));
+    }
     let mut components = path.components().peekable();
-    let mut ret = if let Some(c @ Utf8Component::Prefix(..)) = components.peek().copied() {
+    // Normalizing only drops components and separators, so the result fits in the path's length
+    // and is one allocation.
+    let mut ret = Utf8PathBuf::with_capacity(path.as_str().len());
+    if let Some(c @ Utf8Component::Prefix(..)) = components.peek().copied() {
         components.next();
-        Utf8PathBuf::from(c.as_str())
-    } else {
-        Utf8PathBuf::new()
-    };
+        ret.push(c.as_str());
+    }
 
     for component in components {
         match component {
@@ -439,7 +472,8 @@ fn normalize_path(path: &Utf8Path) -> Utf8PathBuf {
 /// Whether the path is absolute. Where the standard library knows no file system, as on
 /// `wasm64-unknown-unknown`, it calls no path absolute; a path from the root is one here.
 fn is_absolute(path: &Utf8Path) -> bool {
-    if cfg!(all(target_family = "wasm", target_os = "unknown")) {
+    // On Windows the daemon names `C:\a` as `/C:/a` (one root, the drive its first part).
+    if cfg!(any(windows, all(target_family = "wasm", target_os = "unknown"))) {
         path.has_root()
     } else {
         path.is_absolute()

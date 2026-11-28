@@ -1,6 +1,8 @@
 //! blaze's formatter: rustfmt's `src/lib.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0),
 //! with the rustc crates it loads from the sysroot replaced by [`ast`] and [`span`], which
 //! rust-analyzer's parser fills with the spans rustc would give each node.
+// blaze-toml and blaze-data take the allocator by name; a rustfmt.toml is read in `Global`.
+#![feature(allocator_api)]
 #![deny(rust_2018_idioms)]
 #![warn(unreachable_pub)]
 #![recursion_limit = "256"]
@@ -18,8 +20,6 @@
     clippy::rc_buffer
 )]
 
-extern crate ra_ap_rustc_lexer as rustc_lexer;
-
 use std::cell::RefCell;
 use std::cmp::min;
 use std::collections::HashMap;
@@ -31,12 +31,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::span::symbol;
-use thiserror::Error;
 
 use crate::comment::LineClasses;
 use crate::emitter::Emitter;
 use crate::formatting::{FormatErrorMap, FormattingError, ReportedErrors, SourceFile};
-use crate::modules::ModuleResolutionError;
+use crate::modules::ModuleResolutionErrors;
 use crate::parse::parser::DirectoryOwnership;
 use crate::shape::Indent;
 use crate::utils::indent_next_line;
@@ -60,6 +59,7 @@ pub mod cargo_fmt;
 mod chains;
 pub mod cli;
 mod closures;
+pub mod command;
 mod comment;
 pub(crate) mod config;
 mod coverage;
@@ -107,42 +107,137 @@ pub(crate) const RUSTFMT_VERSION: &str = "1.11.0";
 
 /// The various errors that can occur during formatting. Note that not all of
 /// these can currently be propagated to clients.
-#[derive(Error, Debug)]
+#[derive(Debug)]
 pub enum ErrorKind {
     /// Line has exceeded character limit (found, maximum).
-    #[error(
-        "line formatted, but exceeded maximum width \
-         (maximum: {1} (see `max_width` option), found: {0})"
-    )]
     LineOverflow(usize, usize),
     /// Line ends in whitespace.
-    #[error("left behind trailing whitespace")]
     TrailingWhitespace,
     /// Used deprecated skip attribute.
-    #[error("`rustfmt_skip` is deprecated; use `rustfmt::skip`")]
     DeprecatedAttr,
     /// Used a rustfmt:: attribute other than skip or skip::macros.
-    #[error("invalid attribute")]
     BadAttr,
     /// An io error during reading or writing.
-    #[error("io error: {0}")]
     IoError(io::Error),
     /// Error during module resolution.
-    #[error("{0}")]
-    ModuleResolutionError(#[from] ModuleResolutionError),
+    ModuleResolutionError(ModuleResolutionErrors),
     /// Parse error occurred when parsing the input.
-    #[error("parse error")]
     ParseError,
     /// The user mandated a version and the current version of Rustfmt does not
     /// satisfy that requirement.
-    #[error("version mismatch")]
     VersionMismatch,
     /// If we had formatted the given node, then we would have lost a comment.
-    #[error("not formatted because a comment would be lost")]
     LostComment,
     /// Invalid glob pattern in `ignore` configuration option.
-    #[error("Invalid glob pattern found in ignore list: {0}")]
     InvalidGlobPattern(ignore_path::IgnoreUnsupported),
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ErrorKind::LineOverflow(found, maximum) => write!(
+                f,
+                "line formatted, but exceeded maximum width \
+                 (maximum: {maximum} (see `max_width` option), found: {found})"
+            ),
+            ErrorKind::TrailingWhitespace => f.write_str("left behind trailing whitespace"),
+            ErrorKind::DeprecatedAttr => {
+                f.write_str("`rustfmt_skip` is deprecated; use `rustfmt::skip`")
+            }
+            ErrorKind::BadAttr => f.write_str("invalid attribute"),
+            ErrorKind::IoError(e) => write!(f, "io error: {e}"),
+            ErrorKind::ModuleResolutionError(e) => write!(f, "{e}"),
+            ErrorKind::ParseError => f.write_str("parse error"),
+            ErrorKind::VersionMismatch => f.write_str("version mismatch"),
+            ErrorKind::LostComment => f.write_str("not formatted because a comment would be lost"),
+            ErrorKind::InvalidGlobPattern(e) => {
+                write!(f, "Invalid glob pattern found in ignore list: {e}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for ErrorKind {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            ErrorKind::ModuleResolutionError(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// What `blaze fmt` stops on before any file is formatted: the workspace it reads for each
+/// file's edition, or for the targets to format, could not be read.
+#[derive(Debug)]
+pub enum FmtError {
+    /// The process's cargo configuration could not be read (`Config::from_process`).
+    Config(blaze_manifest::config::ConfigError),
+    /// No manifest could be chosen (`metadata::root_manifest`).
+    Metadata(blaze_manifest::metadata::MetadataError),
+    /// The workspace could not be read (`Workspace::new`).
+    Manifest(blaze_manifest::ManifestError),
+    /// The workspace of `manifest` could not be read for the edition of the files in it.
+    Workspace {
+        manifest: PathBuf,
+        error: Box<FmtError>,
+    },
+}
+
+impl fmt::Display for FmtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FmtError::Config(error) => write!(f, "{error}"),
+            FmtError::Metadata(error) => write!(f, "{error}"),
+            FmtError::Manifest(error) => write!(f, "{error}"),
+            FmtError::Workspace { manifest, error } => write!(
+                f,
+                "reading the workspace of {} for the edition of the files in it: {error}",
+                manifest.display()
+            ),
+        }
+    }
+}
+
+impl core::error::Error for FmtError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            FmtError::Config(error) => Some(error),
+            FmtError::Metadata(error) => Some(error),
+            FmtError::Manifest(error) => Some(error),
+            FmtError::Workspace { error, .. } => Some(&**error),
+        }
+    }
+}
+
+impl From<blaze_manifest::config::ConfigError> for FmtError {
+    fn from(error: blaze_manifest::config::ConfigError) -> FmtError {
+        FmtError::Config(error)
+    }
+}
+
+impl From<blaze_manifest::metadata::MetadataError> for FmtError {
+    fn from(error: blaze_manifest::metadata::MetadataError) -> FmtError {
+        FmtError::Metadata(error)
+    }
+}
+
+impl From<blaze_manifest::ManifestError> for FmtError {
+    fn from(error: blaze_manifest::ManifestError) -> FmtError {
+        FmtError::Manifest(error)
+    }
+}
+
+// `cargo_fmt` hands a `FmtError` to `io::Error::other`, which takes only `Send + Sync` errors:
+// this fails to compile, naming the type, if one of blaze-manifest's errors stops being so.
+const _: fn() = || {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<FmtError>();
+};
+
+impl From<ModuleResolutionErrors> for ErrorKind {
+    fn from(e: ModuleResolutionErrors) -> ErrorKind {
+        ErrorKind::ModuleResolutionError(e)
+    }
 }
 
 impl ErrorKind {
@@ -194,6 +289,9 @@ pub struct FormatReport {
     internal: Rc<RefCell<(FormatErrorMap, ReportedErrors)>>,
     non_formatted_ranges: Vec<(usize, usize)>,
 }
+
+impl blaze_own::Share for FormatReport {}
+impl blaze_own::LocalShare for FormatReport {}
 
 impl FormatReport {
     fn new() -> FormatReport {
@@ -438,12 +536,12 @@ pub struct Session<'b, T: Write> {
     pub out: Option<&'b mut T>,
     pub(crate) errors: ReportedErrors,
     source_file: SourceFile,
-    emitter: Box<dyn Emitter + 'b>,
+    emitter: Emitter,
 }
 
 impl<'b, T: Write + 'b> Session<'b, T> {
     pub fn new(config: Config, mut out: Option<&'b mut T>) -> Session<'b, T> {
-        let emitter = create_emitter(&config);
+        let emitter = Emitter::new(&config);
 
         if let Some(ref mut out) = out {
             let _ = emitter.emit_header(out);
@@ -510,24 +608,6 @@ impl<'b, T: Write + 'b> Session<'b, T> {
             || self.has_diff()
             || self.has_unformatted_code_errors()
             || self.errors.has_macro_format_failure)
-    }
-}
-
-pub(crate) fn create_emitter<'a>(config: &Config) -> Box<dyn Emitter + 'a> {
-    match config.emit_mode() {
-        EmitMode::Files if config.make_backup() => {
-            Box::new(emitter::FilesWithBackupEmitter::default())
-        }
-        EmitMode::Files => Box::new(emitter::FilesEmitter::new(
-            config.print_misformatted_file_names(),
-        )),
-        EmitMode::Stdout | EmitMode::Coverage => {
-            Box::new(emitter::StdoutEmitter::new(config.verbose()))
-        }
-        EmitMode::Json => Box::new(emitter::JsonEmitter::default()),
-        EmitMode::ModifiedLines => Box::new(emitter::ModifiedLinesEmitter::default()),
-        EmitMode::Checkstyle => Box::new(emitter::CheckstyleEmitter::default()),
-        EmitMode::Diff => Box::new(emitter::DiffEmitter::new(config.clone())),
     }
 }
 

@@ -17,6 +17,11 @@ impl SyntaxError {
         Self(message.into(), TextRange::empty(offset))
     }
 
+    /// The heap the error holds, in bytes: its message.
+    pub fn heap_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
     pub fn range(&self) -> TextRange {
         self.1
     }
@@ -24,6 +29,10 @@ impl SyntaxError {
     pub fn with_range(mut self, range: TextRange) -> Self {
         self.1 = range;
         self
+    }
+
+    pub(crate) fn into_parts(self) -> (String, TextRange) {
+        (self.0, self.1)
     }
 }
 

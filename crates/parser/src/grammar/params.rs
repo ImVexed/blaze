@@ -10,7 +10,7 @@ use super::*;
 
 // test_err empty_param_slot
 // fn f(y: i32, ,t: i32) {}
-pub(super) fn param_list_fn_def(p: &mut Parser<'_>, is_in_trait: bool) {
+pub(super) fn param_list_fn_def<S: Sink>(p: &mut Parser<'_, S>, is_in_trait: bool) {
     // Before the 2018 edition a method of a trait may leave its parameters unnamed, as
     // rustc's `parse_trait_item` passes `|edition| edition >= Edition::Edition2018` for
     // `req_name`.
@@ -18,11 +18,11 @@ pub(super) fn param_list_fn_def(p: &mut Parser<'_>, is_in_trait: bool) {
     list_(p, if unnamed { Flavor::TraitFn2015 } else { Flavor::FnDef });
 }
 
-pub(super) fn param_list_fn_ptr(p: &mut Parser<'_>) {
+pub(super) fn param_list_fn_ptr<S: Sink>(p: &mut Parser<'_, S>) {
     list_(p, Flavor::FnPointer);
 }
 
-pub(super) fn param_list_closure(p: &mut Parser<'_>) {
+pub(super) fn param_list_closure<S: Sink>(p: &mut Parser<'_, S>) {
     list_(p, Flavor::Closure);
 }
 
@@ -35,7 +35,13 @@ enum Flavor {
     Closure,
 }
 
-fn list_(p: &mut Parser<'_>, flavor: Flavor) {
+fn list_<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
+    // blaze: a closure's parameters end at a `|`, so no type in them is an error union
+    // (`#![blaze::error_unions]`) unless parenthesized; the others are delimited.
+    p.with_unions(flavor != Flavor::Closure, |p| list_in(p, flavor));
+}
+
+fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
     use Flavor::*;
 
     let (bra, ket) = match flavor {
@@ -47,9 +53,13 @@ fn list_(p: &mut Parser<'_>, flavor: Flavor) {
     p.bump(bra);
 
     let mut param_marker = None;
-    if let FnDef | TraitFn2015 = flavor {
+    if let FnDef | TraitFn2015 | FnPointer = flavor {
         // test self_param_outer_attr
         // fn f(#[must_use] self) {}
+
+        // test fn_pointer_self_param
+        // type A = fn(&self);
+        // type B = fn(mut self: u8, u8);
         let m = p.start();
         attributes::outer_attrs(p);
         match opt_self_param(p, m) {
@@ -70,7 +80,7 @@ fn list_(p: &mut Parser<'_>, flavor: Flavor) {
             }
         };
 
-        if !p.at_ts(PARAM_FIRST.union(OUTER_ATTR_FIRST)) {
+        if !at_param_first(p) {
             p.error("expected value parameter");
             m.abandon(p);
             if p.eat(T![,]) {
@@ -80,7 +90,7 @@ fn list_(p: &mut Parser<'_>, flavor: Flavor) {
         }
         param(p, m, flavor);
         if !p.eat(T![,]) {
-            if p.at_ts(PARAM_FIRST.union(OUTER_ATTR_FIRST)) {
+            if at_param_first(p) {
                 p.error("expected `,`");
             } else {
                 break;
@@ -98,7 +108,14 @@ fn list_(p: &mut Parser<'_>, flavor: Flavor) {
 
 const PARAM_FIRST: TokenSet = patterns::PATTERN_FIRST.union(types::TYPE_FIRST);
 
-fn param(p: &mut Parser<'_>, m: Marker, flavor: Flavor) {
+/// Whether a parameter may start here: [`PARAM_FIRST`], an attribute, or under
+/// `#![blaze::records]` the `{` of a record pattern (`|{ a, b }| a + b`) or of a record type
+/// (`fn({ a: u8 })`).
+fn at_param_first<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at_ts(PARAM_FIRST.union(OUTER_ATTR_FIRST)) || patterns::at_record_pat(p)
+}
+
+fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor) {
     match flavor {
         // test param_list_vararg
         // extern "C" { fn printf(format: *const i8, ..., _: u8) -> i32; }
@@ -106,7 +123,13 @@ fn param(p: &mut Parser<'_>, m: Marker, flavor: Flavor) {
 
         // test trait_fn_unnamed_params 2015
         // trait T { fn f(&self, *const u8, Option<&u8>, x: u8, _: &u8, &u8) -> u8; }
-        Flavor::TraitFn2015 if !is_named_param(p) => types::type_(p),
+        Flavor::TraitFn2015
+            if !is_named_param(p)
+                && !is_ref_mut_named_param(p)
+                && !p.trait2015_param_is_pattern() =>
+        {
+            types::type_(p)
+        }
 
         // test fn_def_param
         // fn foo(..., (x, y): (i32, i32)) {}
@@ -128,9 +151,21 @@ fn param(p: &mut Parser<'_>, m: Marker, flavor: Flavor) {
 
         // test fn_pointer_unnamed_arg
         // type Foo = fn(_: bar);
+
+        // test fn_pointer_param_pat
+        // type A = fn(mut a: u8, &b: u8, &&c: u8, r#ref: u8);
+
+        // test_err fn_pointer_param_ref_mut_pat
+        // type A = fn(&mut a: u8);
         Flavor::FnPointer => {
-            if (p.at(IDENT) || p.at(UNDERSCORE)) && p.nth(1) == T![:] && !p.nth_at(1, T![::]) {
+            let ref_mut = !is_named_param(p) && is_ref_mut_named_param(p);
+            if ref_mut || is_named_param(p) {
                 patterns::pattern_single(p);
+                if ref_mut {
+                    // rustc's `recover_arg_parse` (E0642), which reads the pattern only after
+                    // `&mut a` failed as a type.
+                    p.error("patterns aren't allowed in function pointer types");
+                }
                 if !variadic_param(p) {
                     if p.at(T![:]) {
                         types::ascription(p);
@@ -156,20 +191,34 @@ fn param(p: &mut Parser<'_>, m: Marker, flavor: Flavor) {
     m.complete(p, PARAM);
 }
 
-/// Whether a parameter starts with a name and a colon, as rustc's `Parser::is_named_param`
-/// asks of a parameter that may be a type alone.
-fn is_named_param(p: &Parser<'_>) -> bool {
-    let offset = match p.current() {
-        T![&] if p.nth_at(1, T![mut]) => 2,
-        T![&] | T![mut] => 1,
-        _ => 0,
+/// rustc's `Parser::is_named_param`, asked of a parameter that may be a type alone: whether it
+/// starts `x:`, `&x:`, `&&x:` or `mut x:`, where `x` is any identifier, keywords and `_`
+/// included.
+fn is_named_param<S: Sink>(p: &Parser<'_, S>) -> bool {
+    let offset = if p.at(T![&&]) {
+        2
+    } else if p.at(T![&]) || p.at(T![mut]) {
+        1
+    } else {
+        0
     };
-    matches!(p.nth(offset), IDENT | T![_])
-        && p.nth_at(offset + 1, T![:])
-        && !p.nth_at(offset + 1, T![::])
+    is_name_before_colon(p, offset)
 }
 
-fn variadic_param(p: &mut Parser<'_>) -> bool {
+/// Whether a parameter starts `&mut x:`, which rustc's `is_named_param` misses: it parses `&mut x`
+/// as a type, fails at the `:` and reads it again as a pattern.
+fn is_ref_mut_named_param<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at(T![&]) && p.nth_at(1, T![mut]) && is_name_before_colon(p, 2)
+}
+
+fn is_name_before_colon<S: Sink>(p: &Parser<'_, S>, n: usize) -> bool {
+    let name = p.nth(n);
+    (name.is_any_identifier() || name == T![_])
+        && p.nth_at(n + 1, T![:])
+        && !p.nth_at(n + 1, T![::])
+}
+
+fn variadic_param<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     if p.at(T![:]) && p.nth_at(1, T![...]) {
         p.bump(T![:]);
         p.bump(T![...]);
@@ -187,8 +236,8 @@ fn variadic_param(p: &mut Parser<'_>) -> bool {
 //     fn d(&'a mut self, x: i32) {}
 //     fn e(mut self) {}
 // }
-fn opt_self_param(p: &mut Parser<'_>, m: Marker) -> Result<(), Marker> {
-    let is_isolated_self = |p: &mut Parser<'_>, n| {
+fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marker> {
+    let is_isolated_self = |p: &mut Parser<'_, S>, n| {
         // test non_isolated_self
         // fn f(self::S: S) {}
         // fn g(&self::S: &S) {}
@@ -223,7 +272,9 @@ fn opt_self_param(p: &mut Parser<'_>, m: Marker) -> Result<(), Marker> {
         if p.nth_at(self_pos, LIFETIME_IDENT) {
             self_pos += 1;
         }
-        if p.nth_at(self_pos, T![mut]) {
+        // `&uniq self`, `&'a uniq self` (`#![blaze::uniq]`): `uniq` where `mut` would be.
+        let uniq = uniq::nth_at_receiver(p, self_pos);
+        if p.nth_at(self_pos, T![mut]) || uniq {
             self_pos += 1;
         }
         if !is_isolated_self(p, self_pos) {
@@ -234,8 +285,13 @@ fn opt_self_param(p: &mut Parser<'_>, m: Marker) -> Result<(), Marker> {
         if p.at(LIFETIME_IDENT) {
             lifetime(p);
         }
-        p.eat(T![mut]);
+        if !p.eat(T![mut]) && uniq {
+            p.bump_remap(T![mut]);
+        }
         self_as_name(p);
+        if p.at(T![.]) && p.nth_at(1, T!['{']) {
+            self_view(p);
+        }
     }
     m.complete(p, SELF_PARAM);
     if !p.at(T![')']) {
@@ -244,7 +300,32 @@ fn opt_self_param(p: &mut Parser<'_>, m: Marker) -> Result<(), Marker> {
     Ok(())
 }
 
-fn self_as_name(p: &mut Parser<'_>) {
+/// `#![blaze::views]`'s view of a receiver, `&self.{a, b}` or `&mut self.{a}`: the fields of
+/// `Self` the method borrows (docs/v2/plan/design/edition.md, change 3). The `.`, the braces
+/// and a `NAME_REF` per field are children of the `SELF_PARAM`. Parsed in every crate, as
+/// blaze_verify's clauses are: no Rust program has a `.` after a `self` parameter, so every
+/// program rustc parses parses as before, and the borrow check refuses a view in a crate
+/// without the attribute (`hir_ty_borrowck::views`).
+fn self_view<S: Sink>(p: &mut Parser<'_, S>) {
+    p.bump(T![.]);
+    p.bump(T!['{']);
+    while !p.at(EOF) && !p.at(T!['}']) {
+        if p.at(IDENT) {
+            let m = p.start();
+            p.bump(IDENT);
+            m.complete(p, NAME_REF);
+        } else {
+            p.err_and_bump("expected a field name in the view of `self`");
+            continue;
+        }
+        if !p.at(T!['}']) && !p.expect(T![,]) {
+            break;
+        }
+    }
+    p.expect(T!['}']);
+}
+
+fn self_as_name<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
     p.bump(T![self]);
     m.complete(p, NAME);

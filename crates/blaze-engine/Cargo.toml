@@ -1,8 +1,6 @@
 [package]
 name = "blaze-engine"
-description = "blaze: cargo build, test and run from a daemon that keeps your workspace compiled, with live edits"
-# Published by .github/scripts/publish_crates.py, which publishes the vendored crates it depends
-# on by path as `blaze-<name>` and rewrites this manifest to name them.
+description = "The execution engine (docs/v2/plan/design/end-state.md, D157, D131) as a sans-IO core: a plan made from text in phases, a phase's results merged in bulk sorted by key, an edit dirtying forward by cell, one generation per moved cell for what a scoped request does not run, the certificate when nothing moved"
 publish = false
 
 version.workspace = true
@@ -11,126 +9,28 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
-keywords.workspace = true
-categories = ["development-tools::build-utils", "compilers"]
 
-# The engine is a library, so its parts can become crates of their own; its comments' code blocks
-# are not doctests.
 [lib]
 doctest = false
 
-# The program `blaze` and blaze-rustc run. Its tests are the library's.
-[[bin]]
-name = "blaze-engine"
-path = "src/main.rs"
-test = false
-
-# `cargo binstall blaze-engine`: the archive the release workflow makes for each target, named and
-# laid out as `blaze-v<version>-<target>/` in .github/workflows/release.yaml (and install.sh). A
-# target with no archive is built from source; a third party's build is never used.
-[package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/blaze-v{ version }-{ target }{ archive-suffix }"
-bin-dir = "blaze-v{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
-disabled-strategies = ["quick-install"]
-
 [dependencies]
-# The cargo drop-in and the modules under it: its modules are the engine's (`crate::cargo`,
-# `crate::trace`, ...) by the `use` at the top of lib.rs.
-blaze-cargo = { path = "../blaze-cargo" }
-blaze-splice = { path = "../blaze-splice" }
-memchr = "2"
-anyhow.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-cfg.workspace = true
-toolchain.workspace = true
-intern.workspace = true
-memmap2 = "0.9"
-wasmparser = { version = "0.236", default-features = false, features = ["std"] }
-wasm-encoder = { version = "0.244", default-features = false, features = ["std"] }
-object = { version = "0.37", default-features = false, features = ["read", "write", "std", "archive", "elf", "macho", "coff", "pe", "wasm"] }
-# The archive of a `staticlib`, as rustc writes it.
-ar_archive_writer = "0.5.3"
-rustc-demangle = "0.1.28"
-# Where rustc's object says a static LLVM split up is (`symbols::whole_in_dwarf`).
-gimli = { version = "0.33", default-features = false, features = ["read", "std"] }
-rustc-hash.workspace = true
-salsa.workspace = true
-same-file = "1"
-dunce = "1"
-sha2 = "0.10"
-shlex = "2"
-toml.workspace = true
-cargo_metadata.workspace = true
-
-hir.workspace = true
-hir-def.workspace = true
-hir-expand.workspace = true
-hir-ty.workspace = true
-hir-ty-mir.workspace = true
-hir-ty-codegen.workspace = true
-hir-ty-borrowck.workspace = true
-blaze-expand.workspace = true
-blaze-macro-wasm.workspace = true
-blaze-store.workspace = true
-blaze-doc.workspace = true
-blaze-lints.workspace = true
-blaze-profile.workspace = true
-tracing.workspace = true
-blaze-graph.workspace = true
-blaze-protocol.workspace = true
-ide-db.workspace = true
-ide-diagnostics.workspace = true
-pulldown-cmark.workspace = true
-load-cargo.workspace = true
-proc-macro-api.workspace = true
-project-model.workspace = true
-vfs.workspace = true
-triomphe.workspace = true
-paths.workspace = true
-syntax.workspace = true
-tokio = { version = "1.47", features = ["rt-multi-thread", "fs", "io-util", "signal", "sync", "time"] }
-url.workspace = true
-# `blaze pin` writes the version into the manifest, its layout and comments kept (`versions.rs`).
-toml_edit = { version = "=0.25.12", default-features = false, features = ["display", "parse"] }
-tar = "0.4.44"
-# The releases of blaze a workspace pins arrive as `.tar.gz` (`versions.rs`).
-flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
-zstd = "0.13.3"
-blaze-live = { path = "../blaze-live" }
-# blaze's std::process for build scripts compiled for wasm32-wasip1; its runner with the
-# feature `wasi`.
-blaze-wasi = { path = "../blaze-wasi" }
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-tikv-jemallocator = "0.5.4"
-
+# Vec, BTreeMap, BTreeSet with the allocator always named: the crate's only collections.
+blaze-own.workspace = true
+# `ContentId`: every out and cell digest.
+blaze-id.workspace = true
+# Names, kinds, keys, tools and cells (key.rs, cells.rs): kept, not rewritten (end-state.md D157). Depended on until the old machine is deleted, then moved here with their files.
+blaze-drive.workspace = true
+# The answer's stored form: the seam's digest, serial, flags and tree types (last.rs).
+blaze-answer.workspace = true
+# `DigestKey` for `CellId`: a cell's table hash is its digest's word, its other fields folded
+# in (blaze-hash digest.rs). No cycle: blaze-hash depends on blaze-own and blaze-swiss only.
+blaze-hash.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1.47", features = ["net"] }
-object = { version = "0.37", default-features = false, features = ["write", "elf"] }
-test-fixture.workspace = true
-tempfile = "3"
-
-[target.'cfg(windows)'.dependencies]
-mimalloc = { version = "0.1.46", default-features = false }
-find-msvc-tools = "0.1"
-uds_windows = "1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_System_Threading"] }
-
-[features]
-# Profile jemalloc's heap and count its live bytes: see `memory.rs`. Not on Windows.
-heap-profile = ["tikv-jemallocator/profiling", "blaze-cargo/heap-profile"]
-
-# Adds LLVM as a code producer, chosen with `BLAZE_BACKEND=llvm`.
-llvm = ["hir-ty-codegen/llvm", "blaze-cargo/llvm"]
-
-# Runs build scripts compiled for wasm32-wasip1 under Wasmtime when a workspace asks for it
-# (`BLAZE_BUILD_SCRIPTS=wasi`, docs/cargo.md "Build scripts under WASI"): an experiment.
-wasi = ["blaze-cargo/wasi"]
+# `check` and `control`: the history simulations and their planted-bug controls.
+blaze-sim.workspace = true
+# `blaze_own::testing::heap()`: the tests' root allocator capability (D102).
+blaze-own = { workspace = true, features = ["std", "testing"] }
 
 [lints]
 workspace = true

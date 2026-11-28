@@ -3,8 +3,7 @@
 
   tools/nix/unit_graph.py   # cargo --unit-graph per target triple + cargo metadata -> tools/nix/units/<project>.json
 
-Two projects: the daemon (the workspace at the repo root, `-p blaze-engine`) and the Game of Life demo
-(demo/life, its own workspace and lock). Each `tools/nix/units/<project>.json` is read by tools/nix/units.nix,
+One project: the Game of Life demo (demo/life, its own workspace and lock). Each `tools/nix/units/<project>.json` is read by tools/nix/units.nix,
 which picks `systems.<nix system>` and makes one derivation per unit, calling rustc directly
 (tools/nix/unit_build.py). Platform-specific dependencies (num_threads -> libc
 on apple, inotify on linux, ...) differ per target, so each nix system gets its own graph. Rerun whenever
@@ -40,7 +39,6 @@ TARGETS = {
 }
 # project -> (directory with its Cargo.toml/Cargo.lock, extra cargo flags).
 PROJECTS = {
-    "daemon": (".", ["-p", "blaze-engine"]),
     "life": ("demo/life", []),
 }
 UNITS_DIR = ROOT / "tools" / "nix" / "units"
@@ -80,6 +78,11 @@ CARGO_ENV = {"RUSTC_BOOTSTRAP": "1"}
 
 async def fetch_graphs(project_dir: Path, flags: list[str]) -> tuple[dict[str, dict], dict]:
     pre = toolchain_prefix()
+    if pre:
+        # The dev shell on its own, with its own bound: on a runner whose nix store does not
+        # have it yet (an ix label set whose last green job is old), it builds from source,
+        # which took longer than cargo fetch's 900 s on 2026-11-05.
+        await run_step("nix develop (the dev shell)", [*pre, "true"], 3600, project_dir)
     await run_step("cargo fetch", [*pre, "cargo", "fetch", "--locked"], 900, project_dir)
     async with asyncio.TaskGroup() as tg:
         graphs = {
@@ -102,6 +105,20 @@ def key_of(pkg_id: str) -> str:
     return f"{src.rstrip('/').rsplit('/', 1)[-1].split('?')[0]}@{frag}"
 
 
+def git_source(key: str, source: str, mdir: Path) -> dict:
+    """A git dependency pinned by rev (`git+<url>?rev=<rev>#<commit>`): the repository, the commit
+    and the package's directory in it. units.nix fetches it with builtins.fetchGit. The directory
+    is the manifest's below cargo's checkout, whose root cargo marks with `.cargo-ok`."""
+    url, _, commit = source.removeprefix("git+").partition("#")
+    url, _, query = url.partition("?")
+    if not query.startswith("rev=") or len(commit) != 40:
+        raise StepError(f"step 'nix': git dependency {key} is not pinned by rev ({source})")
+    root = next((d for d in [mdir, *mdir.parents] if (d / ".cargo-ok").is_file()), None)
+    if root is None:
+        raise StepError(f"step 'nix': no cargo checkout (.cargo-ok) above {mdir} for {key}")
+    return {"kind": "git", "url": url, "rev": commit, "dir": str(mdir.relative_to(root))}
+
+
 def build_packages(meta: dict, project_dir: Path) -> dict[str, dict]:
     lock = tomllib.loads((project_dir / "Cargo.lock").read_text())
     checksums = {(p["name"], p["version"]): p.get("checksum") for p in lock["package"]}
@@ -116,8 +133,10 @@ def build_packages(meta: dict, project_dir: Path) -> dict[str, dict]:
             source = {"kind": "registry", "checksum": cks}
         elif p["source"] is None:
             source = {"kind": "path", "dir": str(mdir.relative_to(ROOT))}
+        elif p["source"].startswith("git+"):
+            source = git_source(key, p["source"], mdir)
         else:
-            raise StepError(f"step 'nix': unsupported source {p['source']} for {key} (only registry and path)")
+            raise StepError(f"step 'nix': unsupported source {p['source']} for {key} (only registry, path and git)")
         packages[key] = {
             "name": p["name"], "version": p["version"], "source": source, "links": p.get("links"),
             "authors": ":".join(p["authors"]), "description": p["description"] or "",
@@ -207,7 +226,7 @@ def write_units(project: str, project_dir: Path, graphs: dict[str, dict], meta: 
 
 async def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("projects", nargs="*", help="daemon and/or life; default: all")
+    ap.add_argument("projects", nargs="*", help="life; default: all")
     args = ap.parse_args()
     if unknown := [p for p in args.projects if p not in PROJECTS]:
         ap.error(f"unknown project {unknown}")

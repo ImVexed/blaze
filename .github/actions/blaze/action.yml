@@ -1,40 +1,21 @@
-# blaze to build and test blaze with (AGENTS.md rule blaze-builds-blaze): the release
-# .github/blaze-version names, installed by install.sh into ~/.cargo/bin with the Rust it builds
-# with (its own toolchain, ~/.blaze/toolchains, docs/self-contained.md: no rustup), and blaze's
-# store, the one cache, pulled from the shared remote (.github/actions/blaze-remote) that main's
-# runs push to after their tests. With `llvm: true`, also the LLVM blaze pins
-# (crates/hir-ty-codegen/llvm.json), fetched by its sha256 and named by LLVM_SYS_231_PREFIX, for
-# a build of the `llvm` feature. No Nix: the C compiler and linker are the runner's own (gcc and
-# glibc on Ubuntu, Xcode's clang on macOS), so what the build links runs on the runner as it is.
-# The remote's project is the job's, the platform's, and what the store's keys are made with
-# (`blaze-engine cache build`: the store's format and the hash of every source blaze is compiled
-# from, its pinned nightly and LLVM among them), not the release. A key already holds all of
-# those, so the name only picks which packs are worth pulling, never what a key finds: two
-# releases built from the same crates, as most of the release train's are, share their store, and
-# a release whose sources changed starts a project of its own, as its keys would miss every older
-# pack anyway and a project's manifest only grows. A project with no manifest yet pulls nothing.
-# A job reads no other job's project but the one `also` names.
+# Installs the pinned v2 `blaze` and `blaze-launcher` release (.github/blaze-cli-version) via
+# site/install.sh, configures Linux user namespaces and locked memory for sandboxing and io_uring,
+# preserves the v2 home store ($HOME/.blaze/v2) across warm ix runner snapshots, and pre-warms the
+# pinned toolchain records (`blaze warm-toolchain`). Zero cargo, zero rustc, zero rustup.
 name: blaze
-description: the release of blaze .github/blaze-version names, its toolchain, and the store main's runs pushed
+description: Install pinned v2 blaze + blaze-launcher (.github/blaze-cli-version), configure Linux sandbox/memlock, and warm toolchain records
 inputs:
-  job:
-    description: the job whose store this is (build, tests)
-    required: true
-  llvm:
-    description: also the pinned LLVM, as LLVM_SYS_231_PREFIX (true or false)
-    default: "false"
-  also:
-    description: another job whose store is pulled too (the tests job takes the build job's), or empty
-    default: ""
-outputs:
-  project:
-    description: the remote's project of this job's store, for the push after it
-    value: ${{ steps.install.outputs.project }}
+  warm-toolchain:
+    description: run `blaze warm-toolchain` after install (true or false)
+    default: "true"
+  require-launcher:
+    description: fail if `blaze-launcher` is absent beside `blaze` (true or false)
+    default: "true"
 runs:
   using: composite
   steps:
-    # `blaze test` runs every test in a sandbox made of namespaces a user makes, which
-    # Ubuntu's AppArmor keeps users from making unless told otherwise.
+    # `blaze test` and sandboxed proc-macros/build scripts use unprivileged user namespaces, which
+    # Ubuntu's AppArmor restricts unless cleared.
     - name: user namespaces
       if: runner.os == 'Linux'
       shell: bash
@@ -42,80 +23,153 @@ runs:
         if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
         fi
-    # The release .github/blaze-version names, not the newest canary: canaries come every 40
-    # minutes, sooner than a cold run (about an hour) ends and pushes, so with the newest every
-    # run whose canary changed blaze's sources would be cold. A pull request that moves the gate
-    # to a release built from other sources, and main's next run, are cold once; one that moves
-    # it to a release of the same sources keeps the store.
-    - name: blaze (the release .github/blaze-version names)
-      id: install
-      shell: bash
-      env:
-        JOB: ${{ inputs.job }}
-        ALSO: ${{ inputs.also }}
-      run: |
-        # Without --no-toolchain: install.sh has blaze fetch its toolchain now (`blaze toolchain`),
-        # as a user's install does, rather than at the first build.
-        sh install.sh --version "$(cat .github/blaze-version)" --verbose
-        said=$(blaze-engine --version)
-        version=$(echo "$said" | awk '$1 == "blaze" { print $2 }')
-        [ -n "$version" ] || { echo "::error::blaze-engine --version said no version: $said"; exit 1; }
-        echo "BLAZE_CACHE=$RUNNER_TEMP/blaze-store" >> "$GITHUB_ENV"
-        # No limit on the store: its default, a tenth of the free disk (about 3 GB on a hosted
-        # runner), left a third of main's packs unpulled ("318 left that do not fit under
-        # BLAZE_CACHE_MAX"), so a warm run still rebuilt what they held. A runner's disk lives
-        # for one job, so nothing needs collecting.
-        echo "BLAZE_CACHE_MAX=off" >> "$GITHUB_ENV"
-        build=$(blaze-engine cache build) || { echo "::error::blaze-engine cache build failed: blaze $version cannot say what its store keys are made with"; exit 1; }
-        [[ "$build" =~ ^[0-9a-f]{16}$ ]] || { echo "::error::blaze-engine cache build said '$build', not sixteen hex digits"; exit 1; }
-        echo "project=blaze-$RUNNER_OS-$RUNNER_ARCH-$JOB-$build" | tee -a "$GITHUB_OUTPUT"
-        if [ -n "$ALSO" ]; then
-          echo "also=blaze-$RUNNER_OS-$RUNNER_ARCH-$ALSO-$build" | tee -a "$GITHUB_OUTPUT"
-        fi
-    # The pinned LLVM, as a contributor outside Nix gets it (docs/contributing.md, "LLVM for
-    # `--features llvm`"): llvm.py fetches the archive llvm.json names for this host, checks its
-    # sha256 and unpacks it; crates/hir-ty-codegen/build.rs refuses any other prefix. Below
-    # /usr/local/lib because llvm-sys's build script names the prefix's `lib` to the linker, and a
-    # build script in blaze's sandbox may name only system directories of libraries
-    # (crates/blaze-cargo/src/cargo/directives.rs, SYSTEM). The same directory every run, so the
-    # store's runs of the build scripts that read LLVM_SYS_231_PREFIX are found.
-    - name: LLVM (the pin)
-      if: inputs.llvm == 'true'
-      shell: bash
-      run: |
-        case "$RUNNER_OS-$RUNNER_ARCH" in
-          Linux-X64) triple=x86_64-unknown-linux-gnu ;;
-          Linux-ARM64) triple=aarch64-unknown-linux-gnu ;;
-          macOS-ARM64) triple=aarch64-apple-darwin ;;
-          *) echo "::error::crates/hir-ty-codegen/llvm.json has no LLVM for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
-        esac
-        sudo mkdir -p /usr/local/lib/blaze-llvm
-        sudo chown "$(id -u):$(id -g)" /usr/local/lib/blaze-llvm
-        python3 .github/scripts/llvm.py fetch --target "$triple" --dir "/usr/local/lib/blaze-llvm/$triple"
-        echo "LLVM_SYS_231_PREFIX=/usr/local/lib/blaze-llvm/$triple" >> "$GITHUB_ENV"
-    # A cold store (a release of other sources, or a project main has not pushed yet) builds blaze in about
-    # 28 GB, more than a hosted runner's 16 (rcache, #664): swap lets that run finish, slowly,
-    # where it would be killed, and the warm runs after it never touch it.
-    - name: swap
+
+    # Raise RLIMIT_MEMLOCK on Runner.Worker so every later step inherits unlimited locked memory
+    # for io_uring registered buffers and pinned memory regions.
+    - name: locked memory
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        # On the disk with the most room: /mnt on x86-64, the root on AArch64, which has no /mnt.
-        disk=$(df --output=avail,target / /mnt 2>/dev/null | tail -n +2 | sort -n | tail -n 1 | awk '{ print $2 }')
-        swap="${disk%/}/blaze.swap"
-        sudo fallocate -l 20G "$swap"
-        sudo chmod 600 "$swap"
-        sudo mkswap "$swap" > /dev/null
-        sudo swapon "$swap"
-        free -g
-    - uses: ./.github/actions/blaze-remote
-      with:
-        mode: pull
-        project: ${{ steps.install.outputs.project }}
-    # What the other job compiled that this one asks for by the same keys, such as the
-    # libraries the build job compiled for the tests job's programs (harness/unittests.py).
-    - if: inputs.also != ''
-      uses: ./.github/actions/blaze-remote
-      with:
-        mode: pull
-        project: ${{ steps.install.outputs.also }}
+        worker=$(pgrep -o -f Runner.Worker) || { echo "::error::locked memory: no Runner.Worker process to raise RLIMIT_MEMLOCK of"; exit 1; }
+        sudo prlimit --pid "$worker" --memlock=unlimited:unlimited
+        prlimit --pid "$worker" --memlock
+    - name: locked memory is raised
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        [ "$(ulimit -l)" = unlimited ] || { echo "::error::locked memory: RLIMIT_MEMLOCK is $(ulimit -l) KiB in a step after it was raised"; exit 1; }
+
+    - name: install pinned v2 blaze (.github/blaze-cli-version)
+      id: install
+      shell: bash
+      env:
+        REQUIRE_LAUNCHER: ${{ inputs.require-launcher }}
+      run: |
+        set -euo pipefail
+        bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        export PATH="$bin:$PATH"
+        echo "$bin" >> "$GITHUB_PATH"
+        version="$(tr -d '[:space:]' < .github/blaze-cli-version)"
+        blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
+        export BLAZE_HOME="$blaze_home"
+        pinned_toolchain=""
+        if [ -f crates/blaze-toolchain/PINNED ]; then
+          pinned_toolchain="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+        fi
+
+        have=""
+        if [ -x "$bin/blaze" ]; then
+          have=$("$bin/blaze" --version 2>/dev/null | awk '$1 == "blaze" { print $2 }' || true)
+        fi
+        need_install=false
+        if [ "$have" != "$version" ]; then
+          need_install=true
+        elif [ "$REQUIRE_LAUNCHER" = "true" ] && [ ! -x "$bin/blaze-launcher" ]; then
+          need_install=true
+        elif [ -n "$pinned_toolchain" ] && [ ! -f "$blaze_home/v2/toolchain/$pinned_toolchain" ]; then
+          need_install=true
+        fi
+        if [ "$need_install" = "true" ]; then
+          if command -v timeout >/dev/null 2>&1; then
+            timeout -k 30 300 sh site/install.sh --version "$version" --no-toolchain --verbose
+          elif command -v gtimeout >/dev/null 2>&1; then
+            gtimeout -k 30 300 sh site/install.sh --version "$version" --no-toolchain --verbose
+          else
+            sh site/install.sh --version "$version" --no-toolchain --verbose
+          fi
+        fi
+
+        [ -x "$bin/blaze" ] || { echo "::error::blaze binary missing at $bin/blaze after install"; exit 1; }
+        if [ "$REQUIRE_LAUNCHER" = "true" ] && [ ! -x "$bin/blaze-launcher" ]; then
+          echo "::error::blaze-launcher missing at $bin/blaze-launcher (v2 release $version must bundle blaze-launcher)"
+          exit 1
+        fi
+        blaze --version
+
+        # Persistent v2 home store on warm ix runners (snapshot preserves $HOME/.blaze/v2 across jobs).
+        echo "BLAZE_HOME=$blaze_home" >> "$GITHUB_ENV"
+        if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
+          echo "BLAZE_STORE_MAX_GB=200" >> "$GITHUB_ENV"
+        else
+          echo "BLAZE_STORE_MAX_GB=0" >> "$GITHUB_ENV"
+        fi
+        mkdir -p "$blaze_home/v2"
+
+    # Pinned clang-23 shelf for Linux ARM64 deferred C tasks and clang probes (pins/clang.json).
+    # Cached under $BLAZE_HOME/v2/toolchain/clang/<sha256> across warm ix runner snapshots.
+    - name: ensure Linux ARM64 clang shelf (pins/clang.json)
+      if: runner.os == 'Linux' && runner.arch == 'ARM64'
+      shell: bash
+      run: |
+        set -euo pipefail
+        shelf_sha="9b27cf263d711aa6ebfd4045ab241d947bd09b3cd19ffa5728f48a80c9eb3a91"
+        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/v2/toolchain/clang"
+        shelf_dir="$shelf_root/$shelf_sha"
+        if [ ! -x "$shelf_dir/bin/clang-23" ] || [ ! -d "$shelf_dir/lib/clang/23" ]; then
+          mkdir -p "$shelf_root"
+          archive="$shelf_root/$shelf_sha.tar.xz"
+          timeout -k 30 600 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/LLVM-23.1.4-Linux-ARM64.tar.xz" \
+            -o "$archive.part"
+          echo "$shelf_sha  $archive.part" | sha256sum -c -
+          mv -f "$archive.part" "$archive"
+          stage="$shelf_dir.stage.$$"
+          rm -rf "$stage" && mkdir -p "$stage"
+          timeout -k 30 300 tar -xJf "$archive" -C "$stage" --strip-components=1 \
+            LLVM-23.1.4-Linux-ARM64/bin/clang \
+            LLVM-23.1.4-Linux-ARM64/bin/clang++ \
+            LLVM-23.1.4-Linux-ARM64/bin/clang-23 \
+            LLVM-23.1.4-Linux-ARM64/bin/lld \
+            LLVM-23.1.4-Linux-ARM64/bin/ld.lld \
+            LLVM-23.1.4-Linux-ARM64/bin/llvm-ar \
+            LLVM-23.1.4-Linux-ARM64/bin/llvm-nm \
+            LLVM-23.1.4-Linux-ARM64/lib/clang
+          rm -rf "$shelf_dir" && mv "$stage" "$shelf_dir"
+          rm -f "$archive"
+        fi
+
+    # Pinned clang-23 shelf for macOS ARM64 deferred C tasks and clang probes (pins/clang.json).
+    - name: ensure macOS ARM64 clang shelf (pins/clang.json)
+      if: runner.os == 'macOS' && runner.arch == 'ARM64'
+      shell: bash
+      run: |
+        set -euo pipefail
+        shelf_sha="5d3179db39adeca5b17a34d82708fe976bc60e055b05fe557878fb3fb64d39ef"
+        shelf_root="${BLAZE_HOME:-$HOME/.blaze}/v2/toolchain/clang"
+        shelf_dir="$shelf_root/$shelf_sha"
+        if [ ! -x "$shelf_dir/bin/clang-23" ] || [ ! -d "$shelf_dir/lib/clang/23" ]; then
+          mkdir -p "$shelf_root"
+          archive="$shelf_root/$shelf_sha.tar.xz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 600 \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/LLVM-23.1.4-macOS-ARM64.tar.xz" \
+            -o "$archive.part"
+          echo "$shelf_sha  $archive.part" | shasum -a 256 -c -
+          mv -f "$archive.part" "$archive"
+          stage="$shelf_dir.stage.$$"
+          rm -rf "$stage" && mkdir -p "$stage"
+          tar -xJf "$archive" -C "$stage" --strip-components=1 \
+            LLVM-23.1.4-macOS-ARM64/bin/clang \
+            LLVM-23.1.4-macOS-ARM64/bin/clang++ \
+            LLVM-23.1.4-macOS-ARM64/bin/clang-23 \
+            LLVM-23.1.4-macOS-ARM64/bin/lld \
+            LLVM-23.1.4-macOS-ARM64/bin/ld64.lld \
+            LLVM-23.1.4-macOS-ARM64/bin/llvm-ar \
+            LLVM-23.1.4-macOS-ARM64/bin/llvm-nm \
+            LLVM-23.1.4-macOS-ARM64/lib/libclang.dylib \
+            LLVM-23.1.4-macOS-ARM64/lib/clang
+          rm -rf "$shelf_dir" && mv "$stage" "$shelf_dir"
+          rm -f "$archive"
+        fi
+
+    - name: warm toolchain records
+      if: inputs.warm-toolchain == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v timeout >/dev/null 2>&1; then
+          timeout -k 30 600 blaze warm-toolchain
+        elif command -v gtimeout >/dev/null 2>&1; then
+          gtimeout -k 30 600 blaze warm-toolchain
+        else
+          blaze warm-toolchain
+        fi

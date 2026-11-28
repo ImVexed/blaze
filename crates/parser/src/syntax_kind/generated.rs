@@ -142,6 +142,7 @@ pub enum SyntaxKind {
     OPTIONS_KW,
     OUT_KW,
     PATTERN_TYPE_KW,
+    PIN_KW,
     PRESERVES_FLAGS_KW,
     PURE_KW,
     RAW_KW,
@@ -225,6 +226,7 @@ pub enum SyntaxKind {
     FOR_TYPE,
     GENERIC_ARG_LIST,
     GENERIC_PARAM_LIST,
+    GUARD_PAT,
     IDENT_PAT,
     IF_EXPR,
     IMPL,
@@ -340,13 +342,51 @@ pub enum SyntaxKind {
     WILDCARD_PAT,
     YEET_EXPR,
     YIELD_EXPR,
+    // Out of the generated order, after every other kind, so that each of those keeps its
+    // number: hir-def's persisted source map and span's AST id map store kinds as numbers.
+    UNWRAP_BINDER_KW,
+    WRAP_BINDER_KW,
+    UNSAFE_BINDER_CAST_EXPR,
+    UNSAFE_BINDER_TYPE,
+    // blaze_verify's specification clauses (docs/v2/plan/design/verus.md), after the others too.
+    DECREASES_KW,
+    ENSURES_KW,
+    INVARIANT_KW,
+    RECOMMENDS_KW,
+    REQUIRES_KW,
+    SPEC_CLAUSE,
+    // `#![blaze::uniq]`'s `uniq` (docs/v2/plan/design/edition.md, change 10), after the others
+    // too. Only ever a contextual kind: where the grammar takes it as the keyword it goes in
+    // the tree as a `MUT_KW` token, so no tree holds this kind.
+    UNIQ_KW,
+    // blaze's error unions (`#![blaze::error_unions]`, docs/v2/plan/design/edition.md), after
+    // the others too.
+    UNION_TYPE,
+    // blaze's record types (`#![blaze::records]`, docs/v2/plan/design/records.md), after the
+    // others too.
+    RECORD_TYPE,
+    // An outline lexer's token for a whole `fn` body (`LexedStr::new_outline`), after the
+    // others too. Only a lexer token: the parser's input has it as a `{` of this contextual
+    // kind, which the parser takes as a lazy `BLOCK_EXPR`, so no tree holds this kind.
+    LAZY_BODY,
+    // Contextual `inline` keyword before `for` (`inline for x in expr { ... }`), after the
+    // others too so every earlier kind keeps its discriminant.
+    INLINE_KW,
+    // Postfix `.do` suspension expression (`expr.do`, docs/v2/plan/design/sans-io-machines.md),
+    // after the others too so every earlier kind keeps its discriminant.
+    DO_EXPR,
+    // Lexical `defer { ... }` cleanup expression (`docs/v2/plan/design/sans-io-machines.md`),
+    // after the others too so every earlier kind keeps its discriminant.
+    DEFER_EXPR,
+    // Contextual `defer` keyword before `{` (`defer { ... }`), after the others too.
+    DEFER_KW,
     #[doc(hidden)]
     __LAST,
 }
 use self::SyntaxKind::*;
 impl SyntaxKind {
     #[allow(unreachable_patterns)]
-    pub const fn text(self) -> &'static str {
+    pub const fn fixed_text(self) -> Option<&'static str> {
         match self {
             TOMBSTONE
             | EOF
@@ -415,6 +455,7 @@ impl SyntaxKind {
             | FOR_TYPE
             | GENERIC_ARG_LIST
             | GENERIC_PARAM_LIST
+            | GUARD_PAT
             | IDENT_PAT
             | IF_EXPR
             | IMPL
@@ -455,6 +496,14 @@ impl SyntaxKind {
             | NEVER_TYPE
             | NOT_NULL
             | OFFSET_OF_EXPR
+            | UNSAFE_BINDER_CAST_EXPR
+            | UNSAFE_BINDER_TYPE
+            | SPEC_CLAUSE
+            | UNION_TYPE
+            | RECORD_TYPE
+            | LAZY_BODY
+            | DO_EXPR
+            | DEFER_EXPR
             | OR_PAT
             | PARAM
             | PARAM_LIST
@@ -539,149 +588,160 @@ impl SyntaxKind {
             | NEWLINE
             | OUTER_DOC_COMMENT
             | SHEBANG
-            | WHITESPACE => panic!("no text for these `SyntaxKind`s"),
-            DOLLAR => "$",
-            SEMICOLON => ";",
-            COMMA => ",",
-            L_PAREN => "(",
-            R_PAREN => ")",
-            L_CURLY => "{",
-            R_CURLY => "}",
-            L_BRACK => "[",
-            R_BRACK => "]",
-            L_ANGLE => "<",
-            R_ANGLE => ">",
-            AT => "@",
-            POUND => "#",
-            TILDE => "~",
-            QUESTION => "?",
-            AMP => "&",
-            PIPE => "|",
-            PLUS => "+",
-            STAR => "*",
-            SLASH => "/",
-            CARET => "^",
-            PERCENT => "%",
-            UNDERSCORE => "_",
-            DOT => ".",
-            DOT2 => "..",
-            DOT3 => "...",
-            DOT2EQ => "..=",
-            COLON => ":",
-            COLON2 => "::",
-            EQ => "=",
-            EQ2 => "==",
-            FAT_ARROW => "=>",
-            BANG => "!",
-            NEQ => "!=",
-            MINUS => "-",
-            THIN_ARROW => "->",
-            LTEQ => "<=",
-            GTEQ => ">=",
-            PLUSEQ => "+=",
-            MINUSEQ => "-=",
-            PIPEEQ => "|=",
-            AMPEQ => "&=",
-            CARETEQ => "^=",
-            SLASHEQ => "/=",
-            STAREQ => "*=",
-            PERCENTEQ => "%=",
-            AMP2 => "&&",
-            PIPE2 => "||",
-            SHL => "<<",
-            SHR => ">>",
-            SHLEQ => "<<=",
-            SHREQ => ">>=",
-            SELF_TYPE_KW => "Self",
-            ABSTRACT_KW => "abstract",
-            AS_KW => "as",
-            BECOME_KW => "become",
-            BOX_KW => "box",
-            BREAK_KW => "break",
-            CONST_KW => "const",
-            CONTINUE_KW => "continue",
-            CRATE_KW => "crate",
-            DO_KW => "do",
-            ELSE_KW => "else",
-            ENUM_KW => "enum",
-            EXTERN_KW => "extern",
-            FALSE_KW => "false",
-            FINAL_KW => "final",
-            FN_KW => "fn",
-            FOR_KW => "for",
-            IF_KW => "if",
-            IMPL_KW => "impl",
-            IN_KW => "in",
-            LET_KW => "let",
-            LOOP_KW => "loop",
-            MACRO_KW => "macro",
-            MATCH_KW => "match",
-            MOD_KW => "mod",
-            MOVE_KW => "move",
-            MUT_KW => "mut",
-            OVERRIDE_KW => "override",
-            PRIV_KW => "priv",
-            PUB_KW => "pub",
-            REF_KW => "ref",
-            RETURN_KW => "return",
-            SELF_KW => "self",
-            STATIC_KW => "static",
-            STRUCT_KW => "struct",
-            SUPER_KW => "super",
-            TRAIT_KW => "trait",
-            TRUE_KW => "true",
-            TYPE_KW => "type",
-            TYPEOF_KW => "typeof",
-            UNSAFE_KW => "unsafe",
-            UNSIZED_KW => "unsized",
-            USE_KW => "use",
-            VIRTUAL_KW => "virtual",
-            WHERE_KW => "where",
-            WHILE_KW => "while",
-            YIELD_KW => "yield",
-            ASM_KW => "asm",
-            ATT_SYNTAX_KW => "att_syntax",
-            AUTO_KW => "auto",
-            BIKESHED_KW => "bikeshed",
-            BUILTIN_KW => "builtin",
-            CFG_KW => "cfg",
-            CFG_ATTR_KW => "cfg_attr",
-            CLOBBER_ABI_KW => "clobber_abi",
-            DEFAULT_KW => "default",
-            DEREF_KW => "deref",
-            DYN_KW => "dyn",
-            FORMAT_ARGS_KW => "format_args",
-            GLOBAL_ASM_KW => "global_asm",
-            INCLUDE_BYTES_KW => "include_bytes",
-            INLATEOUT_KW => "inlateout",
-            INOUT_KW => "inout",
-            IS_KW => "is",
-            LABEL_KW => "label",
-            LATEOUT_KW => "lateout",
-            MACRO_RULES_KW => "macro_rules",
-            MAY_UNWIND_KW => "may_unwind",
-            NAKED_ASM_KW => "naked_asm",
-            NOMEM_KW => "nomem",
-            NORETURN_KW => "noreturn",
-            NOSTACK_KW => "nostack",
-            NULL_KW => "null",
-            OFFSET_OF_KW => "offset_of",
-            OPTIONS_KW => "options",
-            OUT_KW => "out",
-            PATTERN_TYPE_KW => "pattern_type",
-            PRESERVES_FLAGS_KW => "preserves_flags",
-            PURE_KW => "pure",
-            RAW_KW => "raw",
-            READONLY_KW => "readonly",
-            SAFE_KW => "safe",
-            SYM_KW => "sym",
-            UNION_KW => "union",
-            YEET_KW => "yeet",
-            ASYNC_KW => "async",
-            AWAIT_KW => "await",
-            DYN_KW => "dyn",
-            GEN_KW => "gen",
-            TRY_KW => "try",
+            | WHITESPACE => None,
+            DOLLAR => Some("$"),
+            SEMICOLON => Some(";"),
+            COMMA => Some(","),
+            L_PAREN => Some("("),
+            R_PAREN => Some(")"),
+            L_CURLY => Some("{"),
+            R_CURLY => Some("}"),
+            L_BRACK => Some("["),
+            R_BRACK => Some("]"),
+            L_ANGLE => Some("<"),
+            R_ANGLE => Some(">"),
+            AT => Some("@"),
+            POUND => Some("#"),
+            TILDE => Some("~"),
+            QUESTION => Some("?"),
+            AMP => Some("&"),
+            PIPE => Some("|"),
+            PLUS => Some("+"),
+            STAR => Some("*"),
+            SLASH => Some("/"),
+            CARET => Some("^"),
+            PERCENT => Some("%"),
+            UNDERSCORE => Some("_"),
+            DOT => Some("."),
+            DOT2 => Some(".."),
+            DOT3 => Some("..."),
+            DOT2EQ => Some("..="),
+            COLON => Some(":"),
+            COLON2 => Some("::"),
+            EQ => Some("="),
+            EQ2 => Some("=="),
+            FAT_ARROW => Some("=>"),
+            BANG => Some("!"),
+            NEQ => Some("!="),
+            MINUS => Some("-"),
+            THIN_ARROW => Some("->"),
+            LTEQ => Some("<="),
+            GTEQ => Some(">="),
+            PLUSEQ => Some("+="),
+            MINUSEQ => Some("-="),
+            PIPEEQ => Some("|="),
+            AMPEQ => Some("&="),
+            CARETEQ => Some("^="),
+            SLASHEQ => Some("/="),
+            STAREQ => Some("*="),
+            PERCENTEQ => Some("%="),
+            AMP2 => Some("&&"),
+            PIPE2 => Some("||"),
+            SHL => Some("<<"),
+            SHR => Some(">>"),
+            SHLEQ => Some("<<="),
+            SHREQ => Some(">>="),
+            SELF_TYPE_KW => Some("Self"),
+            ABSTRACT_KW => Some("abstract"),
+            AS_KW => Some("as"),
+            BECOME_KW => Some("become"),
+            BOX_KW => Some("box"),
+            BREAK_KW => Some("break"),
+            CONST_KW => Some("const"),
+            CONTINUE_KW => Some("continue"),
+            CRATE_KW => Some("crate"),
+            DO_KW => Some("do"),
+            ELSE_KW => Some("else"),
+            ENUM_KW => Some("enum"),
+            EXTERN_KW => Some("extern"),
+            FALSE_KW => Some("false"),
+            FINAL_KW => Some("final"),
+            FN_KW => Some("fn"),
+            FOR_KW => Some("for"),
+            IF_KW => Some("if"),
+            IMPL_KW => Some("impl"),
+            IN_KW => Some("in"),
+            LET_KW => Some("let"),
+            LOOP_KW => Some("loop"),
+            MACRO_KW => Some("macro"),
+            MATCH_KW => Some("match"),
+            MOD_KW => Some("mod"),
+            MOVE_KW => Some("move"),
+            MUT_KW => Some("mut"),
+            OVERRIDE_KW => Some("override"),
+            PRIV_KW => Some("priv"),
+            PUB_KW => Some("pub"),
+            REF_KW => Some("ref"),
+            RETURN_KW => Some("return"),
+            SELF_KW => Some("self"),
+            STATIC_KW => Some("static"),
+            STRUCT_KW => Some("struct"),
+            SUPER_KW => Some("super"),
+            TRAIT_KW => Some("trait"),
+            TRUE_KW => Some("true"),
+            TYPE_KW => Some("type"),
+            TYPEOF_KW => Some("typeof"),
+            UNSAFE_KW => Some("unsafe"),
+            UNSIZED_KW => Some("unsized"),
+            USE_KW => Some("use"),
+            VIRTUAL_KW => Some("virtual"),
+            WHERE_KW => Some("where"),
+            WHILE_KW => Some("while"),
+            YIELD_KW => Some("yield"),
+            ASM_KW => Some("asm"),
+            ATT_SYNTAX_KW => Some("att_syntax"),
+            AUTO_KW => Some("auto"),
+            BIKESHED_KW => Some("bikeshed"),
+            BUILTIN_KW => Some("builtin"),
+            CFG_KW => Some("cfg"),
+            CFG_ATTR_KW => Some("cfg_attr"),
+            CLOBBER_ABI_KW => Some("clobber_abi"),
+            DEFAULT_KW => Some("default"),
+            DEREF_KW => Some("deref"),
+            DYN_KW => Some("dyn"),
+            FORMAT_ARGS_KW => Some("format_args"),
+            GLOBAL_ASM_KW => Some("global_asm"),
+            INCLUDE_BYTES_KW => Some("include_bytes"),
+            INLATEOUT_KW => Some("inlateout"),
+            INOUT_KW => Some("inout"),
+            IS_KW => Some("is"),
+            LABEL_KW => Some("label"),
+            LATEOUT_KW => Some("lateout"),
+            MACRO_RULES_KW => Some("macro_rules"),
+            MAY_UNWIND_KW => Some("may_unwind"),
+            NAKED_ASM_KW => Some("naked_asm"),
+            NOMEM_KW => Some("nomem"),
+            NORETURN_KW => Some("noreturn"),
+            NOSTACK_KW => Some("nostack"),
+            NULL_KW => Some("null"),
+            OFFSET_OF_KW => Some("offset_of"),
+            OPTIONS_KW => Some("options"),
+            OUT_KW => Some("out"),
+            PATTERN_TYPE_KW => Some("pattern_type"),
+            PIN_KW => Some("pin"),
+            PRESERVES_FLAGS_KW => Some("preserves_flags"),
+            PURE_KW => Some("pure"),
+            RAW_KW => Some("raw"),
+            READONLY_KW => Some("readonly"),
+            SAFE_KW => Some("safe"),
+            SYM_KW => Some("sym"),
+            UNION_KW => Some("union"),
+            UNWRAP_BINDER_KW => Some("unwrap_binder"),
+            WRAP_BINDER_KW => Some("wrap_binder"),
+            DECREASES_KW => Some("decreases"),
+            ENSURES_KW => Some("ensures"),
+            INVARIANT_KW => Some("invariant"),
+            RECOMMENDS_KW => Some("recommends"),
+            REQUIRES_KW => Some("requires"),
+            UNIQ_KW => Some("uniq"),
+            INLINE_KW => Some("inline"),
+            DEFER_KW => Some("defer"),
+            YEET_KW => Some("yeet"),
+            ASYNC_KW => Some("async"),
+            AWAIT_KW => Some("await"),
+            DYN_KW => Some("dyn"),
+            GEN_KW => Some("gen"),
+            TRY_KW => Some("try"),
         }
     }
     #[doc = r" Checks whether this syntax kind is a strict keyword for the given edition."]
@@ -779,6 +839,7 @@ impl SyntaxKind {
             OPTIONS_KW => true,
             OUT_KW => true,
             PATTERN_TYPE_KW => true,
+            PIN_KW => true,
             PRESERVES_FLAGS_KW => true,
             PURE_KW => true,
             RAW_KW => true,
@@ -786,6 +847,16 @@ impl SyntaxKind {
             SAFE_KW => true,
             SYM_KW => true,
             UNION_KW => true,
+            UNWRAP_BINDER_KW => true,
+            WRAP_BINDER_KW => true,
+            DECREASES_KW => true,
+            ENSURES_KW => true,
+            INVARIANT_KW => true,
+            RECOMMENDS_KW => true,
+            REQUIRES_KW => true,
+            UNIQ_KW => true,
+            INLINE_KW => true,
+            DEFER_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -877,6 +948,7 @@ impl SyntaxKind {
             OPTIONS_KW => true,
             OUT_KW => true,
             PATTERN_TYPE_KW => true,
+            PIN_KW => true,
             PRESERVES_FLAGS_KW => true,
             PURE_KW => true,
             RAW_KW => true,
@@ -884,6 +956,16 @@ impl SyntaxKind {
             SAFE_KW => true,
             SYM_KW => true,
             UNION_KW => true,
+            UNWRAP_BINDER_KW => true,
+            WRAP_BINDER_KW => true,
+            DECREASES_KW => true,
+            ENSURES_KW => true,
+            INVARIANT_KW => true,
+            RECOMMENDS_KW => true,
+            REQUIRES_KW => true,
+            UNIQ_KW => true,
+            INLINE_KW => true,
+            DEFER_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -948,107 +1030,26 @@ impl SyntaxKind {
     pub fn is_literal(self) -> bool {
         matches!(self, BYTE | BYTE_STRING | CHAR | C_STRING | FLOAT_NUMBER | INT_NUMBER | STRING)
     }
+    #[doc = r" The strict or reserved keyword `ident` is in `edition`: `keywords.rs`'s perfect hash."]
+    #[inline]
     pub fn from_keyword(ident: &str, edition: Edition) -> Option<SyntaxKind> {
-        let kw = match ident {
-            "Self" => SELF_TYPE_KW,
-            "abstract" => ABSTRACT_KW,
-            "as" => AS_KW,
-            "become" => BECOME_KW,
-            "box" => BOX_KW,
-            "break" => BREAK_KW,
-            "const" => CONST_KW,
-            "continue" => CONTINUE_KW,
-            "crate" => CRATE_KW,
-            "do" => DO_KW,
-            "else" => ELSE_KW,
-            "enum" => ENUM_KW,
-            "extern" => EXTERN_KW,
-            "false" => FALSE_KW,
-            "final" => FINAL_KW,
-            "fn" => FN_KW,
-            "for" => FOR_KW,
-            "if" => IF_KW,
-            "impl" => IMPL_KW,
-            "in" => IN_KW,
-            "let" => LET_KW,
-            "loop" => LOOP_KW,
-            "macro" => MACRO_KW,
-            "match" => MATCH_KW,
-            "mod" => MOD_KW,
-            "move" => MOVE_KW,
-            "mut" => MUT_KW,
-            "override" => OVERRIDE_KW,
-            "priv" => PRIV_KW,
-            "pub" => PUB_KW,
-            "ref" => REF_KW,
-            "return" => RETURN_KW,
-            "self" => SELF_KW,
-            "static" => STATIC_KW,
-            "struct" => STRUCT_KW,
-            "super" => SUPER_KW,
-            "trait" => TRAIT_KW,
-            "true" => TRUE_KW,
-            "type" => TYPE_KW,
-            "typeof" => TYPEOF_KW,
-            "unsafe" => UNSAFE_KW,
-            "unsized" => UNSIZED_KW,
-            "use" => USE_KW,
-            "virtual" => VIRTUAL_KW,
-            "where" => WHERE_KW,
-            "while" => WHILE_KW,
-            "yield" => YIELD_KW,
-            "async" if Edition::Edition2018 <= edition => ASYNC_KW,
-            "await" if Edition::Edition2018 <= edition => AWAIT_KW,
-            "dyn" if Edition::Edition2018 <= edition => DYN_KW,
-            "gen" if Edition::Edition2024 <= edition => GEN_KW,
-            "try" if Edition::Edition2018 <= edition => TRY_KW,
-            _ => return None,
-        };
-        Some(kw)
+        super::keywords::strict(ident, edition)
     }
+    #[doc = r" [`SyntaxKind::from_keyword`] of the identifier `text[start..start + len]`, read with"]
+    #[doc = r" one 8-byte load where `text` has 8 bytes at `start`."]
+    #[inline]
+    pub fn from_keyword_in(
+        text: &[u8],
+        start: usize,
+        len: usize,
+        edition: Edition,
+    ) -> Option<SyntaxKind> {
+        super::keywords::strict_in(text, start, len, edition)
+    }
+    #[doc = r" The contextual keyword `ident` is in `edition`: `keywords.rs`'s perfect hash."]
+    #[inline]
     pub fn from_contextual_keyword(ident: &str, edition: Edition) -> Option<SyntaxKind> {
-        let kw = match ident {
-            "asm" => ASM_KW,
-            "att_syntax" => ATT_SYNTAX_KW,
-            "auto" => AUTO_KW,
-            "bikeshed" => BIKESHED_KW,
-            "builtin" => BUILTIN_KW,
-            "cfg" => CFG_KW,
-            "cfg_attr" => CFG_ATTR_KW,
-            "clobber_abi" => CLOBBER_ABI_KW,
-            "default" => DEFAULT_KW,
-            "deref" => DEREF_KW,
-            "dyn" if edition < Edition::Edition2018 => DYN_KW,
-            "format_args" => FORMAT_ARGS_KW,
-            "global_asm" => GLOBAL_ASM_KW,
-            "include_bytes" => INCLUDE_BYTES_KW,
-            "inlateout" => INLATEOUT_KW,
-            "inout" => INOUT_KW,
-            "is" => IS_KW,
-            "label" => LABEL_KW,
-            "lateout" => LATEOUT_KW,
-            "macro_rules" => MACRO_RULES_KW,
-            "may_unwind" => MAY_UNWIND_KW,
-            "naked_asm" => NAKED_ASM_KW,
-            "nomem" => NOMEM_KW,
-            "noreturn" => NORETURN_KW,
-            "nostack" => NOSTACK_KW,
-            "null" => NULL_KW,
-            "offset_of" => OFFSET_OF_KW,
-            "options" => OPTIONS_KW,
-            "out" => OUT_KW,
-            "pattern_type" => PATTERN_TYPE_KW,
-            "preserves_flags" => PRESERVES_FLAGS_KW,
-            "pure" => PURE_KW,
-            "raw" => RAW_KW,
-            "readonly" => READONLY_KW,
-            "safe" => SAFE_KW,
-            "sym" => SYM_KW,
-            "union" => UNION_KW,
-            "yeet" => YEET_KW,
-            _ => return None,
-        };
-        Some(kw)
+        super::keywords::contextual(ident, edition)
     }
     pub fn from_char(c: char) -> Option<SyntaxKind> {
         let tok = match c {
@@ -1217,6 +1218,7 @@ macro_rules ! T_ {
     [options] => { $ crate :: SyntaxKind :: OPTIONS_KW };
     [out] => { $ crate :: SyntaxKind :: OUT_KW };
     [pattern_type] => { $ crate :: SyntaxKind :: PATTERN_TYPE_KW };
+    [pin] => { $ crate :: SyntaxKind :: PIN_KW };
     [preserves_flags] => { $ crate :: SyntaxKind :: PRESERVES_FLAGS_KW };
     [pure] => { $ crate :: SyntaxKind :: PURE_KW };
     [raw] => { $ crate :: SyntaxKind :: RAW_KW };
@@ -1224,6 +1226,16 @@ macro_rules ! T_ {
     [safe] => { $ crate :: SyntaxKind :: SAFE_KW };
     [sym] => { $ crate :: SyntaxKind :: SYM_KW };
     [union] => { $ crate :: SyntaxKind :: UNION_KW };
+    [unwrap_binder] => { $ crate :: SyntaxKind :: UNWRAP_BINDER_KW };
+    [wrap_binder] => { $ crate :: SyntaxKind :: WRAP_BINDER_KW };
+    [decreases] => { $ crate :: SyntaxKind :: DECREASES_KW };
+    [ensures] => { $ crate :: SyntaxKind :: ENSURES_KW };
+    [invariant] => { $ crate :: SyntaxKind :: INVARIANT_KW };
+    [recommends] => { $ crate :: SyntaxKind :: RECOMMENDS_KW };
+    [requires] => { $ crate :: SyntaxKind :: REQUIRES_KW };
+    [uniq] => { $ crate :: SyntaxKind :: UNIQ_KW };
+    [inline] => { $ crate :: SyntaxKind :: INLINE_KW };
+    [defer] => { $ crate :: SyntaxKind :: DEFER_KW };
     [yeet] => { $ crate :: SyntaxKind :: YEET_KW };
     [async] => { $ crate :: SyntaxKind :: ASYNC_KW };
     [await] => { $ crate :: SyntaxKind :: AWAIT_KW };

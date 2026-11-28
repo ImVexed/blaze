@@ -1,0 +1,64 @@
+# The gate: every check the tree is held to without compiling the workspace, one row a check, in
+# order. Both `just lint` and blaze.yaml's `scripts` job run this exact list via
+# scripts/src/bin/gate.rs (zero Python).
+#
+# A row:  name | seconds | base | command
+#   name     unique, what the run prints
+#   seconds  its timeout (rule 69): an expiry is its failure, named, never retried
+#   base     `base`: appends `"base": "<sha>"` to the trailing JSON object; `-`: takes none
+#   command  bash, run from the checkout's root; `$BLAZE_SCRIPTS` is the built scripts' directory
+
+# The agent rules: scripts/src/bin/rules.rs selftest and AGENTS.md / skills match what it generates.
+agent rules selftest | 120 | - | "$BLAZE_SCRIPTS/rules" selftest
+agent rules | 120 | - | "$BLAZE_SCRIPTS/rules" '{"command": "check"}'
+# The agent knowledge base: scripts/src/bin/kb.rs selftest and agents/kb/*.jsonl schema + sort check.
+kb selftest | 120 | - | "$BLAZE_SCRIPTS/kb" selftest
+kb check | 120 | - | "$BLAZE_SCRIPTS/kb" '{"command": "check"}'
+# Docs front matter, index (docs/README.md), and Python allowlist (only shrinks).
+docs selftest | 120 | - | "$BLAZE_SCRIPTS/docs" selftest
+docs | 300 | - | "$BLAZE_SCRIPTS/docs" check
+# No new place in blaze's code starts rustc, rustdoc or cargo (docs/no-rustc.md).
+rustc sites | 300 | - | "$BLAZE_SCRIPTS/rustcsites"
+# Which packages a change touches.
+changed selftest | 120 | - | "$BLAZE_SCRIPTS/changed" selftest
+# Every stated invariant has a control beside it, and docs/v2/plan/invariants.md lists them.
+invariants selftest | 120 | - | "$BLAZE_SCRIPTS/invariants" selftest
+invariants | 300 | - | "$BLAZE_SCRIPTS/invariants" '{"command": "check"}'
+# The Lean proof sources (pure Rust port: zero Python).
+lean sources selftest | 120 | - | "$BLAZE_SCRIPTS/lean_gate" selftest
+lean sources | 300 | - | "$BLAZE_SCRIPTS/lean_gate" '{"command": "sources"}'
+# blaze's registry of rustc's lints matches library/UPSTREAM.
+lint table selftest | 120 | - | "$BLAZE_SCRIPTS/lint_table" selftest
+lint table | 300 | - | "$BLAZE_SCRIPTS/lint_table" '{"command": "check"}'
+# Each hash domain in crates/ is written once outside tests and documented in caches.md.
+hash domains | 300 | - | "$BLAZE_SCRIPTS/domains" '{"root": "."}'
+# The ratchets: global heap, untyped errors, third-party packages, manifests, sys imports,
+# std/alloc, sans-io, stops, clones, casts, recursion, dups, layouts.
+global heap selftest | 120 | - | "$BLAZE_SCRIPTS/allocs" selftest
+global heap | 300 | base | "$BLAZE_SCRIPTS/allocs" '{"command": "check"}'
+untyped errors selftest | 120 | - | "$BLAZE_SCRIPTS/untyped" selftest
+untyped errors | 300 | base | "$BLAZE_SCRIPTS/untyped" '{"command": "check"}'
+third party selftest | 120 | - | "$BLAZE_SCRIPTS/thirdparty" selftest
+third party (and reached) | 300 | base | "$BLAZE_SCRIPTS/thirdparty" '{"command": "check"}'
+manifests | 120 | - | "$BLAZE_SCRIPTS/thirdparty" '{"command": "manifests-check"}'
+sys imports selftest | 120 | - | "$BLAZE_SCRIPTS/sys_imports" selftest
+ambient selftest | 120 | - | "$BLAZE_SCRIPTS/ambient" selftest
+std and alloc | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "check"}'
+sans-io and bare | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "sansio-check"}'
+std and alloc in tests | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "tests-check"}'
+heap from nowhere | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "heap-check"}'
+ambient reach | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "reach-check"}'
+producer strings | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "producers-check"}'
+stops selftest | 120 | - | "$BLAZE_SCRIPTS/stops" selftest
+stops | 300 | base | "$BLAZE_SCRIPTS/stops" '{"command": "check"}'
+clones selftest | 120 | - | "$BLAZE_SCRIPTS/clones" selftest
+clones | 300 | base | "$BLAZE_SCRIPTS/clones" '{"command": "check"}'
+casts selftest | 120 | - | "$BLAZE_SCRIPTS/casts" selftest
+casts | 300 | base | "$BLAZE_SCRIPTS/casts" '{"command": "check"}'
+recursion selftest | 120 | - | "$BLAZE_SCRIPTS/recursion" selftest
+recursion | 300 | base | "$BLAZE_SCRIPTS/recursion" '{"command": "check"}'
+dups selftest | 120 | - | "$BLAZE_SCRIPTS/dups" selftest
+layouts selftest | 120 | - | "$BLAZE_SCRIPTS/layouts" selftest
+layouts | 300 | base | "$BLAZE_SCRIPTS/layouts" '{"command": "check"}'
+# The runner's own selftest.
+gate selftest | 120 | - | "$BLAZE_SCRIPTS/gate" selftest

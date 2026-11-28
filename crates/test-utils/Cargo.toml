@@ -13,14 +13,19 @@ rust-version.workspace = true
 doctest = false
 
 [dependencies]
+blaze-hash.workspace = true
 # Avoid adding deps here, this crate is widely used in tests it should compile fast!
-dissimilar = "1.0.10"
-text-size.workspace = true
-rustc-hash.workspace = true
+dissimilar.workspace = true
+blaze-text-size.workspace = true
+# `blaze_core::lock::Lock` around the files `expect!` rewrites under `UPDATE_EXPECT`.
+blaze-core.workspace = true
 
 paths.workspace = true
 stdx.workspace = true
-profile.workspace = true
+
+[dev-dependencies]
+# The round trip of `expect!`'s literals, as a property with its planted-bug control.
+blaze-sim.workspace = true
 
 [lints]
 workspace = true

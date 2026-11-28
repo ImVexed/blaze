@@ -2,18 +2,20 @@
 //! `src/util/canonical_url.rs` and `cargo-util-schemas`' `core/source_kind.rs` of cargo 1.99.0
 //! (5f94df4789).
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use blaze_ids::{ContentId, Domain, Interner, Shards, Sharded};
+use blaze_semver::{Limits, Version};
+use std::alloc::Global;
 use std::cmp::{self, Ordering};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
-
-use anyhow::{Result, anyhow, bail};
 use url::Url;
 
+use crate::error::SourceError;
 use crate::interning::InternedString;
+
+type Result<T, E = SourceError> = std::result::Result<T, E>;
 
 /// The git index of crates.io, which is what `Cargo.lock` and package ids name crates.io by,
 /// whichever protocol fetches it.
@@ -174,7 +176,7 @@ impl CanonicalUrl {
         let mut url = url.clone();
 
         if url.cannot_be_a_base() {
-            bail!("invalid url `{}`: cannot-be-a-base-URLs are not supported", url)
+            return Err(SourceError::CannotBeABase { url: url.to_string() });
         }
 
         if url.path().ends_with('/') {
@@ -249,20 +251,44 @@ impl PartialEq for SourceIdInner {
     }
 }
 
-static SOURCE_ID_CACHE: OnceLock<Mutex<FxHashSet<&'static SourceIdInner>>> = OnceLock::new();
+/// Every source id, by the content ID of what [`SourceIdInner`]'s `Eq` compares (its `Hash`
+/// covers exactly that): a hit is lock-free probes and no allocation.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the process's interner: a `SourceId` is a `&'static` into it, compared by address, so there is one per process"
+)]
+static SOURCE_IDS: std::sync::OnceLock<Sharded<SourceIdInner>> = std::sync::OnceLock::new();
+static SOURCE_ID: Domain = Domain::new("blaze-source source id 1");
 
-/// The first name each registry was given. An id interned before its named twin (a lock
-/// file's registry read before the manifest's) has no name of its own; cargo always makes the
-/// named one first, and its messages name the registry.
-static REGISTRY_NAMES: OnceLock<Mutex<FxHashMap<(SourceKind, CanonicalUrl), KeyOf>>> =
-    OnceLock::new();
+/// The first name each registry was given, by the content ID of its kind and canonical URL,
+/// written once and read with no lock. An id interned before its named twin (a lock file's
+/// registry read before the manifest's) has no name of its own; cargo always makes the named
+/// one first, and its messages name the registry.
+#[expect(
+    clippy::disallowed_types,
+    reason = "kept beside the source ids' interner, whose ids it names: one per process as they are"
+)]
+static REGISTRY_NAMES: std::sync::OnceLock<Sharded<KeyOf>> = std::sync::OnceLock::new();
+static REGISTRY_NAME: Domain = Domain::new("blaze-source registry name 1");
+
+fn registry_names() -> &'static Sharded<KeyOf> {
+    REGISTRY_NAMES.get_or_init(|| Sharded::new(Shards::for_this_machine()))
+}
+
+/// The key of a registry in [`REGISTRY_NAMES`]. `std` hashing is only ever compared within
+/// this process, so the hashes `Hash` writes need not be stable across runs.
+fn registry_name_id(kind: &SourceKind, canonical_url: &CanonicalUrl) -> ContentId {
+    let mut hasher = blaze_ids::Hasher::of(&REGISTRY_NAME);
+    hasher.std(kind).std(canonical_url);
+    hasher.finish()
+}
 
 /// What pins a source: a lock file's entry, a `cargo update --precise` request, or a git
 /// commit.
 #[derive(Eq, PartialEq, Clone, Debug, Hash)]
 pub enum Precise {
     Locked,
-    Updated { name: InternedString, from: semver::Version, to: semver::Version },
+    Updated { name: InternedString, from: Version<Global>, to: Version<Global> },
     GitUrlFragment(String),
 }
 
@@ -294,11 +320,57 @@ impl KeyOf {
 }
 
 fn path_to_url(path: &Path) -> Result<Url> {
-    Url::from_file_path(path).map_err(|()| anyhow!("invalid path url `{}`", path.display()))
+    file_url(path).map_err(|()| SourceError::InvalidPathUrl { path: path.to_owned() })
+}
+
+/// [`Url::from_file_path`]. On Windows the daemon roots every path at `/`, a drive its first
+/// part (`C:\a` is `/C:/a`), and names paths of no drive too (`/rustc/…/library`): the URL's
+/// path is that name, `file:///C:/a` as `Url::from_file_path` makes it.
+pub fn file_url(path: impl AsRef<Path>) -> Result<Url, ()> {
+    let path = path.as_ref();
+    if !cfg!(windows) {
+        return Url::from_file_path(path);
+    }
+    let text = path.to_str().ok_or(())?.replace('\\', "/");
+    let rooted = match text.as_bytes() {
+        [b'/', ..] => text,
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => format!("/{text}"),
+        _ => return Err(()),
+    };
+    let mut url = Url::parse("file:///").map_err(drop)?;
+    url.set_path(&rooted);
+    Ok(url)
+}
+
+/// [`Url::to_file_path`], naming a path on Windows as the daemon does ([`file_url`]'s inverse).
+pub fn url_file(url: &Url) -> Result<std::path::PathBuf, ()> {
+    if !cfg!(windows) || url.scheme() != "file" || url.host().is_some() {
+        return url.to_file_path();
+    }
+    Ok(percent_decoded(url.path())?.into())
+}
+
+/// `%XX` escapes taken out of a URL's path.
+fn percent_decoded(text: &str) -> Result<String, ()> {
+    let (bytes, mut out, mut at) = (text.as_bytes(), Vec::with_capacity(text.len()), 0);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'%' => {
+                let hex = text.get(at + 1..at + 3).ok_or(())?;
+                out.push(u8::from_str_radix(hex, 16).map_err(drop)?);
+                at += 3;
+            }
+            byte => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(drop)
 }
 
 fn str_to_url(s: &str) -> Result<Url> {
-    Url::parse(s).map_err(|e| anyhow!("invalid url `{}`: {}", s, e))
+    Url::parse(s).map_err(|error| SourceError::InvalidUrl { url: s.to_owned(), error })
 }
 
 impl SourceId {
@@ -308,8 +380,8 @@ impl SourceId {
         }
         let canonical_url = CanonicalUrl::new(&url)?;
         if let Some(key) = &key {
-            let mut names = REGISTRY_NAMES.get_or_init(Default::default).lock().unwrap();
-            names.entry((kind.clone(), canonical_url.clone())).or_insert_with(|| key.clone());
+            // alloc: once per registry name for the life of the process.
+            registry_names().intern(registry_name_id(&kind, &canonical_url), || key.clone());
         }
         Ok(SourceId::wrap(SourceIdInner {
             kind,
@@ -321,16 +393,11 @@ impl SourceId {
     }
 
     fn wrap(inner: SourceIdInner) -> SourceId {
-        let mut cache = SOURCE_ID_CACHE.get_or_init(Default::default).lock().unwrap();
-        let inner = match cache.get(&inner) {
-            Some(&inner) => inner,
-            None => {
-                let inner: &'static SourceIdInner = Box::leak(Box::new(inner));
-                cache.insert(inner);
-                inner
-            }
-        };
-        SourceId { inner }
+        let ids = SOURCE_IDS.get_or_init(|| Sharded::new(Shards::for_this_machine()));
+        let mut hasher = blaze_ids::Hasher::of(&SOURCE_ID);
+        hasher.std(&inner);
+        let at = ids.intern(hasher.finish(), || inner);
+        SourceId { inner: ids.get(at) }
     }
 
     fn remote_source_kind(url: &Url) -> SourceKind {
@@ -345,7 +412,7 @@ impl SourceId {
     /// `registry+URL`, `sparse+URL`, `path+file://...`. Registry ids come back locked.
     pub fn from_url(string: &str) -> Result<SourceId> {
         let (kind, url) =
-            string.split_once('+').ok_or_else(|| anyhow!("invalid source `{}`", string))?;
+            string.split_once('+').ok_or_else(|| SourceError::NoKind { source: string.to_owned() })?;
 
         match kind {
             "git" => {
@@ -368,7 +435,10 @@ impl SourceId {
                 let url = str_to_url(url)?;
                 SourceId::new(SourceKind::Path, url, None)
             }
-            kind => Err(anyhow!("unsupported source protocol: {}", kind)),
+            kind => Err(SourceError::UnsupportedProtocol {
+                kind: kind.to_owned(),
+                source: string.to_owned(),
+            }),
         }
     }
 
@@ -426,14 +496,28 @@ impl SourceId {
     /// crates.io as cargo names it when no `[registry] index` or `[source]` changes it: its
     /// git index URL, named `crates-io`. The sparse protocol is a replacement of this source.
     pub fn crates_io() -> SourceId {
-        let url = Url::parse(CRATES_IO_INDEX).unwrap();
-        SourceId::for_alt_registry(&url, CRATES_IO_REGISTRY).unwrap()
+        #[expect(
+            clippy::disallowed_types,
+            reason = "an id of the process's interner, parsed and interned once rather than at each ask"
+        )]
+        static ID: std::sync::OnceLock<SourceId> = std::sync::OnceLock::new();
+        *ID.get_or_init(|| {
+            let url = Url::parse(CRATES_IO_INDEX).unwrap();
+            SourceId::for_alt_registry(&url, CRATES_IO_REGISTRY).unwrap()
+        })
     }
 
     /// crates.io's sparse index, named `crates-io`.
     pub fn crates_io_sparse() -> SourceId {
-        let url = Url::parse(CRATES_IO_HTTP_INDEX).unwrap();
-        SourceId::for_alt_registry(&url, CRATES_IO_REGISTRY).unwrap()
+        #[expect(
+            clippy::disallowed_types,
+            reason = "an id of the process's interner, parsed and interned once rather than at each ask"
+        )]
+        static ID: std::sync::OnceLock<SourceId> = std::sync::OnceLock::new();
+        *ID.get_or_init(|| {
+            let url = Url::parse(CRATES_IO_HTTP_INDEX).unwrap();
+            SourceId::for_alt_registry(&url, CRATES_IO_REGISTRY).unwrap()
+        })
     }
 
     pub fn url(&self) -> &Url {
@@ -462,9 +546,9 @@ impl SourceId {
         if let Some(key) = self.inner.registry_key.as_ref().map(|k| k.key()) {
             return key.into();
         }
-        let names = REGISTRY_NAMES.get_or_init(Default::default).lock().unwrap();
-        match names.get(&(self.inner.kind.clone(), self.inner.canonical_url.clone())) {
-            Some(key) => key.key().to_owned(),
+        let names = registry_names();
+        match names.find(&registry_name_id(&self.inner.kind, &self.inner.canonical_url)) {
+            Some(at) => names.get(at).key().to_owned(),
             None if self.is_crates_io() => CRATES_IO_REGISTRY.to_owned(),
             None => url_display(self.url()),
         }
@@ -486,7 +570,7 @@ impl SourceId {
         if self.inner.kind != SourceKind::Path {
             return None;
         }
-        Some(self.inner.url.to_file_path().unwrap())
+        Some(url_file(&self.inner.url).unwrap())
     }
 
     /// A registry, remote or local.
@@ -538,7 +622,7 @@ impl SourceId {
     pub fn precise_registry_version(
         self,
         pkg: &str,
-    ) -> Option<(&'static semver::Version, &'static semver::Version)> {
+    ) -> Option<(&'static Version<Global>, &'static Version<Global>)> {
         match &self.inner.precise {
             Some(Precise::Updated { name, from, to }) if name == pkg => Some((from, to)),
             _ => None,
@@ -582,19 +666,11 @@ impl SourceId {
     pub fn with_precise_registry_version(
         self,
         name: InternedString,
-        version: semver::Version,
+        version: Version<Global>,
         precise: &str,
     ) -> Result<SourceId> {
-        let to = semver::Version::parse(precise).map_err(|e| {
-            let message = if let Some(stripped) = precise.strip_prefix('v') {
-                format!(
-                    "the version provided, `{precise}` is not a valid SemVer version\n\n\
-                     help: try changing the version to `{stripped}`"
-                )
-            } else {
-                format!("invalid version format for precise version `{precise}`")
-            };
-            anyhow::Error::new(e).context(message)
+        let to = Version::parse_in(precise, Limits::CARGO, Global).map_err(|error| {
+            SourceError::PreciseVersion { precise: precise.to_owned(), error }
         })?;
         Ok(SourceId::wrap(SourceIdInner {
             precise: Some(Precise::Updated { name, from: version, to }),
@@ -681,7 +757,7 @@ impl Hash for SourceId {
 
 fn url_display(url: &Url) -> String {
     if url.scheme() == "file"
-        && let Ok(path) = url.to_file_path()
+        && let Ok(path) = url_file(url)
         && let Some(path_str) = path.to_str()
     {
         return path_str.to_owned();
@@ -878,18 +954,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn local_sources() {
-        let path = SourceId::for_path(Path::new("/tmp/ws/crate")).unwrap();
-        assert_eq!(path.as_url().to_string(), "path+file:///tmp/ws/crate");
-        assert_eq!(path.to_string(), "/tmp/ws/crate");
-        assert_eq!(path.local_path(), Some(PathBuf::from("/tmp/ws/crate")));
-        assert_eq!(SourceId::from_url("path+file:///tmp/ws/crate").unwrap(), path);
+        let path = SourceId::for_path(Path::new("/srv/ws/crate")).unwrap();
+        assert_eq!(path.as_url().to_string(), "path+file:///srv/ws/crate");
+        assert_eq!(path.to_string(), "/srv/ws/crate");
+        assert_eq!(path.local_path(), Some(PathBuf::from("/srv/ws/crate")));
+        assert_eq!(SourceId::from_url("path+file:///srv/ws/crate").unwrap(), path);
 
-        let dir = SourceId::for_directory(Path::new("/tmp/vendor")).unwrap();
-        assert_eq!(dir.as_url().to_string(), "directory+file:///tmp/vendor");
-        assert_eq!(dir.to_string(), "dir /tmp/vendor");
-        let local = SourceId::for_local_registry(Path::new("/tmp/reg")).unwrap();
-        assert_eq!(local.as_url().to_string(), "local-registry+file:///tmp/reg");
-        assert_eq!(local.to_string(), "registry `/tmp/reg`");
+        let dir = SourceId::for_directory(Path::new("/srv/vendor")).unwrap();
+        assert_eq!(dir.as_url().to_string(), "directory+file:///srv/vendor");
+        assert_eq!(dir.to_string(), "dir /srv/vendor");
+        let local = SourceId::for_local_registry(Path::new("/srv/reg")).unwrap();
+        assert_eq!(local.as_url().to_string(), "local-registry+file:///srv/reg");
+        assert_eq!(local.to_string(), "registry `/srv/reg`");
         assert!(local.is_registry() && !local.is_remote_registry());
     }
 
@@ -974,15 +1050,16 @@ mod tests {
 
     #[test]
     fn precise_update() {
+        let v1 = || Version::parse_in("1.0.0", Limits::CARGO, Global).unwrap();
         let id = SourceId::crates_io()
-            .with_precise_registry_version("serde".into(), "1.0.0".parse().unwrap(), "1.0.5")
+            .with_precise_registry_version("serde".into(), v1(), "1.0.5")
             .unwrap();
         let (from, to) = id.precise_registry_version("serde").unwrap();
         assert_eq!((from.to_string(), to.to_string()), ("1.0.0".to_owned(), "1.0.5".to_owned()));
         assert!(id.precise_registry_version("log").is_none());
         let err = SourceId::crates_io()
-            .with_precise_registry_version("serde".into(), "1.0.0".parse().unwrap(), "v1.0.5")
+            .with_precise_registry_version("serde".into(), v1(), "v1.0.5")
             .unwrap_err();
-        assert!(format!("{err:#}").contains("try changing the version to `1.0.5`"));
+        assert!(format!("{err}").contains("try changing the version to `1.0.5`"));
     }
 }

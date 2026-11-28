@@ -13,7 +13,7 @@ mod traits;
 
 use std::marker::PhantomData;
 
-use either::Either;
+use stdx::Either;
 
 use crate::{
     SyntaxKind,
@@ -31,9 +31,9 @@ pub use self::{
     operators::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering, RangeOp, UnaryOp},
     token_ext::{AnyComment, AnyString, CommentKind, CommentShape, IsString, QuoteOffsets, Radix},
     traits::{
-        AttrsIter, HasArgList, HasAttrs, HasGenericArgs, HasGenericParams, HasLoopBody,
-        HasModuleItem, HasName, HasTypeBounds, HasVisibility, attrs_including_inner,
-        attrs_with_doc_including_inner,
+        AttrsIncludingInner, AttrsIter, AttrsWithDocIncludingInner, HasArgList, HasAttrs,
+        HasGenericArgs, HasGenericParams, HasLoopBody, HasModuleItem, HasName, HasTypeBounds,
+        HasVisibility, attrs_including_inner, attrs_with_doc_including_inner,
     },
 };
 
@@ -171,16 +171,11 @@ mod support {
 }
 
 #[cfg(test)]
-fn doc_comment_text(owner: impl HasAttrs) -> Option<std::string::String> {
-    use itertools::Itertools;
+fn doc_comment_text(owner: &impl HasAttrs) -> Option<std::string::String> {
+    use stdx::iter::IterExt;
 
     let docs = owner.doc_comments().map(|comment| comment.text().to_owned()).join("\n");
     if docs.is_empty() { None } else { Some(docs) }
-}
-
-#[test]
-fn assert_ast_is_dyn_compatible() {
-    fn _f(_: &dyn AstNode, _: &dyn HasName) {}
 }
 
 #[test]
@@ -195,7 +190,22 @@ fn test_doc_comment_none() {
     .ok()
     .unwrap();
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert!(doc_comment_text(module).is_none());
+    assert!(doc_comment_text(&module).is_none());
+}
+
+/// A doc comment's text in a CR LF file is its LF form's: the line form's break CR is no part
+/// of it, and a block's value drops the CR of each CR LF (parser::line_break).
+#[test]
+fn a_doc_comment_s_text_in_a_cr_lf_file() {
+    let file = SourceFile::parse("/// a\r\n/** b\r\n c */\r\nmod foo {}\r\n", parser::Edition::CURRENT).ok().unwrap();
+    let docs: Vec<_> = file.syntax().descendants().filter_map(DocComment::cast).collect();
+    assert_eq!(docs.len(), 2, "{docs:?}");
+    assert_eq!(docs[0].text(), " a");
+    let token = docs[1].text_with_markers();
+    assert_eq!(docs[1].text(), " b\r\n c ", "raw");
+    let value: std::string::String =
+        parser::line_break::doc_comment_value(token, false).expect("a doc comment").collect();
+    assert_eq!(value, " b\n c ");
 }
 
 #[test]
@@ -211,7 +221,7 @@ fn test_outer_doc_comment_of_items() {
     .ok()
     .unwrap();
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" doc", doc_comment_text(module).unwrap());
+    assert_eq!(" doc", doc_comment_text(&module).unwrap());
 }
 
 #[test]
@@ -227,7 +237,7 @@ fn test_inner_doc_comment_of_items() {
     .ok()
     .unwrap();
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert!(doc_comment_text(module).is_none());
+    assert!(doc_comment_text(&module).is_none());
 }
 
 #[test]
@@ -242,7 +252,7 @@ fn test_doc_comment_of_statics() {
     .ok()
     .unwrap();
     let st = file.syntax().descendants().find_map(Static::cast).unwrap();
-    assert_eq!(" Number of levels", doc_comment_text(st).unwrap());
+    assert_eq!(" Number of levels", doc_comment_text(&st).unwrap());
 }
 
 #[test]
@@ -264,7 +274,7 @@ fn test_doc_comment_preserves_indents() {
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
     assert_eq!(
         " doc1\n ```\n fn foo() {\n     // ...\n }\n ```",
-        doc_comment_text(module).unwrap()
+        doc_comment_text(&module).unwrap()
     );
 }
 
@@ -283,7 +293,7 @@ fn test_doc_comment_preserves_newlines() {
     .ok()
     .unwrap();
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" this\n is\n mod\n foo", doc_comment_text(module).unwrap());
+    assert_eq!(" this\n is\n mod\n foo", doc_comment_text(&module).unwrap());
 }
 
 #[test]
@@ -298,7 +308,7 @@ fn test_doc_comment_single_line_block_strips_suffix() {
     .ok()
     .unwrap();
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" this is mod foo", doc_comment_text(module).unwrap());
+    assert_eq!(" this is mod foo", doc_comment_text(&module).unwrap());
 }
 
 #[test]
@@ -313,7 +323,7 @@ fn test_doc_comment_single_line_block_strips_suffix_whitespace() {
     .ok()
     .unwrap();
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" this is mod foo ", doc_comment_text(module).unwrap());
+    assert_eq!(" this is mod foo ", doc_comment_text(&module).unwrap());
 }
 
 #[test]
@@ -334,7 +344,7 @@ fn test_doc_comment_multi_line_block_strips_suffix() {
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
     assert_eq!(
         "\n        this\n        is\n        mod foo\n        ",
-        doc_comment_text(module).unwrap()
+        doc_comment_text(&module).unwrap()
     );
 }
 
@@ -348,7 +358,7 @@ fn test_comments_preserve_trailing_whitespace() {
     let def = file.syntax().descendants().find_map(Struct::cast).unwrap();
     assert_eq!(
         " Representation of a Realm.   \n In the specification these are called Realm Records.",
-        doc_comment_text(def).unwrap()
+        doc_comment_text(&def).unwrap()
     );
 }
 
@@ -365,7 +375,7 @@ fn test_four_slash_line_comment() {
     .ok()
     .unwrap();
     let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" doc comment", doc_comment_text(module).unwrap());
+    assert_eq!(" doc comment", doc_comment_text(&module).unwrap());
 }
 
 #[test]

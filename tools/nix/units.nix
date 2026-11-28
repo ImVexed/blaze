@@ -35,18 +35,42 @@ let
     then throw "${json} is stale against ${all.dir}/Cargo.lock or Cargo.toml: run tools/nix/unit_graph.py"
     else data;
 
+  # What blaze-engine's build script works the code identities of the code generator and the
+  # front end out of (blaze_codegen_code::CODEGEN and FRONT_END, `Workspace::read`): every
+  # manifest it may read (members, path dependencies, their workspaces), the lock, the pinned
+  # toolchain, the LLVM pin, the pinned nightly's proc-macro bridge (FRONT_END_EXTRA), the repo's
+  # cargo config, and the files of every package of either closure, each a path package of this
+  # graph. blaze-engine is the leaf, so an edit of any of them
+  # rebuilds it alone; a checkout cut to its own directory would have its build script refuse,
+  # naming the checkout it lacks and the shipped value it has none of either.
+  checkout = lib.fileset.unions ([
+    (lib.fileset.fileFilter (f: f.name == "Cargo.toml") repo)
+    (repo + "/${all.dir}/Cargo.lock")
+    (repo + "/pins")
+    (repo + "/vendor/llvm-sys/pin.rs")
+    (repo + "/library/proc_macro/src/bridge")
+  ]
+  ++ lib.optional (builtins.pathExists (repo + "/.cargo/config.toml")) (repo + "/.cargo/config.toml")
+  ++ lib.mapAttrsToList (_: p: repo + "/${p.source.dir}")
+    (lib.filterAttrs (_: p: p.source.kind == "path") all.packages));
+
   # The manifest directory of a workspace-local package, cut down to what the crate reads so that
   # editing anything else in the repo does not change the unit.
-  # crates/blaze-cargo include_str!s harness/toolchain and library/{DIGEST,UPSTREAM}.
+  # crates/blaze-pins include_str!s the files of pins/ (every crate is given the folder: any may
+  # depend on blaze-pins); crates/blaze-cargo included library/{DIGEST,UPSTREAM}.
+  # crates/blaze-inproc-rt's root mounts library/blaze_inproc_rt/src with `#[path]`.
   pathSource = p:
     let
       d = p.source.dir;
       library = lib.optionals (d == "crates/blaze-cargo")
-        (map (f: repo + "/library/${f}") [ "DIGEST" "UPSTREAM" ]);
+        (map (f: repo + "/library/${f}") [ "DIGEST" "UPSTREAM" ])
+      ++ lib.optional (d == "crates/blaze-inproc-rt") (repo + "/library/blaze_inproc_rt/src");
     in
     "${lib.fileset.toSource {
       root = repo;
-      fileset = lib.fileset.unions ([ (repo + "/${d}") (repo + "/harness/toolchain") ] ++ library);
+      fileset =
+        if d == "crates/blaze-engine" then checkout
+        else lib.fileset.unions ([ (repo + "/${d}") (repo + "/pins") ] ++ library);
     }}/${d}";
 
   pkgSrc = lib.mapAttrs
@@ -63,6 +87,10 @@ let
           mkdir $out
           tar xzf ${crate} --strip-components=1 -C $out
         ''
+      # A git dependency pinned by rev (flecs-distr): the commit's tree, any branch, then the
+      # package's directory in it.
+      else if p.source.kind == "git" then
+        "${builtins.fetchGit { inherit (p.source) url rev; allRefs = true; }}/${p.source.dir}"
       else
         pathSource p)
     checked.packages;

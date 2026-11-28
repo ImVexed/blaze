@@ -4,11 +4,20 @@
 //! blaze-resolve and the crates over it build for wasm (#458), and blaze-registry, which
 //! fetches, names its directories from the same type.
 
+#![feature(allocator_api)]
+
+mod error;
 pub mod interning;
 pub mod source_id;
 
+/// Counts allocations so the interners' tests hold a hit to zero.
+#[cfg(all(test, not(blaze_check)))]
+#[global_allocator]
+static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
+
+pub use error::SourceError;
 pub use interning::InternedString;
 pub use source_id::{
     CRATES_IO_DOMAIN, CRATES_IO_HTTP_INDEX, CRATES_IO_INDEX, CRATES_IO_REGISTRY, CanonicalUrl,
-    GitReference, Precise, PrettyRef, SourceId, SourceIdAsUrl, SourceKind, short_hash,
+    GitReference, Precise, PrettyRef, SourceId, SourceIdAsUrl, SourceKind, file_url, short_hash, url_file,
 };

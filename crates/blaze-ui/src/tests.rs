@@ -1,509 +1,638 @@
-use blaze_protocol::events::{
-    Cache, Cause, CrateState, Event, Fns, NodeKind, NodeState, Record, Slow, Step, Summary,
+//! Comprehensive unit tests for `blaze-ui`:
+//! - Rust -> WGSL & MSL 2.4 shader generation and collision-free WebGPU bindings
+//! - CPU software rasterizer validation of our SDF rounded-rect + border + clip math
+//! - `IsA` Style Prefab live theme cascade & per-entity local override
+//! - Deterministic two-pass flex/stack/scroll/clip layout
+//! - Clip-aware hit-testing, ECS interaction tags, sliders, toggles, text input
+//! - Binary-tree ECS docking (split, drag-to-dock, maximize, prune)
+//! - End-to-end self-hosting `WorkbenchApp` frame rendering & live self-inspection
+
+use core::fmt::Write as _;
+
+use blaze_ecs::IncrementalCount;
+use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::testing::heap;
+use gpu::emit::StackWriter;
+use gpu::prelude::{Position, Vec2 as GVec2, Vec4 as GVec4, vec2 as gvec2, vec4 as gvec4};
+
+use crate::components::{
+    BadgeTone, ComputedRect, Focused, Hovered, Inspects, LabelText, SliderState, TextInputState,
+    ToggleState, TreeRowState, WidgetKind,
 };
+use crate::dock::{DropZone, SplitDir};
+use crate::input::{InputEvent, Key, UiEvent};
+use crate::shaders::{emit_ui_glyph_msl, emit_ui_glyph_wgsl, emit_ui_sdf_msl, emit_ui_sdf_wgsl};
+use crate::style::{LayoutStyle, PaintStyle, Sizing};
+use crate::types::{Edges, Rect, ThemeKind};
+use crate::ui::UiContext;
+use crate::virtual_list::VirtualList;
+use crate::workbench::WorkbenchApp;
 
-use crate::{Live, Plain, summary_line, took};
-
-const S: u64 = 1_000_000_000;
-const MS: u64 = 1_000_000;
-
-fn at(at_ns: u64, event: Event) -> Record {
-    Record { at_ns, event }
+fn test_alloc() -> blaze_own::Alloc<'static> {
+    heap().alloc()
 }
 
-fn anim(state: CrateState, done: u64, kept: u64) -> Event {
-    Event::Crate { name: "anim".into(), state, fns: Fns { total: 5353, done, kept } }
+#[test]
+fn rust_authored_ui_shaders_emit_valid_wgsl_and_msl24() {
+    let mut sdf_wgsl = StackWriter::<16384>::new();
+    assert!(emit_ui_sdf_wgsl(&mut sdf_wgsl).is_ok());
+    let sw = sdf_wgsl.as_str();
+    assert!(sw.contains("@group(0) @binding(0) var<uniform> vp: Viewport;"));
+    assert!(sw.contains("@group(0) @binding(1) var<storage, read> insts: array<RectInst>;"));
+    assert!(sw.contains("@group(0) @binding(2) var<storage, read> clips: array<ClipRect>;"));
+    assert!(!sw.contains("_gpu_sizes"));
+    assert!(sw.contains("fn sd_round_box("));
+    assert!(sw.contains("fn sd_segment("));
+    assert!(sw.contains("@vertex"));
+    assert!(sw.contains("@fragment"));
+    assert!(!sw.contains("meta:"), "WGSL reserves `meta` as a keyword");
+    assert!(sw.contains("@interpolate(flat) clip_id: u32,"));
+
+    let mut glyph_wgsl = StackWriter::<16384>::new();
+    assert!(emit_ui_glyph_wgsl(&mut glyph_wgsl).is_ok());
+    let gw = glyph_wgsl.as_str();
+    assert!(!gw.contains("meta:"), "WGSL reserves `meta` as a keyword");
+    assert!(gw.contains("@group(0) @binding(0) var<uniform> vp: Viewport;"));
+    assert!(gw.contains("@group(0) @binding(1) var<storage, read> glyphs: array<GlyphInst>;"));
+    assert!(gw.contains("@group(0) @binding(2) var<storage, read> clips: array<ClipRect>;"));
+    assert!(gw.contains("@group(0) @binding(3) var atlas_samp: sampler;"));
+    assert!(gw.contains("@group(0) @binding(4) var atlas_tex: texture_2d<f32>;"));
+    // Verify textureSample runs BEFORE discard for strict WebGPU uniformity compliance.
+    let sample_pos = gw.find("textureSample(atlas_tex, atlas_samp, v.uv)").unwrap_or(usize::MAX);
+    let discard_pos = gw.find("discard;").unwrap_or(0);
+    assert!(sample_pos < discard_pos, "textureSample must execute before discard in WGSL");
+
+    let mut sdf_msl = StackWriter::<16384>::new();
+    assert!(emit_ui_sdf_msl(&mut sdf_msl).is_ok());
+    assert!(sdf_msl.as_str().contains("#include <metal_stdlib>"));
+    assert!(sdf_msl.as_str().contains("vertex ui_sdf_vs_out ui_sdf_vs("));
+    assert!(sdf_msl.as_str().contains("fragment float4 ui_sdf_fs("));
+
+    let mut glyph_msl = StackWriter::<16384>::new();
+    assert!(emit_ui_glyph_msl(&mut glyph_msl).is_ok());
+    assert!(glyph_msl.as_str().contains("atlas_tex.sample(atlas_samp, v.uv)"));
 }
 
-/// Andrew's `blaze run` of anim from cold (04:51Z): 38 s loading, 3 s resolving, 33 s
-/// compiling.
-fn cold() -> Vec<Record> {
-    vec![
-        at(0, Event::Began { build: 1, command: "run".into(), root: "/w/anim".into() }),
-        at(0, Event::Started { step: Step::LoadWorkspace, of: None }),
-        at(38_300 * MS, Event::Ended { step: Step::LoadWorkspace, of: None }),
-        at(38_300 * MS, Event::Started { step: Step::Resolve, of: None }),
-        at(41_500 * MS, Event::Ended { step: Step::Resolve, of: None }),
-        at(41_500 * MS, Event::Started { step: Step::Codegen, of: None }),
-        at(41_500 * MS, anim(CrateState::Running, 0, 0)),
-        at(50 * S, anim(CrateState::Running, 1200, 2)),
-        at(74_800 * MS, anim(CrateState::Built, 5353, 2)),
-        at(74_800 * MS, Event::Ended { step: Step::Codegen, of: None }),
-        at(74_800 * MS, Event::Started { step: Step::Link, of: Some("anim".into()) }),
-        at(74_900 * MS, Event::Ended { step: Step::Link, of: Some("anim".into()) }),
-        at(
-            74_900 * MS,
-            Event::Finished {
-                ok: true,
-                summary: Summary {
-                    took_ns: 74_900 * MS,
-                    crates: 1,
-                    fns: Fns { total: 5353, done: 5353, kept: 2 },
-                    ..Summary::default()
-                },
-            },
-        ),
-    ]
+#[test]
+fn cpu_software_rasterizer_verifies_sdf_rounded_rect_and_clip_math() {
+    fn sd_round_box(p: GVec2, center: GVec2, half_ext: GVec2, r: f32) -> f32 {
+        let rc = r.min(half_ext.x.min(half_ext.y));
+        let q = gvec2((p.x - center.x).abs() - half_ext.x + rc, (p.y - center.y).abs() - half_ext.y + rc);
+        let out = gvec2(q.x.max(0.0), q.y.max(0.0)).length();
+        out + q.x.max(q.y).min(0.0) - rc
+    }
+
+    let mut fb = [GVec4::splat(0.0); 16 * 16];
+    let quad: [GVec2; 6] = [
+        gvec2(-1.0, -1.0),
+        gvec2(1.0, -1.0),
+        gvec2(1.0, 1.0),
+        gvec2(-1.0, -1.0),
+        gvec2(1.0, 1.0),
+        gvec2(-1.0, 1.0),
+    ];
+    gpu::cpu::rasterize_triangles(
+        16,
+        16,
+        2,
+        1,
+        &mut fb,
+        None,
+        |vid, _iid| {
+            let k = quad[usize::try_from(vid.get()).unwrap_or(0)];
+            (Position(gvec4(k.x, k.y, 0.0, 1.0)), gvec2((k.x + 1.0) * 8.0, (1.0 - k.y) * 8.0))
+        },
+        |a, b, c, bary| *a * bary.x + *b * bary.y + *c * bary.z,
+        |_frag_pos, ctx| {
+            let p = *ctx.value();
+            // Rounded rect [2,2..14,14] r=3 clipped to left half [0,0..8,16]
+            let cd = sd_round_box(p, gvec2(4.0, 8.0), gvec2(4.0, 8.0), 0.0);
+            let clip_a = (0.5 - cd).clamp(0.0, 1.0);
+            if clip_a <= 0.01 {
+                return gpu::cpu::FragOutcome::Discard;
+            }
+            let d = sd_round_box(p, gvec2(8.0, 8.0), gvec2(6.0, 6.0), 3.0);
+            let a = (0.5 - d).clamp(0.0, 1.0) * clip_a;
+            if a <= 0.01 {
+                return gpu::cpu::FragOutcome::Discard;
+            }
+            gpu::cpu::FragOutcome::Keep(gvec4(0.88, 0.28, 0.10, a))
+        },
+    );
+
+    // Interior pixel inside clip (x=5, y=8) is shaded; right-side pixel (x=11, y=8) is clipped!
+    assert!(fb[8 * 16 + 5].w > 0.9);
+    assert!(fb[8 * 16 + 11].w < 0.01);
 }
 
-/// An edit of `render`'s body, which `draw` and `tick` call by its code.
-fn edit() -> Vec<Record> {
-    let rebuilt = |name: &str, cause: Cause| Event::Rebuilt {
-        name: name.into(),
-        krate: "anim".into(),
-        cause,
+#[test]
+fn isa_style_prefab_cascades_live_and_allows_local_override() {
+    let alloc = test_alloc();
+    let mut ui = UiContext::new_in(alloc).expect("ui init");
+    let b1 = ui.spawn_button(ui.root, "BtnA", "Save", 1, false).expect("b1");
+    let b2 = ui.spawn_button(ui.root, "BtnB", "Cancel", 2, false).expect("b2");
+
+    // Both buttons inherit Obsidian button style via `IsA(Style::Button)`.
+    let s1_dark = ui.world.get_inherited::<PaintStyle>(b1).expect("get").copied().expect("style");
+    let s2_dark = ui.world.get_inherited::<PaintStyle>(b2).expect("get").copied().expect("style");
+    assert_eq!(s1_dark.bg, s2_dark.bg);
+
+    // Give `b2` a local radius override; switch theme to Paper -> `b1` updates live, `b2` keeps local.
+    let mut custom = s2_dark;
+    custom.radius = 15.0;
+    ui.world.set_copy(b2, custom).expect("override");
+
+    ui.set_theme(ThemeKind::Paper).expect("switch theme");
+    let s1_light = ui.world.get_inherited::<PaintStyle>(b1).expect("get").copied().expect("style");
+    let s2_light = ui.world.get_inherited::<PaintStyle>(b2).expect("get").copied().expect("style");
+    assert_ne!(s1_light.bg, s1_dark.bg, "IsA prefab cascade must update b1 live");
+    assert_eq!(s2_light.radius, 15.0, "local component override must win over prefab");
+}
+
+#[test]
+fn two_pass_layout_flex_clip_and_input_interaction_work_end_to_end() {
+    let alloc = test_alloc();
+    let mut ui = UiContext::new_in(alloc).expect("ui init");
+    let bar = ui.spawn_toolbar(ui.root, "Bar", 40.0).expect("bar");
+    let btn = ui.spawn_button(bar, "RunBtn", "Run", 77, true).expect("btn");
+    let body = ui
+        .spawn_container(
+            ui.root,
+            "Body",
+            crate::WidgetKind::Panel,
+            LayoutStyle::column().fill().pad(Edges::all(10.0)).gap(8.0).clip(true),
+            Some(ui.prefabs.panel),
+        )
+        .expect("body");
+    let tog = ui.spawn_toggle(body, "FlagToggle", "Enable LTO", false, 88).expect("tog");
+    let sld = ui
+        .spawn_slider(body, "ScaleSlider", "Scale", SliderState::new(0.5, 0.0, 1.0, 0.1, 1), 89)
+        .expect("sld");
+    let inp = ui.spawn_text_input(body, "QueryInput", "", "Search...", 90).expect("inp");
+
+    ui.render_frame(800.0, 600.0, 2.0, 0.0, None).expect("frame");
+
+    let bar_r = ui.world.get::<ComputedRect>(bar).expect("g").copied().expect("cr");
+    let body_r = ui.world.get::<ComputedRect>(body).expect("g").copied().expect("cr");
+    assert_eq!(bar_r.rect.h, 40.0);
+    assert_eq!(body_r.rect.h, 560.0);
+    assert!(body_r.child_clip_id > 0, "clipped panel registers a GPU ClipRect");
+
+    // Hover & click button -> updates `Hovered` tag and emits `UiEvent::Click { action: 77 }`.
+    let btn_r = ui.world.get::<ComputedRect>(btn).expect("g").copied().expect("cr").rect;
+    let bc = btn_r.center();
+    ui.handle_input(InputEvent::PointerMove { x: bc.x, y: bc.y }).expect("move");
+    assert!(ui.world.has_tag_typed::<Hovered>(btn).expect("tag"));
+    ui.handle_input(InputEvent::PointerDown { x: bc.x, y: bc.y, button: 0, shift: false }).expect("down");
+    ui.handle_input(InputEvent::PointerUp { x: bc.x, y: bc.y, button: 0 }).expect("up");
+
+    // Click toggle -> flips `ToggleState::checked` to true.
+    let tc = ui.world.get::<ComputedRect>(tog).expect("g").copied().expect("cr").rect.center();
+    ui.handle_input(InputEvent::PointerDown { x: tc.x, y: tc.y, button: 0, shift: false }).expect("down");
+    ui.handle_input(InputEvent::PointerUp { x: tc.x, y: tc.y, button: 0 }).expect("up");
+    assert!(ui.world.get::<ToggleState>(tog).expect("g").copied().expect("t").checked);
+
+    // Drag slider to far right -> updates `SliderState::value` to 1.0.
+    let sr = ui.world.get::<ComputedRect>(sld).expect("g").copied().expect("cr").rect;
+    ui.handle_input(InputEvent::PointerDown { x: sr.right() - 2.0, y: sr.center().y, button: 0, shift: false })
+        .expect("down");
+    ui.handle_input(InputEvent::PointerUp { x: sr.right() - 2.0, y: sr.center().y, button: 0 }).expect("up");
+    assert!((ui.world.get::<SliderState>(sld).expect("g").copied().expect("s").value - 1.0).abs() < 1e-4);
+
+    // Focus TextInput & type "ecs" then Backspace -> "ec".
+    let ic = ui.world.get::<ComputedRect>(inp).expect("g").copied().expect("cr").rect.center();
+    ui.handle_input(InputEvent::PointerDown { x: ic.x, y: ic.y, button: 0, shift: false }).expect("down");
+    ui.handle_input(InputEvent::PointerUp { x: ic.x, y: ic.y, button: 0 }).expect("up");
+    assert!(ui.world.has_tag_typed::<Focused>(inp).expect("foc"));
+    for ch in ['e', 'c', 's'] {
+        ui.handle_input(InputEvent::TextChar(ch)).expect("char");
+    }
+    ui.handle_input(InputEvent::KeyDown { key: Key::Backspace, shift: false, ctrl_or_meta: false }).expect("bs");
+    assert_eq!(
+        ui.world
+            .get::<TextInputState<blaze_own::Alloc<'static>>>(inp)
+            .expect("g")
+            .expect("st")
+            .text
+            .as_str(),
+        "ec"
+    );
+
+    let mut evs = OwnVec::new_in(alloc);
+    ui.drain_events(&mut evs).expect("drain");
+    assert!(evs.iter().any(|e| matches!(e, UiEvent::Click { action: 77, .. })));
+    assert!(evs.iter().any(|e| matches!(e, UiEvent::ToggleChanged { action: 88, checked: true, .. })));
+    assert!(evs.iter().any(|e| matches!(e, UiEvent::SliderChanged { action: 89, .. })));
+    assert!(evs.iter().any(|e| matches!(e, UiEvent::TextChanged { action: 90, .. })));
+}
+
+#[test]
+fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() {
+    let alloc = test_alloc();
+    let mut ui = UiContext::new_in(alloc).expect("ui");
+    let p1 = ui.spawn_pane_root("P1", false).expect("p1");
+    let p2 = ui.spawn_pane_root("P2", false).expect("p2");
+    let p3 = ui.spawn_pane_root("P3", false).expect("p3");
+
+    let l1 = ui.dock.spawn_leaf(&mut ui.world, "L1").expect("l1");
+    let l2 = ui.dock.spawn_leaf(&mut ui.world, "L2").expect("l2");
+    let t1 = ui.dock.add_tab(&mut ui.world, l1, "Tab1", 1, p1).expect("t1");
+    let t2 = ui.dock.add_tab(&mut ui.world, l2, "Tab2", 2, p2).expect("t2");
+    let _t3 = ui.dock.add_tab(&mut ui.world, l2, "Tab3", 3, p3).expect("t3");
+    let split = ui.dock.spawn_split(&mut ui.world, "RootSplit", SplitDir::Horizontal, 0.5, l1, l2).expect("sp");
+    ui.dock.root = Some(split);
+
+    let bounds = Rect::new(0.0, 0.0, 1000.0, 600.0);
+    ui.dock.compute_layout(&ui.world, bounds).expect("layout");
+    assert_eq!(ui.dock.leaves.len(), 2);
+    assert_eq!(ui.dock.splitters.len(), 1);
+
+    // Drag Tab1 onto Leaf2's Center -> Leaf1 becomes empty and auto-prunes so Leaf2 is new root!
+    assert!(ui.dock.drop_tab(&mut ui.world, t1, l1, l2, DropZone::Center).expect("drop"));
+    ui.dock.compute_layout(&ui.world, bounds).expect("layout2");
+    assert_eq!(ui.dock.leaves.len(), 1);
+    assert_eq!(ui.dock.tabs_of(&ui.world, l2).expect("tabs").len(), 3);
+
+    // Drag Tab2 onto Leaf2's Bottom -> creates a vertical split with 2 leaves again.
+    assert!(ui.dock.drop_tab(&mut ui.world, t2, l2, l2, DropZone::Bottom).expect("drop2"));
+    ui.dock.compute_layout(&ui.world, bounds).expect("layout3");
+    assert_eq!(ui.dock.leaves.len(), 2);
+
+    // Maximize Tab2 -> single full-viewport leaf; toggle again -> restores 2 leaves.
+    ui.dock.toggle_maximize(t2);
+    ui.dock.compute_layout(&ui.world, bounds).expect("max");
+    assert_eq!(ui.dock.leaves.len(), 1);
+    assert_eq!(ui.dock.leaves.first().expect("l").rect, bounds);
+    ui.dock.toggle_maximize(t2);
+    ui.dock.compute_layout(&ui.world, bounds).expect("restore");
+    assert_eq!(ui.dock.leaves.len(), 2);
+}
+
+#[test]
+fn self_hosting_workbench_renders_full_gpu_buffers_and_inspects_own_ecs() {
+    let alloc = test_alloc();
+    let mut app = WorkbenchApp::new_in(alloc).expect("workbench");
+    app.render_frame(1440.0, 900.0, 2.0, 0.5).expect("frame 1");
+    app.render_frame(1440.0, 900.0, 2.0, 1.0).expect("frame 2");
+
+    assert!(app.ui.draw.clips.len() >= 4, "nested rounded GPU clips registered");
+    assert!(app.ui.draw.rects.len() >= 40, "rich SDF UI geometry emitted");
+    assert!(app.ui.draw.glyphs.len() >= 200, "instanced Berkeley Mono glyphs emitted");
+
+    // Verify self-inspection (`Inspects` relation points to a live entity in the UI world).
+    let inspects_rel = app.ui.world.relation_entity::<Inspects>().expect("rel");
+    let targets = app.ui.world.targets_of(app.ui.world.entity_by_name("Pane::Inspector").expect("pane"), inspects_rel).expect("t");
+    assert_eq!(targets.as_slice(), &[app.inspected]);
+
+    // Switch theme live via `IsA` prefab cascade and re-render cleanly.
+    app.ui.set_theme(ThemeKind::Paper).expect("paper");
+    app.render_frame(1440.0, 900.0, 2.0, 1.5).expect("frame 3");
+    assert_eq!(app.ui.theme.kind, ThemeKind::Paper);
+}
+
+#[test]
+fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() {
+    let alloc = test_alloc();
+    let mut ui = UiContext::new_in(alloc).expect("ui");
+
+    // Top bar with a fixed-width reactive `unread` badge + a fixed-size sibling card (layout boundary!).
+    let bar = ui.spawn_toolbar(ui.root, "BenchBar", 36.0).expect("bar");
+    let unread_badge = ui.spawn_badge(bar, "UnreadBadge", "0 unread", BadgeTone::Fire).expect("badge");
+    ui.world
+        .set_copy(unread_badge, LayoutStyle::row().width(Sizing::Fixed(110.0)).height(Sizing::Fixed(20.0)))
+        .expect("fixed badge");
+
+    let card = ui
+        .spawn_container(
+            ui.root,
+            "SiblingCard",
+            WidgetKind::Card,
+            LayoutStyle::row().width(Sizing::Fixed(320.0)).height(Sizing::Fixed(32.0)).pad(Edges::all(4.0)),
+            Some(ui.prefabs.card),
+        )
+        .expect("card");
+    let auto_lbl = ui.spawn_label(card, "AutoCardLabel", "Ready", false).expect("auto lbl");
+
+    // Scrollable 3,000-row list mirroring zortax's "A Critique of GPUI" sparse-update benchmark.
+    let list = ui
+        .spawn_container(
+            ui.root,
+            "List3000",
+            WidgetKind::Panel,
+            LayoutStyle::column().fill().scrollable(true).clip(true),
+            Some(ui.prefabs.panel),
+        )
+        .expect("list");
+
+    let mut unread = IncrementalCount::<u32, _>::new_in(&mut ui.reactive, alloc).expect("inc");
+    let mut rows = OwnVec::try_with_capacity_in(3000, alloc).expect("cap");
+    let mut name_buf = OwnString::new_in(alloc);
+    let mut lbl_buf = OwnString::new_in(alloc);
+    for i in 0u32..3000u32 {
+        name_buf.clear();
+        lbl_buf.clear();
+        let _ = write!(name_buf, "Row{i}");
+        let _ = write!(lbl_buf, "Thread #{i:04}");
+        let e = ui
+            .spawn_tree_row(
+                list,
+                name_buf.as_str(),
+                lbl_buf.as_str(),
+                "meta",
+                TreeRowState { depth: 0, has_children: false, expanded: false, target: None },
+                10_000 + i,
+            )
+            .expect("row");
+        rows.try_push(e).expect("push");
+        let _ = unread.upsert(&mut ui.reactive, i, i % 10 == 0).expect("upsert");
+    }
+
+    // Bind unread badge as a run-once reactive hole (closure runs ONLY when unread count changes!).
+    let unread_sig = unread.signal();
+    ui.bind_label(unread_badge, move |cx, out| {
+        let n = cx.val(unread_sig);
+        let _ = write!(out, "{n} unread");
+    })
+    .expect("bind");
+
+    // Frame 1: initial full layout + retained GPU slab extraction.
+    ui.render_frame(1200.0, 800.0, 2.0, 0.0, None).expect("frame 1");
+    assert!(ui.draw.full_upload);
+    assert!(ui.last_stats.layout_nodes_visited >= 3000);
+    assert!(ui.last_stats.paint_nodes_visited >= 3000);
+    assert_eq!(
+        ui.world.get::<LabelText<blaze_own::Alloc<'static>>>(unread_badge).expect("g").expect("lbl").0.as_str(),
+        "300 unread"
+    );
+
+    // Frame 2: Idle frame -> TRUE 0 µs / 0 layout / 0 paint / 0 GPU bytes!
+    ui.render_frame(1200.0, 800.0, 2.0, 0.016, None).expect("frame 2 idle");
+    assert!(!ui.draw.full_upload);
+    assert_eq!(ui.last_stats.layout_nodes_visited, 0);
+    assert_eq!(ui.last_stats.paint_nodes_visited, 0);
+    assert_eq!(ui.last_stats.gpu_bytes_patched, 0);
+
+    // Frame 3: Equal write (no-op) on row 1500 -> equality-guarded, 0 work!
+    let row_1500 = rows[1500];
+    assert!(!ui.set_label_text(row_1500, "Thread #1500").expect("noop"));
+    ui.render_frame(1200.0, 800.0, 2.0, 0.032, None).expect("frame 3 noop");
+    assert!(!ui.draw.full_upload);
+    assert_eq!(ui.last_stats.layout_nodes_visited, 0);
+    assert_eq!(ui.last_stats.paint_nodes_visited, 0);
+    assert_eq!(ui.last_stats.gpu_bytes_patched, 0);
+
+    // Frame 4: Sparse 1-label edit at 3,000 rows -> 0 layout nodes, 1 painted entity, partial GPU patch!
+    assert!(ui.set_label_text(row_1500, "Thread #1500 patched!").expect("edit"));
+    ui.render_frame(1200.0, 800.0, 2.0, 0.048, None).expect("frame 4 sparse");
+    assert!(!ui.draw.full_upload);
+    assert_eq!(ui.last_stats.layout_nodes_visited, 0);
+    assert_eq!(ui.last_stats.paint_nodes_visited, 1);
+    assert!(ui.last_stats.gpu_bytes_patched > 0 && ui.last_stats.gpu_bytes_patched < 4096);
+
+    // Frame 5: Hover row 2 at 3,000 rows -> Flecs 4.2 DontFragment (0 table migrations!), 0 layout, <= 2 painted!
+    let tables_before = ui.world.table_count();
+    let r2_rect = ui.world.get::<ComputedRect>(rows[2]).expect("g").copied().expect("cr").rect;
+    ui.handle_input(InputEvent::PointerMove { x: r2_rect.center().x, y: r2_rect.center().y })
+        .expect("hover");
+    assert!(ui.world.has_tag_typed::<Hovered>(rows[2]).expect("hovered"));
+    assert_eq!(
+        ui.world.table_count(),
+        tables_before,
+        "DontFragment Hovered tag must cause ZERO archetype table migrations"
+    );
+    ui.render_frame(1200.0, 800.0, 2.0, 0.064, None).expect("frame 5 hover");
+    assert!(!ui.draw.full_upload);
+    assert_eq!(ui.last_stats.layout_nodes_visited, 0);
+    assert!(ui.last_stats.paint_nodes_visited >= 1 && ui.last_stats.paint_nodes_visited <= 2);
+    assert!(ui.last_stats.gpu_bytes_patched > 0 && ui.last_stats.gpu_bytes_patched < 4096);
+
+    // Frame 6: Toggle 1 unread flag out of 3,000 -> O(1) IncrementalCount delta + 1 reactive hole eval + 0 layout!
+    assert!(unread.upsert(&mut ui.reactive, 1500, false).expect("toggle"));
+    ui.render_frame(1200.0, 800.0, 2.0, 0.080, None).expect("frame 6 reactive");
+    assert!(!ui.draw.full_upload);
+    assert_eq!(ui.last_stats.layout_nodes_visited, 0);
+    assert_eq!(ui.last_stats.paint_nodes_visited, 1);
+    assert!(ui.last_stats.reactive_evals >= 1);
+    assert_eq!(
+        ui.world.get::<LabelText<blaze_own::Alloc<'static>>>(unread_badge).expect("g").expect("lbl").0.as_str(),
+        "299 unread"
+    );
+
+    // Frame 7: Mutating an Auto-sized label inside a fixed-size sibling card stops at the layout boundary!
+    assert!(ui.set_label_text(auto_lbl, "Localized Layout Boundary!").expect("auto"));
+    ui.render_frame(1200.0, 800.0, 2.0, 0.096, None).expect("frame 7 boundary");
+    assert!(!ui.draw.full_upload);
+    assert!(
+        ui.last_stats.layout_nodes_visited > 0 && ui.last_stats.layout_nodes_visited <= 4,
+        "layout must stop at SiblingCard boundary instead of re-laying out 3,000 rows (got {})",
+        ui.last_stats.layout_nodes_visited
+    );
+}
+
+#[test]
+fn virtual_list_100k_rows_fixed_and_variable_heights() {
+    let alloc = test_alloc();
+    let mut ui = UiContext::new_in(alloc).expect("ui");
+    let container = ui
+        .spawn_container(
+            ui.root,
+            "VListHost",
+            WidgetKind::Panel,
+            LayoutStyle::column().fill().clip(true),
+            Some(ui.prefabs.panel),
+        )
+        .expect("host");
+
+    // 1. Fixed-height VirtualList over 100,000 items backed by a fixed 30-entity pool.
+    let mut vlist = VirtualList::new_fixed_in(100_000, 24.0, alloc);
+    vlist.mount_pool(&mut ui, container, "VRow", 30, 50_000).expect("mount");
+    assert_eq!(vlist.total_items(), 100_000);
+    assert_eq!(vlist.pool.len(), 30);
+    let entities_after_mount = ui.world.live_count();
+
+    let bind = |idx: usize, lbl: &mut OwnString<_>, sub: &mut OwnString<_>| {
+        let _ = write!(lbl, "Item #{idx:06}");
+        let _ = write!(sub, "row {idx}");
     };
-    let callee = || Cause::Callee { name: "render".into() };
-    vec![
-        at(0, Event::Started { step: Step::Codegen, of: None }),
-        at(20 * MS, anim(CrateState::Running, 0, 0)),
-        at(90 * MS, rebuilt("render", Cause::Body)),
-        at(120 * MS, rebuilt("draw", callee())),
-        at(150 * MS, rebuilt("tick", callee())),
-        at(180 * MS, anim(CrateState::Built, 5353, 5350)),
-        at(180 * MS, Event::Ended { step: Step::Codegen, of: None }),
-        at(
-            210 * MS,
-            Event::Finished {
-                ok: true,
-                summary: Summary {
-                    took_ns: 210 * MS,
-                    crates: 1,
-                    fns: Fns { total: 5353, done: 5353, kept: 5350 },
-                    rebuilt: vec![
-                        ("render".into(), Cause::Body),
-                        ("draw".into(), callee()),
-                        ("tick".into(), callee()),
-                    ],
-                    ..Summary::default()
-                },
-            },
-        ),
-    ]
-}
+    let _ = vlist.sync_visible(&mut ui, 600.0, bind).expect("sync 0");
+    ui.render_frame(800.0, 600.0, 2.0, 0.0, None).expect("initial");
+    assert_eq!(ui.world.live_count(), entities_after_mount);
 
-#[test]
-fn durations_read_as_people_say_them() {
-    assert_eq!(took(210 * MS), "0.21s");
-    assert_eq!(took(3_200 * MS), "3.20s");
-    assert_eq!(took(33_300 * MS), "33.3s");
-    assert_eq!(took(77 * S), "1m17s");
-}
-
-#[test]
-fn a_cold_build_off_a_terminal_is_a_line_per_step() {
-    let mut plain = Plain::new(false);
-    let mut out = String::new();
-    for record in cold() {
-        // What a log shows while the 33 s of compiling go by.
-        if record.at_ns == 74_800 * MS {
-            out.push_str(&plain.tick(60 * S));
-            out.push_str(&plain.tick(61 * S));
-        }
-        out.push_str(&plain.record(&record));
-    }
-    let expected = [
-        "     Loading workspace",
-        "      Loaded workspace in 38.3s",
-        "   Resolving names",
-        "    Resolved names in 3.20s",
-        "   Compiling anim",
-        "   Compiling functions",
-        "    Compiled anim: 5351 fns compiled, 2 kept in 33.3s",
-        "    Compiled 5351 fns in 1 crate, 2 kept; 1m14s",
-    ];
-    assert_eq!(out, expected.map(|it| format!("{it}\n")).concat());
-}
-
-#[test]
-fn an_edit_says_what_it_rebuilt_and_why() {
-    let mut plain = Plain::new(false);
-    let out: String = edit().iter().map(|it| plain.record(it)).collect();
+    // Jump straight to row 50,000 -> zero new ECS entities, zero layout nodes!
+    vlist.scroll_by(50_000.0 * 24.0, 600.0);
+    let updated_mid = vlist.sync_visible(&mut ui, 600.0, bind).expect("sync 50k");
+    assert!(updated_mid > 0);
+    let vis_mid = vlist.visible_range(600.0, 0);
+    assert_eq!(vis_mid.first_row, 50_000);
+    assert_eq!(ui.world.live_count(), entities_after_mount);
     assert_eq!(
-        out,
-        "   Compiling anim\n     Rebuilt 3 fns: render (body edited), draw, tick (calls render); \
-         0.21s\n"
+        ui.world.get::<LabelText<blaze_own::Alloc<'static>>>(vlist.pool[0]).expect("g").expect("l").0.as_str(),
+        "Item #050000"
     );
-    // `blaze status` of it: the steps it did and its last line, as the live view ends.
-    let mut live = Live::new(100, false);
-    for record in edit() {
-        live.record(&record, record.at_ns);
+    ui.render_frame(800.0, 600.0, 2.0, 0.016, None).expect("frame 50k");
+    assert_eq!(ui.last_stats.layout_nodes_visited, 0);
+    assert!(!ui.draw.full_upload);
+
+    // Jump near the tail (row 99,990) -> clamps cleanly and hides unused pool slots.
+    vlist.scroll_by(50_000.0 * 24.0, 600.0);
+    let _ = vlist.sync_visible(&mut ui, 600.0, bind).expect("sync end");
+    let vis_end = vlist.visible_range(600.0, 0);
+    assert!(vis_end.first_row + vis_end.count <= 100_000);
+    assert_eq!(ui.world.live_count(), entities_after_mount);
+
+    // 2. Variable-height Fenwick VirtualList over 10,000 rows (heights 20..59px).
+    let mut heights = OwnVec::try_with_capacity_in(10_000, alloc).expect("cap");
+    let mut expected_total = 0.0f32;
+    for i in 0u32..10_000u32 {
+        let h = 20.0 + f32::from(u16::try_from(i % 40).unwrap_or(0));
+        heights.try_push(h).expect("push");
+        expected_total += h;
     }
-    assert_eq!(
-        live.snapshot(live.build().last_ns),
-        [
-            "\u{2713} codegen 0.18s",
-            "     Rebuilt 3 fns: render (body edited), draw, tick (calls render); 0.21s",
-        ]
-    );
-    let finished = plain.build().finished.clone().unwrap();
-    assert!(summary_line(&finished, true).contains("\x1b["));
+    let mut var_list = VirtualList::new_variable_in(heights.as_slice(), alloc).expect("var");
+    assert!((var_list.total_height() - expected_total).abs() < 1.0);
+    let off_500 = var_list.offset_of(500);
+    assert_eq!(var_list.row_at_offset(off_500 + 1.0), 500);
+    var_list.set_row_height(100, 120.0);
+    let delta = 120.0 - heights[100];
+    assert!((var_list.offset_of(500) - (off_500 + delta)).abs() < 0.01);
 }
 
 #[test]
-fn a_fresh_build_says_nothing_of_its_own() {
-    let records = [
-        at(0, Event::Began { build: 1, command: "build".into(), root: "/w/anim".into() }),
-        at(MS, Event::Finished { ok: true, summary: Summary::default() }),
-    ];
-    let mut plain = Plain::new(false);
-    assert_eq!(records.iter().map(|it| plain.record(it)).collect::<String>(), "");
-    let mut live = Live::new(80, false);
-    let drawn: String = records.iter().map(|it| live.record(it, MS)).collect();
-    assert!(!drawn.contains("Fresh"), "{drawn:?}");
+fn workbench_100k_lab_actions_patch_incrementally() {
+    let alloc = test_alloc();
+    let mut app = WorkbenchApp::new_in(alloc).expect("workbench");
+    app.render_frame(1440.0, 900.0, 2.0, 0.0).expect("frame 0");
+
+    // Select the "100K Lab" tab (index 2 in Leaf::Viewport: GPU Canvas, Shader IR, 100K Lab).
+    let leaf_mid = app.ui.world.entity_by_name("Leaf::Viewport").expect("leaf");
+    app.ui.dock.select_tab(&mut app.ui.world, leaf_mid, 2).expect("select");
+    app.ui.mark_full_dirty();
+    app.render_frame(1440.0, 900.0, 2.0, 0.1).expect("frame lab");
+    // Flush telemetry badge sync once, then verify true 0-work idle frame!
+    app.render_frame(1440.0, 900.0, 2.0, 0.2).expect("telemetry flush");
+    app.render_frame(1440.0, 900.0, 2.0, 0.3).expect("idle");
+    assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
+    assert_eq!(app.ui.last_stats.paint_nodes_visited, 0);
+    assert_eq!(app.ui.last_stats.gpu_bytes_patched, 0);
+
+    // Click "Edit 1 Label" button -> triggers 0 layout nodes and partial GPU patch!
+    let edit_btn = app.ui.world.entity_by_name("LabEditOne").expect("edit btn");
+    let ec = app.ui.world.get::<ComputedRect>(edit_btn).expect("g").copied().expect("cr").rect.center();
+    app.handle_input(InputEvent::PointerDown { x: ec.x, y: ec.y, button: 0, shift: false }).expect("down");
+    app.handle_input(InputEvent::PointerUp { x: ec.x, y: ec.y, button: 0 }).expect("up");
+    app.render_frame(1440.0, 900.0, 2.0, 0.4).expect("after edit");
+    assert!(!app.ui.draw.full_upload, "Edit 1 Label must use partial GPU buffer patching");
+    assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
+    assert!(app.ui.last_stats.gpu_bytes_patched > 0 && app.ui.last_stats.gpu_bytes_patched < 8192);
+
+    // Click "Toggle Unread" -> updates reactive unread badge with 0 layout nodes!
+    let tog_btn = app.ui.world.entity_by_name("LabToggleUnread").expect("tog btn");
+    let tc = app.ui.world.get::<ComputedRect>(tog_btn).expect("g").copied().expect("cr").rect.center();
+    app.handle_input(InputEvent::PointerDown { x: tc.x, y: tc.y, button: 0, shift: false }).expect("down");
+    app.handle_input(InputEvent::PointerUp { x: tc.x, y: tc.y, button: 0 }).expect("up");
+    app.render_frame(1440.0, 900.0, 2.0, 0.5).expect("after toggle");
+    assert!(!app.ui.draw.full_upload);
+    assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
+    assert!(app.ui.last_stats.reactive_evals >= 1);
+
+    // Click "Scroll +500" -> recycles 24 pooled ECS entities to rows 500..524 with 0 layout nodes!
+    let scroll_btn = app.ui.world.entity_by_name("LabScroll100k").expect("scroll btn");
+    let sc = app.ui.world.get::<ComputedRect>(scroll_btn).expect("g").copied().expect("cr").rect.center();
+    app.handle_input(InputEvent::PointerDown { x: sc.x, y: sc.y, button: 0, shift: false }).expect("down");
+    app.handle_input(InputEvent::PointerUp { x: sc.x, y: sc.y, button: 0 }).expect("up");
+    app.render_frame(1440.0, 900.0, 2.0, 0.6).expect("after scroll");
+    assert!(!app.ui.draw.full_upload);
+    assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
 }
 
-/// A failed build's last line says why to who watches it; the command that asked for it says
-/// the errors in full and cargo's `could not compile` after, so it has no line of its own,
-/// as cargo has one line of failure.
 #[test]
-fn a_failure_is_said_once_to_the_command_that_asked() {
-    let error = "error[E0308]: expected u32, found &'static str".to_owned();
-    let summary = Summary { took_ns: 40 * MS, error: Some(error), ..Summary::default() };
-    let records = [
-        at(0, Event::Began { build: 1, command: "build".into(), root: "/w/anim".into() }),
-        at(40 * MS, Event::Finished { ok: false, summary }),
-    ];
-    let mut watched = Plain::new(false);
-    let said: String = records.iter().map(|it| watched.record(it)).collect();
-    assert_eq!(said, "error: error[E0308]: expected u32, found &'static str (after 0.04s)\n");
-    let mut asked = Plain::new(false).errors_said();
-    assert_eq!(records.iter().map(|it| asked.record(it)).collect::<String>(), "");
-    let mut live = Live::new(80, false).errors_said();
-    let drawn: String = records.iter().map(|it| live.record(it, 40 * MS)).collect();
-    assert!(!drawn.contains("error"), "{drawn:?}");
-}
-
-/// On a terminal: the region is redrawn in place, each of its lines fits the width, each
-/// redraw clears exactly what was drawn, and at the end the summary is all that is left
-/// of it.
-#[test]
-fn the_live_region_is_redrawn_in_place_and_cleared() {
-    let width = 60;
-    let mut live = Live::new(width, false);
-    let mut drawn = 0;
-    let mut screens = Vec::new();
-    let mut time = 0;
-    for record in cold() {
-        // Ticks every 100 ms between records: never more than that without a redraw.
-        while time + 100 * MS < record.at_ns {
-            time += 100 * MS;
-            screens.push((time, live.tick(time)));
-        }
-        screens.push((record.at_ns, live.record(&record, record.at_ns)));
-    }
-    for (time, screen) in &screens {
-        let mut rest = screen.as_str();
-        if drawn > 0 {
-            let clear = format!("\r\x1b[{drawn}A\x1b[J");
-            rest = rest.strip_prefix(&clear).unwrap_or_else(|| panic!("{time}: {screen:?}"));
-        }
-        assert!(!rest.contains('\x1b'), "{time}: {rest:?}");
-        let lines: Vec<&str> = rest.lines().collect();
-        for line in &lines {
-            assert!(line.chars().count() <= width, "{time}: {line:?}");
-        }
-        drawn = if live_finished(rest) { 0 } else { region_len(&lines) };
-    }
-    let last = &screens.last().unwrap().1;
-    assert!(last.ends_with("    Compiled 5351 fns in 1 crate, 2 kept; 1m14s\n"), "{last:?}");
-    // In the middle of the compile: the step, the crate under way, its count.
-    let middle = &screens.iter().find(|it| it.0 == 60 * S).unwrap().1;
-    let region: Vec<&str> = middle.split("\x1b[J").last().unwrap().lines().collect();
-    assert_eq!(
-        region,
-        [
-            format!("blaze run{:45}1m00s", "").as_str(),
-            "\u{2713} workspace 38.3s  \u{2713} names 3.20s  \u{25cf} codegen 18.5s",
-            "   Compiling functions 18.5s \u{b7} 0/1 crates \u{b7} 1200/5353 fns",
-            "            \u{2514}\u{2500} anim  1200/5353 fns  18.5s",
-        ]
-    );
-}
-
-fn crate_is(name: &str, state: CrateState, done: u64) -> Event {
-    Event::Crate { name: name.into(), state, fns: Fns { total: 0, done, kept: 0 } }
-}
-
-fn node(id: u32, kind: NodeKind, name: &str, deps: &[u32]) -> Event {
-    Event::Node { id, kind, name: name.into(), deps: deps.to_vec() }
-}
-
-/// anim's graph, cut down: the standard library, libc, two crates that use it and anim.
-fn graph() -> Vec<Event> {
-    vec![
-        node(10, NodeKind::Std, "std", &[]),
-        node(11, NodeKind::Names, "libc", &[10]),
-        node(12, NodeKind::Names, "winit", &[10, 11]),
-        node(13, NodeKind::Names, "wgpu", &[10, 11]),
-        node(14, NodeKind::Names, "anim", &[12, 13]),
-    ]
-}
-
-fn graphed() -> Vec<Record> {
-    vec![
-        at(0, Event::Began { build: 1, command: "run".into(), root: "/w/anim".into() }),
-        at(0, Event::Started { step: Step::Resolve, of: None }),
-    ]
-    .into_iter()
-    .chain(graph().into_iter().map(|it| at(0, it)))
-    .chain([
-        at(100 * MS, crate_is("std", CrateState::Resolving, 0)),
-        at(S, crate_is("std", CrateState::Resolved, 0)),
-        at(S, crate_is("libc", CrateState::Resolving, 0)),
-        at(1500 * MS, crate_is("libc", CrateState::Resolved, 0)),
-        at(1500 * MS, crate_is("winit", CrateState::Resolving, 0)),
-        at(1500 * MS, crate_is("wgpu", CrateState::Resolving, 0)),
-        at(
-            2 * S,
-            Event::Progress {
-                step: Step::Resolve,
-                done: 2,
-                total: 5,
-                longest: Some("winit".into()),
-            },
-        ),
-    ])
-    .collect()
-}
-
-/// With the graph of its crates, the region is a tree: what is under way, below what waits
-/// for it, each with what it is doing and for how long; what is done or waits is counted in
-/// the last line, with the longest chain so far.
-#[test]
-fn the_region_is_a_tree_of_the_crates_under_way() {
-    let mut live = Live::new(120, false);
-    let mut drawn = String::new();
-    for record in graphed() {
-        drawn = live.record(&record, record.at_ns);
-    }
-    drawn = live.tick(3 * S);
-    let region: Vec<&str> = drawn.split("\x1b[J").last().unwrap().lines().collect();
-    assert_eq!(
-        region,
-        [
-            format!("blaze run{:105}3.00s", "").as_str(),
-            "\u{25cf} names 2/5 crates 3.00s",
-            "   Resolving names 3.00s \u{b7} 2/5 crates \u{b7} longest winit",
-            "             anim waiting",
-            "             \u{251c}\u{2500} winit  resolving  1.50s",
-            "             \u{2514}\u{2500} wgpu  resolving  1.50s",
-            "             0 done \u{b7} 2 under way \u{b7} 3 waiting",
-        ]
-    );
-}
-
-/// The driver's nodes that are no crate's (docs/driver.md) are lines of their own, moved by
-/// their [`Event::Moved`]s: a build script compiling waits for nothing, its run for it.
-#[test]
-fn a_build_script_is_a_node_of_its_own() {
-    let mut live = Live::new(120, false);
-    let records = [
-        at(0, Event::Began { build: 1, command: "build".into(), root: "/w/rg".into() }),
-        at(0, Event::Started { step: Step::BuildScripts, of: None }),
-        at(0, node(0, NodeKind::Script, "anyhow", &[])),
-        at(0, node(1, NodeKind::ScriptRun, "anyhow", &[0])),
-        at(0, node(2, NodeKind::Macro, "serde_derive", &[])),
-        at(100 * MS, Event::Moved { id: 0, state: NodeState::Running }),
-        at(100 * MS, Event::Moved { id: 2, state: NodeState::Running }),
-        at(900 * MS, Event::Moved { id: 2, state: NodeState::Cached { remote: false } }),
-    ];
-    for record in &records {
-        live.record(record, record.at_ns);
-    }
-    let drawn = live.tick(2 * S);
-    let region: Vec<&str> = drawn.split("\x1b[J").last().unwrap().lines().collect();
-    assert_eq!(
-        region,
-        [
-            format!("blaze build{:103}2.00s", "").as_str(),
-            "\u{25cf} build scripts 2.00s",
-            "    Building build scripts and proc macros 2.00s",
-            "             anyhow build script  compiling  1.90s",
-            "             1 done (1 up to date) \u{b7} 1 under way \u{b7} 0 waiting",
-        ]
-    );
-}
-
-/// A build that took long ends saying why: its slowest steps, and what the store had and,
-/// of a cold one, why it had nothing.
-#[test]
-fn a_long_build_says_why_it_took_as_long_as_it_did() {
-    let mut build = crate::Build::default();
-    let steps = [
-        (Step::LoadWorkspace, None, 0, 10_700),
-        (Step::Resolve, None, 10_700, 13_100),
-        (Step::Codegen, Some("anim"), 13_100, 17_300),
-        (Step::Check, Some("14 files"), 17_300, 117_300),
-        (Step::Link, Some("anim"), 117_300, 117_400),
-    ];
-    for (step, of, began, ended) in steps {
-        let of: Option<String> = of.map(Into::into);
-        build.apply(&at(began * MS, Event::Started { step, of: of.clone() }));
-        build.apply(&at(ended * MS, Event::Ended { step, of }));
-    }
-    let cold = Some("cache keys changed since blaze 0.20261027.0 (fb82b09)".into());
-    build.apply(&at(
-        17 * S,
-        Event::Cache { cache: Cache { found: 0, fetched: 0, compiled: 77917, cold } },
-    ));
-    build.apply(&at(17 * S, crate_is("anim", CrateState::Built, 77917)));
-    let summary = build.summary(117_400 * MS, None);
-    let (chain, chain_ns, unnamed, cores) = (Vec::new(), 0, None, Vec::new());
-    let finished = crate::Finished {
-        ok: true,
-        summary,
-        at_ns: 117_400 * MS,
-        chain,
-        chain_ns,
-        unnamed,
-        cores,
-        cores_of: 0,
-        slowest: Vec::new(),
+fn rust_gpu_slug_shader_emits_wgsl_and_msl_and_evaluates_on_cpu_at_any_zoom() {
+    use crate::slug::{Outline, PathBuilder, pack_outline_into, slug_render_cpu};
+    use crate::slug_shader::{
+        SiteUniform, SlugSiteVaryings, emit_slug_site_msl, emit_slug_site_wgsl, slug_site_fs,
     };
-    let lines = crate::last_lines(&finished, false, true);
-    assert_eq!(
-        lines,
-        [
-            "    Compiled 77917 fns in 1 crate, 0 kept; 1m57s",
-            "        Took 1m57s: check 14 files 1m40s, workspace 10.7s, codegen anim 4.20s",
-            "       Cache cold: cache keys changed since blaze 0.20261027.0 (fb82b09)",
-            "             `blaze why` says more",
-        ]
-    );
-    // A quick build says nothing more than it did.
-    let quick =
-        crate::Finished { summary: build.summary(400 * MS, None), at_ns: 400 * MS, ..finished };
-    assert_eq!(crate::last_lines(&quick, false, true).len(), 1);
-}
 
-/// A build that ends says what held it up, as its graph says it, and time that went by with
-/// no step named, which is a step that is missing.
-#[test]
-fn a_long_build_says_what_held_it_up_and_time_no_step_named() {
-    let mut live = Live::new(120, false);
-    let records = graphed().into_iter().chain([
-        at(2 * S, crate_is("winit", CrateState::Resolved, 0)),
-        at(2 * S, crate_is("wgpu", CrateState::Resolved, 0)),
-        at(2 * S, Event::Ended { step: Step::Resolve, of: None }),
-        at(3500 * MS, Event::Started { step: Step::Link, of: None }),
-        at(4 * S, Event::Ended { step: Step::Link, of: None }),
-        at(4 * S, Event::Critical { path: vec![10, 11, 13] }),
-        at(4 * S, Event::Finished { ok: true, summary: Summary::default() }),
-    ]);
-    let drawn: String = records.map(|it| live.record(&it, it.at_ns)).collect();
-    let end: Vec<&str> = drawn.split("\x1b[J").last().unwrap().lines().collect();
-    assert_eq!(
-        end[1..],
-        [
-            "       Chain std \u{2192} libc \u{2192} wgpu 1.90s",
-            "warning: 1.50s with no step named, after names",
-            "             `blaze why` says more",
-        ]
-    );
-    // `blaze why` lists every step, and the time at no step between them.
-    assert_eq!(
-        live.build().why_steps(4 * S),
-        ["names 2/5 crates   2.00s", "at no step         1.50s", "link               0.50s"]
-    );
-}
+    // 1. Verify real Rust `#[gpu::vertex(ir)]` + `#[gpu::fragment(ir)]` + `#[gpu::helper]`
+    //    emits linked WebGPU WGSL and Metal MSL 2.4 cleanly!
+    let mut wgsl = StackWriter::<32768>::new();
+    assert!(emit_slug_site_wgsl(&mut wgsl).is_ok());
+    let w = wgsl.as_str();
+    assert!(w.contains("fn slug_root_code("));
+    assert!(w.contains("fn slug_solve_horiz("));
+    assert!(w.contains("fn slug_solve_vert("));
+    assert!(w.contains("@group(0) @binding(0) var<uniform> u: SiteUniform;"));
+    assert!(w.contains("@group(0) @binding(1) var<storage, read> insts: array<SiteInst>;"));
+    assert!(w.contains("@group(0) @binding(2) var<storage, read> curves: array<vec4<f32>>;"));
+    assert!(w.contains("@group(0) @binding(3) var<storage, read> bands: array<u32>;"));
+    assert!(w.contains("textureSampleLevel(atlas_tex, atlas_samp, v.uv, 0"));
+    assert!(w.contains("pow(cov, gam)"));
+    assert!(w.contains("mix(v.color.xyz, u.pulse_ink.xyz, lit)"));
 
-/// How busy the worker's cores were shows as it goes, the last ten seconds a block each half
-/// second, and the end says how many cores each slow step kept busy: a step on one core of
-/// eight is why a build is slow.
-#[test]
-fn the_cores_kept_busy_show_as_it_goes_and_at_the_end() {
-    let took = crate::Took { step: Step::Std, of: None, took_ns: 4 * S };
-    let summary = Summary { took_ns: 4 * S, slowest: vec![took], ..Summary::default() };
-    let records = [
-        at(0, Event::Began { build: 1, command: "build".into(), root: "/w/rg".into() }),
-        at(0, Event::Started { step: Step::Std, of: None }),
-        at(500 * MS, Event::Cores { busy: 100, of: 8 }),
-        at(3 * S, Event::Cores { busy: 790, of: 8 }),
-    ];
-    let mut live = Live::new(120, false);
-    for record in &records {
-        live.record(record, record.at_ns);
-    }
-    let drawn = live.tick(4 * S);
-    let region: Vec<&str> = drawn.split("\x1b[J").last().unwrap().lines().collect();
-    let spark = format!(
-        "cores {:12}\u{2582}\u{2582}\u{2582}\u{2582}\u{2582}\u{2588}\u{2588}\u{2588} 7.9/8 busy",
-        ""
-    );
-    assert_eq!(region[2], spark);
-    let end = [
-        at(4 * S, Event::Ended { step: Step::Std, of: None }),
-        at(4 * S, Event::Finished { ok: true, summary }),
-    ];
-    let drawn: String = end.iter().map(|it| live.record(it, it.at_ns)).collect();
-    assert!(drawn.contains("Took 4.00s: std 4.00s (2.7/8 cores)"), "{drawn:?}");
-    assert_eq!(live.build().why_steps(4 * S), ["std   4.00s  2.7/8 cores"]);
-}
+    let mut msl = StackWriter::<32768>::new();
+    assert!(emit_slug_site_msl(&mut msl).is_ok());
+    let m = msl.as_str();
+    assert!(m.contains("#include <metal_stdlib>"));
+    assert!(m.contains("uint slug_root_code("));
+    assert!(m.contains("vertex slug_site_vs_out slug_site_vs("));
+    assert!(m.contains("fragment float4 slug_site_fs("));
 
-/// Under each crate under way, the functions of it compiling longest so far, each over a
-/// moment; at the end the slowest five.
-#[test]
-fn the_functions_slow_to_compile_show_under_their_crate_and_at_the_end() {
-    let slow = |name: &str, ns| Slow { krate: "wgpu".into(), name: name.into(), ns };
-    let compiling = Event::Compiling {
-        functions: vec![slow("wgpu::Device::new", 300 * MS), slow("wgpu::Queue::submit", 100 * MS)],
+    // 2. Build a vector glyph (CCW unit square [0.1..0.9] x [0.0..0.8] in em space) and pack into den buffers!
+    let alloc = test_alloc();
+    let mut pb = PathBuilder::new_in(alloc);
+    pb.move_to([0.1, 0.0]).expect("m");
+    pb.line_to([0.9, 0.0]).expect("l1");
+    pb.line_to([0.9, 0.8]).expect("l2");
+    pb.line_to([0.1, 0.8]).expect("l3");
+    let contours = pb.finish().expect("finish");
+    let outline = Outline::new(contours, alloc).expect("ok").expect("some");
+    let mut curves = OwnVec::new_in(alloc);
+    let mut bands = OwnVec::new_in(alloc);
+    let meta = pack_outline_into(&outline, &mut curves, &mut bands, alloc).expect("pack");
+    assert!(meta.drawable);
+
+    // 3. Evaluate BOTH `slug_render_cpu` AND the ACTUAL Rust GPU fragment shader `slug_site_fs`
+    //    at 16 ppem (100% zoom) and 256 ppem (1600% trackpad zoom)!
+    let curves_v4: OwnVec<GVec4, _> = {
+        let mut v = OwnVec::new_in(alloc);
+        for c in curves.as_slice() {
+            v.try_push(gvec4(c[0], c[1], c[2], c[3])).expect("push");
+        }
+        v
     };
-    let mut live = Live::new(120, false);
-    for record in graphed().into_iter().chain([at(2 * S, compiling)]) {
-        live.record(&record, record.at_ns);
+    let tex_px = [GVec4::splat(1.0)];
+    let tex = gpu::Texture2d::from_rgba32f(1, 1, &tex_px);
+    let smp = gpu::Sampler::LINEAR_CLAMP;
+    let uniform = SiteUniform {
+        view_origin: gvec4(1280.0, 800.0, 0.0, 0.0),
+        pulse: gvec4(0.0, 0.0, 1.0, 0.0),
+        pulse_ink: gvec4(1.0, 1.0, 1.0, 1.0),
+        slug: gvec4(0.0, 1.0, 1.0, 0.25),
+    };
+
+    for ppem in [16.0f32, 256.0f32] {
+        let cov_in = slug_render_cpu(curves.as_slice(), bands.as_slice(), [0.5, 0.4], meta.band_tf, meta.gdata, [ppem, ppem], 0.0);
+        let cov_out = slug_render_cpu(curves.as_slice(), bands.as_slice(), [0.02, 0.4], meta.band_tf, meta.gdata, [ppem, ppem], 0.0);
+        assert!(cov_in > 0.99, "interior must be filled at {ppem} ppem (got {cov_in})");
+        assert!(cov_out < 0.01, "exterior must be empty at {ppem} ppem (got {cov_out})");
+
+        let v_in = SlugSiteVaryings {
+            pos: Position(gvec4(0.0, 0.0, 0.0, 1.0)),
+            uv: gvec2(0.5, 0.4),
+            local: gvec2(0.0, 0.0),
+            color: gpu::Flat(gvec4(1.0, 1.0, 1.0, 1.0)),
+            half_ext: gpu::Flat(gvec2(10.0, 10.0)),
+            radii: gpu::Flat(gvec4(0.0, 0.0, 0.0, 0.0)),
+            fx: gpu::Flat(gvec4(0.0, 0.0, ppem, 0.0)),
+            band_tf: gpu::Flat(gvec4(meta.band_tf[0], meta.band_tf[1], meta.band_tf[2], meta.band_tf[3])),
+            gdata: gpu::Flat(gpu::prelude::uvec4(meta.gdata[0], meta.gdata[1], meta.gdata[2], meta.gdata[3])),
+            ppem: gpu::Flat(ppem),
+        };
+        let px_in = slug_site_fs(v_in, &uniform, curves_v4.as_slice(), bands.as_slice(), &smp, &tex);
+        assert!(px_in.w > 0.99, "real Rust slug_site_fs must match CPU oracle inside glyph at {ppem} ppem");
+
+        let mut v_out = v_in;
+        v_out.uv = gvec2(0.02, 0.4);
+        let px_out = slug_site_fs(v_out, &uniform, curves_v4.as_slice(), bands.as_slice(), &smp, &tex);
+        assert!(px_out.w < 0.01, "real Rust slug_site_fs must match CPU oracle outside glyph at {ppem} ppem");
     }
-    let drawn = live.tick(3 * S);
-    let region: Vec<&str> = drawn.split("\x1b[J").last().unwrap().lines().collect();
-    assert_eq!(
-        region[4..],
-        [
-            "             \u{251c}\u{2500} winit  resolving  1.50s",
-            "             \u{2514}\u{2500} wgpu  resolving  1.50s",
-            format!("{:18}wgpu::Device::new 1.30s", "").as_str(),
-            format!("{:18}wgpu::Queue::submit 1.10s", "").as_str(),
-            "             0 done \u{b7} 2 under way \u{b7} 3 waiting",
-        ]
-    );
-    let slowest =
-        vec![slow("wgpu::Device::new", 1400 * MS), slow("wgpu::Queue::submit", 1100 * MS)];
-    let end = [
-        at(3 * S, Event::Ended { step: Step::Resolve, of: None }),
-        at(3 * S, Event::Slowest { functions: slowest }),
-        at(3 * S, Event::Finished { ok: true, summary: Summary::default() }),
-    ];
-    let drawn: String = end.iter().map(|it| live.record(it, it.at_ns)).collect();
-    let said = "     Slowest fns: wgpu::Device::new 1.40s, wgpu::Queue::submit 1.10s";
-    assert!(drawn.contains(said), "{drawn:?}"); // A name too long keeps its end, which says which function it is.
-    let name = "<regex_syntax::unicode::SimpleCaseFolder>::new";
-    assert_eq!(crate::tail(name, 24), "\u{2026}:SimpleCaseFolder>::new");
-}
-
-/// The functions done of a crate whose total is not known yet count in no `done/total`, which
-/// would read more done than there are.
-#[test]
-fn functions_with_a_total_unknown_are_a_count() {
-    let mut live = Live::new(120, false);
-    for record in [
-        at(0, Event::Started { step: Step::Codegen, of: None }),
-        at(0, anim(CrateState::Running, 1200, 0)),
-        at(0, crate_is("std", CrateState::Running, 6275)),
-    ] {
-        live.record(&record, record.at_ns);
-    }
-    let drawn = live.tick(S);
-    assert!(drawn.contains(" \u{b7} 7475 fns"), "{drawn}");
-    assert!(!drawn.contains("/5353 fns\n"), "{drawn}");
-}
-
-/// The lines that stay are those before the region: the region is its header, the steps,
-/// the crates under way and the count of those done. A test of the renderer's own text, with
-/// no color.
-fn region_len(lines: &[&str]) -> usize {
-    let header = lines.iter().rposition(|it| it.starts_with("blaze "));
-    header.map_or(0, |at| lines.len() - at)
-}
-
-fn live_finished(rest: &str) -> bool {
-    rest.contains("    Compiled 5351 fns in 1 crate")
 }

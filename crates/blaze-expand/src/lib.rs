@@ -1,551 +1,161 @@
-//! Proc-macro expansions kept in the store, so that a daemon that loads a workspace again
-//! expands no macro it expanded before.
+//! # For a successor
 //!
-//! An expansion is a function of what the macro is given, as long as it asks nothing of the
-//! database while it runs. Its key is the content of the macro's dylib, the macro's name and
-//! kind, the input (and the attribute's input) with each span replaced by its place in a
-//! table of the distinct spans of the call (`def_site`, `call_site`, `mixed_site`, then the
-//! input's), that table's spans, the environment and the current directory it is given. A
-//! span is in the key as its byte range, which is from the item it is anchored to, and which
-//! of the call's anchors and syntax contexts it has, numbered as they first appear: the
-//! next call with the same key has other anchors and contexts, as another database or
-//! another revision numbers them, in the same places. What a macro makes of spans without
-//! asking (joins them, parses a string at the call site) is a function of the key, and the
-//! value is the output with its spans written the same way. What else a macro learns of a
-//! span (its text, file or line) it asks the database for, and an expansion that asked is not
-//! kept.
+//! State on 2026-11-16, for whoever takes this crate next:
 //!
-//! Neither is one that failed, nor one whose output has an anchor or a context the input has
-//! not, which the next call could not be given back. A macro that reads files or the
-//! environment by itself does so without asking. Derives and
-//! attributes are kept, as rustc's `-Zcache-proc-macros` keeps derives; function-like macros,
-//! where such reading is (a query checked against a database, a directory put in the
-//! program), only with `BLAZE_PROC_MACRO_CACHE=all`. A macro named in
-//! `BLAZE_PROC_MACRO_CACHE_SKIP` is never kept, `BLAZE_PROC_MACRO_CACHE=check` expands every
-//! call anyway and says which macro gave other output than it kept, and
-//! `BLAZE_PROC_MACRO_CACHE=off` keeps nothing and still counts.
+//! - `macro_rules!` runs on this crate's own engine (`rules/`): a definition is compiled once
+//!   (`rules::compile`, at [`prepare`]) to flat arrays with jump targets, matched and
+//!   transcribed on explicit stacks, bounded by `STEP_BOUND` and `DEPTH_BOUND`
+//!   ([`ExpandError::RulesBound`]). mbe, tt, span, intern and syntax-bridge are gone.
+//! - The gate: `tests/rules_diff.rs` (Rust's defined cases against renderings recorded from
+//!   mbe, planted bugs) and `examples/rules_core.rs --check
+//!   examples/rules_compare/library-nightly-2026-10-27.digests` (every call in core, alloc,
+//!   std: 0 differ). Re-record only for a change you can explain token by token.
+//! - Open: the compiled `rules::Program` is held in [`Prepared`] in memory, not yet a stored
+//!   record keyed by the definition's bytes; the output tables grow by reallocation and
+//!   `find_calls` runs after the write (`Out::finish`): size from a counting pass and index
+//!   calls as written. Cost now: 1.83x the floor's time, 1.48x its bytes.
+//! - Body-position calls (expression, statements, pattern, type) are being wired into
+//!   blaze-lower; see that crate's doc for where that stands.
 //!
-//! The store's own key adds the build of blaze and the toolchain, whose proc-macro server
-//! expands.
+//! Macro expansion for the item layer (docs/v2/plan/design/bottom.md, the `Expansion` and
+//! `MacroDef` rows): one pure function per macro call, from the macro's definition and the
+//! call's tokens to an [`Expansion`], a value that is written as a record and read in any
+//! process.
 //!
-//! [`compare`] holds the toolchain's server against blaze's, and keeps nothing while it does.
+//! - [`MacroDefinition`]: what a macro is. Its kind (`macro_rules!`, `macro`, a builtin by
+//!   name, a proc macro by its crate's key and export name), its tokens, edition,
+//!   `#[macro_export]` and `local_inner_macros` flags, a derive's helper attributes and its
+//!   transparency, and the hash of all of that, its [`MacroContent`]: never its item key (rule
+//!   21). Stored as blaze-surface's `MacroDef` record and its token streams' records
+//!   ([`MacroDefinition::write`], [`MacroDefinition::from`]).
+//! - [`Call`]: one call: its tokens and kind (fn-like, attribute with the item, derive with the
+//!   item and its [`DeriveFacts`]), its call-site hygiene ([`CallSite`]) and, for an eager macro re-entered, the
+//!   expansions of the calls in its input ([`Eager`]).
+//! - [`ExpandCx`]: every outside fact, each one asked for through it and recorded as a
+//!   [`Read`]: env vars, included files, cfg outcomes, positions inside eager input, and the
+//!   proc-macro runner, which lives elsewhere (no Wasmtime here).
+//! - [`expand`]: the function. It gives an [`Expanded`]: the [`Expansion`], or the nested calls
+//!   an eager macro needs expanded first ([`Expanded::NeedsExpanded`]).
+//! - [`call_key`] and [`expansion_key`]: a call's key before the work, and the record's key
+//!   with the reads it made, so that equal calls share one record.
+//! - [`Expansion::write_record`] and [`Expansion::read_record`]: the record itself, one
+//!   blaze-format buffer of columns ([`RecordColumn`]), and its value read back, checked once.
+//!
+//! # Positions (rule 71)
+//!
+//! Nothing here holds a byte offset. A token of an expansion names where it came from by
+//! [`TokenOrigin`]: an index into the call's input, the attribute's arguments, the definition's
+//! body or parameters, or made by the expansion with a transparency. `line!()`, `column!()`,
+//! `file!()` and `module_path!()` outside eager input expand to a placeholder token and a
+//! [`Hole`] naming it; the reader that places the expansion fills it from the outermost call's
+//! position when it prints or lowers it, as rustc's `expansion_cause` does. Inside eager
+//! input (`concat!(line!())`) the value is asked of the [`ExpandCx`] and recorded as a read, so
+//! the record is keyed by it.
+//!
+//! # Hygiene
+//!
+//! A token's [`Ctx`] is a context of its stream's own table ([`CtxNode`]): a chain of
+//! [`Mark`]s over a root of an edition. A mark names the expansion it is of ([`MarkOf::This`]
+//! for the record's own, [`MarkOf::Outer`] by key for an earlier one), its transparency, its
+//! edition and its definition's crate and module. That is what `$crate`, def-site `self` and
+//! local variable hygiene are resolved by; nothing is an interned id or an arena index.
+//!
+//! # What is reused
+//!
+//! The lexer's kinds and the parser's fragment entry points (`expr`, `ty`, `pat`, ...) are
+//! rust-analyzer's `parser` crate. Everything else is written here over the portable form:
+//! `macro_rules!` and `macro` are compiled once into a matching program (`rules`), the builtin
+//! derives and function-like macros write token to token, and a literal's escapes are read
+//! here too. No token tree, interner, database or syntax tree is involved.
 
-mod compare;
+#![no_std]
+#![feature(allocator_api)]
 
-use std::{
-    any::Any,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+mod adt;
+pub mod atoms;
+mod attr_path;
+mod attr_value;
+mod body;
+mod builtin;
+mod call;
+mod cfg;
+mod cx;
+mod def;
+mod derive;
+mod error;
+mod expand;
+mod expansion;
+mod extent;
+#[cfg(test)]
+mod extent_tests;
+mod failed;
+mod global_allocator;
+mod item;
+pub mod kept;
+pub mod kept_set;
+mod key;
+mod limit;
+mod literal;
+mod nested;
+pub mod origin_column;
+#[cfg(test)]
+mod origin_column_tests;
+mod record;
+mod rules;
+pub mod seen;
+mod token_record;
+mod tokens;
+mod writes;
+#[cfg(test)]
+mod writes_tests;
+
+pub use crate::writes::{AnyWhy, By, CallWrites, Callee, Callees, MOST_NESTED, MOST_WALK_DEPTH, MacroWrites, Nested, Written, WrittenNs, macro_writes};
+pub use crate::attr_path::{PathWord, PathWords, path_words, same_path};
+pub use crate::attr_value::{AttrLiteralError, MOST_ATTR_VALUE_DEPTH, attr_literal};
+pub use crate::literal::{decode_name_value_str, decode_str_literal, meta_list_ident};
+pub use crate::rules::{CopyPlant, rules_copy_plant, rules_oracle, rules_oracle_counts};
+pub use crate::{
+    body::{
+        BodyWord, BodyWords, Fragment, ParserWords, body_words, glued_in_text, local_hygiene,
+        parser_words, raw_str_fits, write_token, write_tokens,
     },
-    time::{Duration, Instant},
+    call::{AlsoCopy, Call, CallKind, CallShape, CallSite, Constness, DeriveFacts, Eager, Inside},
+    cfg::{
+        CfgAttrError, CfgPredicateError, Tri, cfg_attr_metas, cfg_attr_metas_with_version, cfg_predicate,
+        cfg_predicate_at, cfg_predicate_at_with_version, cfg_predicate_tri, cfg_predicate_with_version,
+        eval_cfg_version_literal,
+    },
+    derive::{attr_call, derive_attr, derive_meta},
+    cx::{
+        ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, OutsideRoot, Place, PlaceOf,
+        ProcCall, ProcDiagnostic, ProcLimit, Produced, ReadRoot, SourceOrigin, include_target,
+        is_root_relative,
+    },
+    def::{
+        BuiltinAttr, BuiltinDerive, BuiltinFn, DefAt, DefinitionError, DefinitionRecords, Export,
+        LocalInner, MacroContent, MacroDefinition, MacroKind, ProcKind,
+    },
+    error::{ExpandError, LexError, RulesLimit, Stream, StreamError, Table, Unbuilt},
+    failed::Failed,
+    extent::{Extent, ExtentError, ExtentWhy},
+    expand::{Prepared, expand, expand_prepared, prepare},
+    expansion::{
+        Diagnostic, Expanded, Expansion, Held, Hole, HoleOf, IncludeFailure, NestedCall, NestedKind,
+        PathScope, ProcLevel, Range, Read, ReadAnswer, ReadKind, Reads, TokenOrigin,
+    },
+    item::{AttrCall, DeriveUse, Derives, ItemAttrs, ItemAttrsError, NextAttr},
+    key::{
+        CallKey, ExpansionKey, call_key, call_key_of, expansion_key, kept_key,
+    },
+    limit::{Depth, LimitReached, RecursionLimit},
+    nested::find_calls,
+    record::{
+        EXPANSION_SCHEMA, RecordBytes, RecordColumn, RecordError, STREAM_SCHEMA, expansion_tokens,
+        stream_record_id,
+    },
+    token_record::{OriginMaps, SourceIndexes, TokenRecordError, record_indexes, token_record},
+    tokens::{
+        Ctx, CtxNode, DefSite, Delim, Edition, LitKind, Mark, MarkOf, Raw, Sink, Spacing, Text,
+        Token, TokenHygiene, TokenKind, TokenStream, Transparency, lex, lex_inside, lex_marked,
+    },
 };
-
-use base_db::{Env, SourceDatabase};
-use blaze_store::{KEY, Store};
-use hir_expand::proc_macro::{ProcMacroExpander, ProcMacroExpansionError, ProcMacroKind};
-use paths::{AbsPath, AbsPathBuf};
-use proc_macro_api::{
-    legacy_protocol::msg::{FlatTree, SpanDataIndexMap},
-    version::CURRENT_API_VERSION,
-};
-use rustc_hash::FxHashMap;
-use sha2::{Digest, Sha256};
-use span::{Span, SpanAnchor, SyntaxContext, TextRange};
-
-/// What the key of an expansion starts with: another number when the key or the value is
-/// made otherwise.
-const DOMAIN: &[u8] = b"blaze proc-macro expansion 2";
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Off,
-    /// Derives and attributes: what a function-like macro is given is the code it reads, and
-    /// the ones that read more than that (a query checked against a database, a directory
-    /// put in the program) are of that kind.
-    On,
-    All,
-    Check,
-}
-
-struct Config {
-    mode: Mode,
-    skip: Vec<Box<str>>,
-    compare: bool,
-}
-
-fn config() -> &'static Config {
-    static CONFIG: OnceLock<Config> = OnceLock::new();
-    CONFIG.get_or_init(|| {
-        let mode = match std::env::var("BLAZE_PROC_MACRO_CACHE").as_deref() {
-            Ok("off" | "0") => Mode::Off,
-            Ok("all") => Mode::All,
-            Ok("check") => Mode::Check,
-            _ => Mode::On,
-        };
-        let skip = std::env::var("BLAZE_PROC_MACRO_CACHE_SKIP").unwrap_or_default();
-        let skip = skip.split(',').map(str::trim).filter(|it| !it.is_empty()).map(Into::into);
-        let compare = std::env::var_os("BLAZE_PROC_MACRO_COMPARE").is_some();
-        Config { mode, skip: skip.collect(), compare }
-    })
-}
-
-/// Puts the cache around every proc macro the workspaces load from here on.
-pub fn install() {
-    load_cargo::wrap_expanders(wrap);
-}
-
-fn wrap(
-    inner: Arc<dyn ProcMacroExpander>,
-    dylib: &AbsPath,
-    name: &str,
-    kind: ProcMacroKind,
-) -> Arc<dyn ProcMacroExpander> {
-    let skipped = match config().mode {
-        Mode::Off => true,
-        Mode::On => kind == ProcMacroKind::Bang,
-        Mode::All | Mode::Check => false,
-    } || inner.requires_session()
-        || config().compare
-        || config().skip.iter().any(|it| **it == *name);
-    Arc::new(Kept { inner, dylib: Dylib::at(dylib), name: name.into(), kind, skipped })
-}
-
-/// A dylib of proc macros, hashed the first time one of its macros expands.
-#[derive(Debug)]
-struct Dylib {
-    path: AbsPathBuf,
-    hash: OnceLock<Option<[u8; KEY]>>,
-}
-
-impl Dylib {
-    /// The one dylib at `path`: the macros of a dylib share its hash.
-    fn at(path: &AbsPath) -> Arc<Dylib> {
-        static DYLIBS: Mutex<Option<FxHashMap<AbsPathBuf, Arc<Dylib>>>> = Mutex::new(None);
-        let mut dylibs = DYLIBS.lock().unwrap_or_else(|it| it.into_inner());
-        let dylibs = dylibs.get_or_insert_default();
-        let dylib = dylibs.entry(path.to_path_buf());
-        dylib
-            .or_insert_with(|| Arc::new(Dylib { path: path.to_path_buf(), hash: OnceLock::new() }))
-            .clone()
-    }
-
-    fn hash(&self) -> Option<&[u8; KEY]> {
-        let hash = || Some(Sha256::digest(std::fs::read(&self.path).ok()?).into());
-        self.hash.get_or_init(hash).as_ref()
-    }
-}
-
-#[derive(Debug)]
-struct Kept {
-    inner: Arc<dyn ProcMacroExpander>,
-    dylib: Arc<Dylib>,
-    name: Box<str>,
-    kind: ProcMacroKind,
-    skipped: bool,
-}
-
-/// What the expansion of a call is kept under, and the anchors and contexts of its spans,
-/// which the output is written against.
-struct Call {
-    key: [u8; KEY],
-    spans: Spans,
-}
-
-/// A span as a key or a value has it: its byte range, and the numbers of its anchor and its
-/// context among the call's.
-type Shape = [u32; 4];
-
-/// The anchors and syntax contexts of a call's spans, in the order they first appear.
-#[derive(Default)]
-struct Spans {
-    anchors: Vec<SpanAnchor>,
-    contexts: Vec<SyntaxContext>,
-}
-
-impl Spans {
-    fn number<T: PartialEq>(all: &mut Vec<T>, it: T) -> u32 {
-        let at = all.iter().position(|known| *known == it).unwrap_or_else(|| {
-            all.push(it);
-            all.len() - 1
-        });
-        at as u32
-    }
-
-    fn shape_new(&mut self, span: &Span) -> Shape {
-        let anchor = Self::number(&mut self.anchors, span.anchor);
-        let context = Self::number(&mut self.contexts, span.ctx);
-        [span.range.start().into(), span.range.end().into(), anchor, context]
-    }
-
-    /// The shape of a span of the output, which has to have the call's anchors and contexts.
-    fn shape(&self, span: &Span) -> Option<Shape> {
-        let anchor = self.anchors.iter().position(|it| *it == span.anchor)?;
-        let context = self.contexts.iter().position(|it| *it == span.ctx)?;
-        Some([span.range.start().into(), span.range.end().into(), anchor as u32, context as u32])
-    }
-
-    fn span(&self, [start, end, anchor, context]: Shape) -> Option<Span> {
-        Some(Span {
-            range: TextRange::new(start.into(), end.max(start).into()),
-            anchor: *self.anchors.get(anchor as usize)?,
-            ctx: *self.contexts.get(context as usize)?,
-        })
-    }
-}
-
-impl Kept {
-    #[allow(clippy::too_many_arguments)]
-    fn call(
-        &self,
-        subtree: &tt::TopSubtree,
-        attrs: Option<&tt::TopSubtree>,
-        env: &Env,
-        def_site: Span,
-        call_site: Span,
-        mixed_site: Span,
-        current_dir: &str,
-    ) -> Option<Call> {
-        let mut table = SpanDataIndexMap::default();
-        for span in [def_site, call_site, mixed_site] {
-            table.insert(span);
-        }
-        let input = FlatTree::from_subtree(subtree.view(), CURRENT_API_VERSION, &mut table);
-        let attrs =
-            attrs.map(|it| FlatTree::from_subtree(it.view(), CURRENT_API_VERSION, &mut table));
-        let mut spans = Spans::default();
-        let shapes: Vec<Shape> = table.iter().map(|span| spans.shape_new(span)).collect();
-        let mut env: Vec<_> = env.iter().collect();
-        env.sort_unstable();
-        let mut hasher = Sha256::new();
-        let mut field = |bytes: &[u8]| {
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
-        };
-        field(DOMAIN);
-        field(self.dylib.hash()?);
-        field(self.name.as_bytes());
-        field(&[self.kind as u8]);
-        field(&CURRENT_API_VERSION.to_le_bytes());
-        field(&postcard::to_allocvec(&input).ok()?);
-        field(&postcard::to_allocvec(&attrs).ok()?);
-        field(&postcard::to_allocvec(&shapes).ok()?);
-        field(&(env.len() as u64).to_le_bytes());
-        for (name, value) in env {
-            field(name.as_bytes());
-            field(value.as_bytes());
-        }
-        field(current_dir.as_bytes());
-        Some(Call { key: hasher.finalize().into(), spans })
-    }
-}
-
-/// The output with its spans as shapes of the call's, or `None` when it has an anchor or a
-/// context the call has not.
-fn written(output: &tt::TopSubtree, spans: &Spans) -> Option<Vec<u8>> {
-    let mut table = SpanDataIndexMap::default();
-    let flat = FlatTree::from_subtree(output.view(), CURRENT_API_VERSION, &mut table);
-    let shapes: Option<Vec<Shape>> = table.iter().map(|span| spans.shape(span)).collect();
-    postcard::to_allocvec(&(shapes?, flat)).ok()
-}
-
-fn read(bytes: &[u8], spans: &Spans) -> Option<tt::TopSubtree> {
-    let (shapes, flat): (Vec<Shape>, FlatTree) = postcard::from_bytes(bytes).ok()?;
-    let table: Option<SpanDataIndexMap> = shapes.into_iter().map(|it| spans.span(it)).collect();
-    Some(flat.to_subtree_resolved(CURRENT_API_VERSION, &table?))
-}
-
-/// The store, once the daemon has told it the toolchain: asked before that, it would be
-/// opened without one, which is not to have one for as long as the process runs.
-fn store() -> Option<&'static Store> {
-    blaze_store::toolchain()?;
-    Store::global()
-}
-
-/// The first expansion the proc-macro server itself failed, not the macro: what is said of it.
-static SERVER_FAILED: OnceLock<String> = OnceLock::new();
-
-impl Kept {
-    /// Keeps what is said of `expanded` when the server failed it: a server that died or
-    /// answered nothing expands no macro after it, and each call it failed is an error the
-    /// database keeps, so every build of the process fails with it ([`server_failed`]).
-    fn failed(&self, expanded: &Result<tt::TopSubtree, ProcMacroExpansionError>) {
-        if let Err(ProcMacroExpansionError::System(why)) = expanded {
-            let said = format!(
-                "the proc-macro server failed to expand `{}` of {}: {why}; what it did not \
-                 expand is missing from the program, so nothing is built from it",
-                self.name, self.dylib.path
-            );
-            if SERVER_FAILED.set(said).is_ok() {
-                eprintln!("proc macros: {}", SERVER_FAILED.get().map_or("", String::as_str));
-            }
-        }
-    }
-}
-
-/// What is said of the first expansion the proc-macro server failed in this process, when
-/// one did. The macros of that call and of every one after it did not expand, so what is built
-/// from them is not the program: a build fails with this, at the point it is first seen,
-/// rather than with a name the expansion would have defined (no-fallback).
-pub fn server_failed() -> Option<&'static str> {
-    SERVER_FAILED.get().map(String::as_str)
-}
-
-impl ProcMacroExpander for Kept {
-    fn requires_session(&self) -> bool {
-        self.inner.requires_session()
-    }
-
-    fn expand(
-        &self,
-        db: &dyn SourceDatabase,
-        subtree: &tt::TopSubtree,
-        attrs: Option<&tt::TopSubtree>,
-        env: &Env,
-        def_site: Span,
-        call_site: Span,
-        mixed_site: Span,
-        current_dir: String,
-    ) -> Result<tt::TopSubtree, ProcMacroExpansionError> {
-        if compare::comparing() {
-            let expanded = self.inner.expand(
-                db,
-                subtree,
-                attrs,
-                env,
-                def_site,
-                call_site,
-                mixed_site,
-                current_dir,
-            );
-            self.failed(&expanded);
-            return expanded;
-        }
-        let start = Instant::now();
-        let mode = config().mode;
-        let store = (!self.skipped).then(store).flatten();
-        let call = store.and_then(|_| {
-            self.call(subtree, attrs, env, def_site, call_site, mixed_site, &current_dir)
-        });
-        if call.is_some() {
-            COUNTS.keyed.add(start.elapsed());
-        }
-        let found = store.zip(call.as_ref()).and_then(|(store, call)| store.get(&call.key));
-        if let (Some(bytes), Some(call)) = (&found, &call)
-            && mode != Mode::Check
-            && let Some(output) = read(bytes, &call.spans)
-        {
-            COUNTS.found.add(start.elapsed());
-            return Ok(output);
-        }
-        // What was found and could not be read is written again.
-        let found = found.filter(|_| mode == Mode::Check);
-        let asked = load_cargo::asked();
-        let expand = Instant::now();
-        let expanded = self.inner.expand(
-            db,
-            subtree,
-            attrs,
-            env,
-            def_site,
-            call_site,
-            mixed_site,
-            current_dir.clone(),
-        );
-        COUNTS.expanded.add(expand.elapsed());
-        COUNTS.kinds[kind_index(self.kind)].add(expand.elapsed());
-        self.failed(&expanded);
-        if config().compare {
-            compare::again(
-                &self.dylib.path,
-                &self.name,
-                self.kind,
-                db,
-                subtree,
-                attrs,
-                env,
-                def_site,
-                call_site,
-                mixed_site,
-                &current_dir,
-                &expanded,
-            );
-        }
-        let (Some(store), Some(call), Ok(output)) = (store, &call, &expanded) else {
-            if expanded.is_err() {
-                COUNTS.failed.add(Duration::ZERO);
-            }
-            return expanded;
-        };
-        if load_cargo::asked() != asked {
-            COUNTS.asked.add(Duration::ZERO);
-            return expanded;
-        }
-        let Some(bytes) = written(output, &call.spans) else {
-            COUNTS.unspanned.add(Duration::ZERO);
-            return expanded;
-        };
-        match found {
-            Some(kept) if kept != bytes => {
-                COUNTS.differed.add(Duration::ZERO);
-                eprintln!("proc macros: `{}` expanded otherwise than it was kept", self.name);
-            }
-            Some(_) => COUNTS.found.add(Duration::ZERO),
-            None => {
-                store.insert(&call.key, &bytes);
-                COUNTS.kept.add(Duration::ZERO);
-            }
-        }
-        expanded
-    }
-
-    fn expand_in(
-        &self,
-        db: &dyn SourceDatabase,
-        calling_crate: base_db::Crate,
-        subtree: &tt::TopSubtree,
-        attrs: Option<&tt::TopSubtree>,
-        env: &Env,
-        def_site: Span,
-        call_site: Span,
-        mixed_site: Span,
-        current_dir: String,
-    ) -> Result<tt::TopSubtree, ProcMacroExpansionError> {
-        if !self.requires_session() {
-            return self.expand(
-                db,
-                subtree,
-                attrs,
-                env,
-                def_site,
-                call_site,
-                mixed_site,
-                current_dir,
-            );
-        }
-        // Neither an output-cache hit nor a diagnostic second run can replay guest state.
-        let start = Instant::now();
-        let expanded = self.inner.expand_in(
-            db,
-            calling_crate,
-            subtree,
-            attrs,
-            env,
-            def_site,
-            call_site,
-            mixed_site,
-            current_dir,
-        );
-        COUNTS.expanded.add(start.elapsed());
-        COUNTS.kinds[kind_index(self.kind)].add(start.elapsed());
-        if expanded.is_err() {
-            COUNTS.failed.add(Duration::ZERO);
-        }
-        self.failed(&expanded);
-        expanded
-    }
-
-    fn eq_dyn(&self, other: &dyn ProcMacroExpander) -> bool {
-        (other as &dyn Any)
-            .downcast_ref::<Kept>()
-            .is_some_and(|other| self.name == other.name && self.inner.eq_dyn(&*other.inner))
-    }
-}
-
-/// How many, and the time they took on the threads that expanded them.
-struct Count {
-    calls: AtomicU64,
-    nanos: AtomicU64,
-}
-
-impl Count {
-    const fn new() -> Count {
-        Count { calls: AtomicU64::new(0), nanos: AtomicU64::new(0) }
-    }
-
-    fn add(&self, took: Duration) {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        self.nanos.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
-    }
-
-    fn get(&self) -> (u64, f64) {
-        (self.calls.load(Ordering::Relaxed), self.nanos.load(Ordering::Relaxed) as f64 / 1e9)
-    }
-}
-
-struct Counts {
-    /// Calls given a key, with the time that took.
-    keyed: Count,
-    /// Expanded by the proc-macro server, kept or not.
-    expanded: Count,
-    /// The same, by [`kind_index`].
-    kinds: [Count; 3],
-    /// Read from the store instead (and, under `check`, expanded and the same).
-    found: Count,
-    kept: Count,
-    asked: Count,
-    unspanned: Count,
-    failed: Count,
-    differed: Count,
-}
-
-static COUNTS: Counts = Counts {
-    keyed: Count::new(),
-    expanded: Count::new(),
-    kinds: [Count::new(), Count::new(), Count::new()],
-    found: Count::new(),
-    kept: Count::new(),
-    asked: Count::new(),
-    unspanned: Count::new(),
-    failed: Count::new(),
-    differed: Count::new(),
-};
-
-fn kind_index(kind: ProcMacroKind) -> usize {
-    match kind {
-        ProcMacroKind::CustomDerive => 0,
-        ProcMacroKind::Attr => 1,
-        ProcMacroKind::Bang => 2,
-    }
-}
-
-/// The expansions so far, for the daemon's log: `None` before the first.
-pub fn report() -> Option<String> {
-    let (expanded, expanding) = COUNTS.expanded.get();
-    let (found, finding) = COUNTS.found.get();
-    if expanded + found == 0 {
-        return None;
-    }
-    let (_, keying) = COUNTS.keyed.get();
-    let mut said = format!(
-        "proc macros: {expanded} expanded in {expanding:.2}s, {found} from the store in \
-         {finding:.2}s, {keying:.2}s to key them"
-    );
-    let kinds = ["derives", "attributes", "function-like"].iter().zip(&COUNTS.kinds);
-    let kinds: Vec<_> = kinds
-        .filter_map(|(what, count)| {
-            let (calls, took) = count.get();
-            (calls != 0).then(|| format!("{calls} {what} in {took:.2}s"))
-        })
-        .collect();
-    if !kinds.is_empty() {
-        said += &format!(" ({})", kinds.join(", "));
-    }
-    let rest = [
-        ("kept", &COUNTS.kept),
-        ("not kept, as they asked the database", &COUNTS.asked),
-        ("not kept, as their output has spans the call has not", &COUNTS.unspanned),
-        ("failed", &COUNTS.failed),
-        ("expanded otherwise than kept", &COUNTS.differed),
-    ];
-    for (what, count) in rest {
-        let (calls, _) = count.get();
-        if calls != 0 {
-            said += &format!("; {calls} {what}");
-        }
-    }
-    if let Some(compared) = compare::report() {
-        said += &format!("; {compared}");
-    }
-    Some(said)
-}

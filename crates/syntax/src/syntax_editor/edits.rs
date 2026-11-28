@@ -113,7 +113,7 @@ impl SyntaxEditor {
     pub fn add_generic_param(
         &self,
         node: &impl ast::HasGenericParams,
-        new_param: ast::GenericParam,
+        new_param: &ast::GenericParam,
     ) {
         let make = self.make();
         match node.generic_param_list() {
@@ -390,7 +390,7 @@ impl ast::VariantList {
 }
 
 impl ast::Fn {
-    pub fn replace_or_insert_body(&self, editor: &SyntaxEditor, body: ast::BlockExpr) {
+    pub fn replace_or_insert_body(&self, editor: &SyntaxEditor, body: &ast::BlockExpr) {
         let make = editor.make();
         if let Some(old_body) = self.body() {
             editor.replace(old_body.syntax(), body.syntax());
@@ -550,7 +550,7 @@ enum Foo {
     Bar,
 }
 "#,
-            variant,
+            &variant,
         );
     }
 
@@ -571,7 +571,7 @@ enum Foo {
     Baz,
 }
 "#,
-            variant,
+            &variant,
         );
     }
 
@@ -597,7 +597,7 @@ enum Foo {
     Baz(bool),
 }
 "#,
-            variant,
+            &variant,
         );
     }
 
@@ -626,14 +626,14 @@ enum Foo {
     Baz { x: bool },
 }
 "#,
-            variant,
+            &variant,
         );
     }
 
-    fn check_add_variant(before: &str, expected: &str, variant: ast::Variant) {
+    fn check_add_variant(before: &str, expected: &str, variant: &ast::Variant) {
         let (editor, enum_) = SyntaxEditor::with_ast_node(&ast_from_text::<ast::Enum>(before));
         if let Some(it) = enum_.variant_list() {
-            it.add_variant(&editor, &variant)
+            it.add_variant(&editor, variant)
         }
         let edit = editor.finish();
         let after = edit.new_root.to_string();

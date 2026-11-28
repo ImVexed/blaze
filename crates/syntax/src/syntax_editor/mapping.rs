@@ -2,8 +2,9 @@
 //!
 //! [`SyntaxMappingBuilder`] should be used to create mappings to add to a `SyntaxEditor`
 
-use itertools::Itertools;
-use rustc_hash::FxHashMap;
+use blaze_hash::{FixedState, Map};
+use stdx::iter::IterExt;
+use std::alloc::Global;
 
 use crate::{SyntaxElement, SyntaxNode};
 
@@ -16,7 +17,7 @@ pub struct SyntaxMapping {
 
     // mappings ->  parents
     entry_parents: Vec<SyntaxNode>,
-    node_mappings: FxHashMap<SyntaxNode, MappingEntry>,
+    node_mappings: Map<SyntaxNode, MappingEntry, FixedState, Global>,
 }
 
 impl SyntaxMapping {
@@ -146,6 +147,11 @@ impl SyntaxMapping {
         }
     }
 
+    #[expect(
+        blaze::narrowed_len,
+        reason = "mapping entries index their parents by u32, and an editor's parents are not \
+                  bounded below 2^32: making MappingEntry's parent a usize would remove it"
+    )]
     pub fn merge(&mut self, mut other: SyntaxMapping) {
         // Remap other's entry parents to be after the current list of entry parents
         let remap_base: u32 = self.entry_parents.len().try_into().unwrap();
@@ -170,6 +176,11 @@ impl SyntaxMapping {
         Some(output)
     }
 
+    #[expect(
+        blaze::narrowed_len,
+        reason = "mapping entries index their parents by u32, and an editor's parents are not \
+                  bounded below 2^32: making MappingEntry's parent a usize would remove it"
+    )]
     pub fn add_mapping(&mut self, syntax_mapping: SyntaxMappingBuilder) {
         let SyntaxMappingBuilder { parent_node, node_mappings } = syntax_mapping;
 
@@ -195,6 +206,10 @@ impl SyntaxMappingBuilder {
         Self { parent_node, node_mappings: vec![] }
     }
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the factory's builders hand over owned handles; goes with the handles"
+    )]
     pub fn map_node(&mut self, input: SyntaxNode, output: SyntaxNode) {
         debug_assert_eq!(output.parent().as_ref(), Some(&self.parent_node));
         self.node_mappings.push((input, output.index() as u32));
@@ -207,11 +222,11 @@ impl SyntaxMappingBuilder {
     ) {
         for pairs in input.into_iter().zip_longest(output) {
             let (input, output) = match pairs {
-                itertools::EitherOrBoth::Both(l, r) => (l, r),
-                itertools::EitherOrBoth::Left(_) => {
+                stdx::iter::EitherOrBoth::Both(l, r) => (l, r),
+                stdx::iter::EitherOrBoth::Left(_) => {
                     unreachable!("mapping more input nodes than there are output nodes")
                 }
-                itertools::EitherOrBoth::Right(_) => break,
+                stdx::iter::EitherOrBoth::Right(_) => break,
             };
 
             self.map_node(input, output);

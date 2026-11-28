@@ -17,13 +17,13 @@ step goes to a file of link arguments that `bun-exe`'s build script reads (BUN_N
 and the member is added. It returns that tree, to be copied without its `build` directory, and
 the environment every build of it needs: bun's pinned toolchain, the code bun's build generated
 (BUN_CODEGEN_DIR) and the link arguments. `in_place(ws)` does the same in a checkout of its own
-(apps.py's `prepare`). `sources(ws)` only fetches the crates bun's workspace has under `vendor/`,
-what `cargo metadata` needs (borrowck_apps.py's `prepare`).
+(appruns.py's `prepare`). `sources(ws)` only fetches the crates bun's workspace has under
+`vendor/`, what `cargo metadata` needs.
 
 What bun's build needs is on PATH: what docs/project/contributing.mdx lists (LLVM 23, cmake,
 ninja, go, a bun to run its scripts), as `nix develop .#bench-bun` has it, whose only Rust is
 bun's pinned nightly. With rustup, that nightly is installed when it is missing.
-docs/research/bun.md says what was measured with it.
+fed1eb428d:docs/research/bun.md says what was measured with it.
 """
 import hashlib, os, re, shlex, shutil, subprocess, sys, tarfile, urllib.request
 
@@ -64,8 +64,8 @@ MAIN = """#![no_main]
 extern crate bun_runtime;
 """
 BUILD_RS = """fn main() {
-    let args = std::env::var("BUN_NATIVE_LINK_ARGS").expect("BUN_NATIVE_LINK_ARGS names the file of native link arguments");
     println!("cargo:rerun-if-env-changed=BUN_NATIVE_LINK_ARGS");
+    let args = std::env::var("BUN_NATIVE_LINK_ARGS").expect("BUN_NATIVE_LINK_ARGS names the file of native link arguments");
     println!("cargo:rerun-if-changed={args}");
     for line in std::fs::read_to_string(&args).unwrap().lines() {
         if !line.is_empty() {
@@ -74,6 +74,7 @@ BUILD_RS = """fn main() {
     }
 }
 """
+SANDBOX_ENV = '\n[workspace.metadata.blaze.sandbox]\nbuild-script-env = ["BUN_CODEGEN_DIR", "BUN_NATIVE_LINK_ARGS"]\n'
 MANIFEST = """[package]
 name = "bun-exe"
 version = "0.0.0"
@@ -217,6 +218,12 @@ def overlay(tree):
     for name, text in (("Cargo.toml", MANIFEST), ("main.rs", MAIN), ("build.rs", BUILD_RS)):
         open(os.path.join(tree, "bun-exe", name), "w").write(text)
     edit(os.path.join(tree, "Cargo.toml"), '  "src/bunfig",\n', '  "src/bunfig",\n  "bun-exe",\n')
+    # A sandboxed build script is given only what cargo documents, what it says it reads and
+    # what the root manifest names: bun_core's reads BUN_CODEGEN_DIR without
+    # saying so, and bun-exe's needs BUN_NATIVE_LINK_ARGS on its first run.
+    manifest = os.path.join(tree, "Cargo.toml")
+    if SANDBOX_ENV not in open(manifest).read():
+        open(manifest, "a").write(SANDBOX_ENV)
     # Bun's C and C++ are its release build, without ASSERT_ENABLED; with debug assertions the
     # Rust calls the functions that only a build with them has.
     edit(os.path.join(tree, "Cargo.toml"), '[profile.dev]\npanic = "abort"\n',
@@ -318,8 +325,8 @@ def sources(ws):
     """What `cargo metadata` needs of a checkout without bun's own build: the crates its
     Cargo.toml has under `vendor/`, which that build fetches (scripts/build/deps/<name>.ts) at
     the commit the file pins, with the `.patch` files it lists applied as that build applies them
-    (rust-argon2's lifts its memory floor). Enough for `blaze-engine borrowck --project`, which builds
-    nothing."""
+    (rust-argon2's lifts its memory floor). Enough for what reads the workspace without building
+    it."""
     for name in re.findall(r'path = "vendor/([^"/]+)"', open(os.path.join(ws, "Cargo.toml")).read()):
         dep = open(os.path.join(ws, "scripts", "build", "deps", f"{name}.ts")).read()
         if re.search(r'kind: "([^"]+)"', dep)[1] != "github-archive":

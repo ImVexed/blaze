@@ -1,160 +1,62 @@
 ---
 status: current
-summary: Releases: the canary and stable channels, how a release is cut and what gates promotion to stable.
+summary: Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel.
 ---
-# Releases: canary and stable
+# Releases
 
-blaze has two release channels, made of the same releases:
+`.github/workflows/release.yaml`, on a `v0.*` tag or by hand, builds `blaze` (blaze-cli) for
+macOS ARM64, Linux x86-64 and Linux ARM64 with the stage 0 `.github/blaze-cli-version` names,
+publishes it to R2 and GitHub, and moves `canary` and `stable` to it (`stable` optional by
+hand). There is no yanking and no promotion apart from a release.
 
-- **canary** (opt-in): every release, as soon as it is built. A release is cut from a commit of
-  main as soon as main's merge gate has built it on Linux x86-64 (the job `linux x64 / build`),
-  without waiting for the unit tests or the other platforms. It is published as a GitHub
-  *prerelease*.
-- **stable** (the default): a canary that then passed the heavy tests, unchanged, and whose
-  commit passed main's whole merge gate: its whole run green, with the unit tests on Linux
-  x86-64, Linux ARM64 and macOS. Promotion builds nothing: the archives users get on stable are the bytes that
-  were tested as canary.
+## Where the bytes are
 
-## Versions
+Everything fetched from blaze's own releases comes from one place, the R2 bucket
+`blaze-releases` at its custom domain `https://blaze-releases.ix.dev`, served from Cloudflare's
+edge: a release's archive and sums, the channels' pointers, the standard library's source
+archive, install.sh's download (CI's stage 0 too, `.github/actions/blaze`) and the pinned LLVM
+(`pins/llvm.json`'s `release`, which `llvm.py fetch` reads). The v2 binary fetches none of it. GitHub's release CDN ran at 0.3 to 0.55 MB/s per download from a
+developer's Mac on 2026-11-05, minutes for a 155 MB archive. GitHub is no fallback: a key R2
+lacks is an error naming it (install.sh's `BLAZE_RELEASES` names another place laid out the same). Every
+byte is still checked against its pinned hash before use (the release's `SHA256SUMS` and
+`B3SUMS`, the library's digest, the pin's sha256), so the bucket and the edge are trusted for
+availability, not for content.
 
-A release is `v0.YYYYMMDD.N` (`0.YYYYMMDD.N` in `blaze --version`), N counting the releases of
-that day (UTC) from 0. `.github/scripts/train_release.py` picks the number.
-
-The version is never committed. Cargo.toml's workspace version stays `0.0.0` on main: it is
-part of every crate's identity (`CARGO_PKG_VERSION`), so a version committed with each release
-made every build of main after it miss blaze's store and rebuild all of blaze. A release's
-build is told which release it is by `BLAZE_RELEASE` (the tag), which release.yaml sets and
-only `crates/blaze-engine/build.rs` reads, the one crate that changes with every commit anyway;
-the rest of blaze is asked through `blaze_cargo::engine`. It says
-
-    blaze 0.20261028.9 (fb82b09 2026-10-28)     a release: the version, the commit and its date (UTC)
-    blaze 0.0.0-dev (fb82b09)                   a build of the tree: no release, and no pin names it
-
-The version is the second field (`.github/actions/blaze` reads it). The binary does not know its
-channel: a canary is made stable unchanged. Where a manifest's version must be the release's
-(publishing to crates.io), `canary.py stamp` writes it into that job's checkout only.
-
-A version is one release on one tag, for good: **promotion flips that same release** from
-prerelease to stable and makes it GitHub's *Latest*. No second tag is made and no asset is
-uploaded again, so a pin to a version (`--version 0.20261028.0`, or a workspace's
-`[workspace.metadata.blaze] version`) names the same bytes before and after promotion. What
-moves is two pointers:
-
-| channel | which release | how it is found |
+| key | what | `Cache-Control` |
 |---|---|---|
-| stable | the newest promoted release | GitHub's `releases/latest`, which never points at a prerelease |
-| canary | the newest `v0.YYYYMMDD.N` release, prerelease or not | the repository's release feed (`releases.atom`) |
+| `v<version>/<asset>` | each asset of a release: `blaze-v<version>-<triple>.tar.gz` and its `.sha256`, `SHA256SUMS`, `B3SUMS`, `library-<digest>.tar.xz` | a year, `immutable` |
+| `channels/<channel>` | the version `stable` or `canary` names, and a newline | 60 s |
+| `native/<name>` | a pinned native input's archive (`llvm.json`'s targets), its name ending in its sha256's first 16 hex digits | a year, `immutable` |
 
-Canary is the newest release of either kind: every stable release was a canary first, so when
-the newest canary is promoted the two channels name the same release.
+A version is one release for good, and a native archive's name carries its hash (a rebuild gets
+a new name), so the immutable keys never change bytes and are cached at the edge and by clients.
 
-Each channel also has a pointer, for what reads a channel without GitHub's API (a workspace
-pinned to `"stable"` or `"canary"`): the assets `stable` and `canary` of the release `channels`,
-each the channel's version and a newline,
-`https://github.com/indexable-inc/blaze/releases/download/channels/stable`. release.yaml moves
-`canary` when it has published a release, and promote.yaml moves `stable` when it makes a
-release stable and *Latest* (`.github/scripts/promote.py pointer`).
+`.github/scripts/r2.py` owns the layout: `release.yaml` invokes it directly with `"run": true, "s3": true`
+to upload release assets and channel pointers via R2's S3-compatible API (`aws s3api put-object`,
+using `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`). Without `"run": true`, it
+prints `wrangler r2 object put` commands for `llvm.yaml` (`cloudflare/wrangler-action`). By hand,
+either with the `R2_*` env vars set or logged in with `wrangler login`, `"run": true` puts them
+itself, which is how a published release gets there:
 
-A release older than this scheme (`v0.20261027.0`, the `nightly` build of 2026-10-20) was
-published as a full release and counts as stable.
+    gh release download v0.YYYYMMDD.N -R indexable-inc/blaze -D out
+    python3 -I .github/scripts/r2.py '{"kind": "release", "tag": "v0.YYYYMMDD.N", "dir": "out", "run": true}'
 
-## Cutting a canary
-
-Every built main is a canary, cheaply. `canary.yaml` runs on each push to main (and hourly, and
-by hand): `.github/scripts/canary.py cut` waits for main's build of the push (the job `linux x64
-/ build` of the merge gate's run on it; when the push changed nothing the build reads, the
-newest commit of main that has a build), at most 90 minutes, and then tags the newest commit of
-main whose `linux x64 / build` passed (main moves faster than its build, so that is seldom HEAD
-itself; it looks through main's first parents since the newest release) `v0.YYYYMMDD.N` through
-the API and dispatches `release.yaml` on the tag. It does not wait for the unit tests, the other
-platforms (macOS often queues half an hour) or the rest of the run: stable does (below). The
-cut waits in canary.yaml, polling the job through the API, rather than being dispatched from
-the build job: that would need `actions: write` in `blaze-platform.yaml`, which pull requests
-and the train run too. It cuts when
-
-- something besides the docs (`docs/`, `site/`, `agents/`, `*.md`) and the bots' own commits
-  changed from the newest release to that commit,
-- no `release-cut.yaml` is running and no `release.yaml` is building a release (a run on a
-  branch is not one), and the newest release is at least 30
-  minutes old (`-f min-minutes=N` by hand). A build of main inside that window is cut by the
-  next push or the hourly run.
-
-No commit goes to main, so a cut never races a merge, and a canary is the bytes of a commit
-main's gate built, as it is. release.yaml builds it with `BLAZE_RELEASE` set to the tag, so
-`blaze --version` and the archives' names are the tag's, and writes the notes (`canary.py
-notes`): the lines CHANGELOG.md's [Unreleased] gained since the previous release and the title
-of each change merged since then. [Unreleased] is never emptied: a release's notes are in its
-GitHub release, not in a section of CHANGELOG.md.
-
-`release-cut.yaml` (by hand, on main) or the release train's `release` job cuts a release of
-main's HEAD the same way (`train_release.py`): a tag through the API and release.yaml on it,
-no commit. Both count every tag, so they never take the same number.
-
-Either way `release.yaml` builds the archives on the tag for macOS (Apple silicon) and Linux
-(x86-64, ARM64) and publishes them as a prerelease with `SHA256SUMS`. PGO is off for now (#870):
-the release is built with `--no-pgo`.
-
-## Promotion to stable
-
-`release.yaml` starts `promote.yaml` once it has published the prerelease (by dispatch: a release
-the workflow's own token publishes starts no `release:` workflow). One gate runs at a time; a
-newer canary's run replaces one still waiting, so the gate always takes the newest canary when it
-is free, and a canary it never took stays a canary. It runs, against the
-published archives, installed with `install.sh --version <v>` as a user installs them, on macOS
-(Apple silicon) and Linux (x86-64 and ARM64):
-
-- the install checks: `blaze --version` is the release's, `blaze new` + `blaze run` prints
-  `Hello, world!`;
-- the whole smoke corpus (below), dev and `--release`, `blaze run` and `blaze test`;
-- each application of the corpus (below), in two jobs of its own per platform: **works** (its
-  dev and release builds run, its tests pass under `blaze test`) and **speed** (`harness/bench.py`
-  with the release's `blaze-engine`, beside plain cargo on the same runner: the cold build, the
-  no-op build, every edit and the tests are faster with blaze than with cargo, the program and
-  its tests do the same as cargo's, and nothing is more than 25% worse than the stable release's
-  numbers, which it keeps as assets `bench-<runner>-<app>.json`; a stable release without them,
-  as the first, is not compared). Hosted runners are shared, so 25% is their noise and not a
-  benchmark: docs/benchmarks.md's numbers come from the bench machines;
-- the train (`train.yaml`, every tier on every platform), dispatched on the tag: built from the
-  commit the archives were built from. A train on a tag releases nothing and opens no issue;
-- main's tests (`promote.py tested`): the merge gate's run on the push of the tag's commit to
-  main is green (the whole run: every job of it, the smoke corpus's std cases and the script
-  checks too), and its unit tests (`linux x64 / tests`, `linux arm64 / tests`, `macos arm64 /
-  tests`) ran and passed on that exact commit. The canary was cut before they finished, so the
-  job waits for the run while it is going, polling every two minutes for up to five hours, beside
-  the other jobs, which take longer. No run, a red run, a run that skipped the tests (a commit
-  that changed nothing they read, such as one `release-cut.yaml` cut at a docs-only HEAD) or one
-  still going after five hours fails the job with the commit and the run named, and the release
-  stays a canary. After re-running a flaked job of that run, `gh workflow run promote.yaml -f
-  tag=v...` tries again.
-
-When every job passes, `.github/scripts/promote.py` marks the release stable and *Latest*,
-appends to its notes the line `Promoted to stable on <date> after <run URL>`, and adds the
-applications' numbers to it. When one fails the
-release stays a canary, and an issue `Canary v... is not promoted to stable` is opened (or
-commented on, for a run again) with each failed job, each failed smoke case with its platform
-and the commands that repeat it after installing that release, and the run's link. A later
-canary that passes is promoted over it. Stable never moves backwards: a canary that passes after
-a newer one was promoted becomes stable but not *Latest*.
-
-By hand: `gh workflow run promote.yaml -f tag=v0.YYYYMMDD.N` tests that release again (after a
-flake, or a fix to the gate itself); `-f train-run=<id>` counts a green train run on the tag
-instead of starting another; `-f promote=false` tests without promoting or opening an issue;
-`-f train=false` leaves the train out (and promotes nothing); `-f apps=zed,cargo` tests only those
-applications. A pull request that changes the gate (`promote.yaml`, `promote.py`, the smoke
-corpus) runs it against the newest release, without the applications, the train, the promotion
-or an issue.
+R2 holds every release from v0.20261105.1 on (.1 and .4, the pin on 2026-11-05), v0.20261027.0
+(stable on 2026-11-05) and LLVM 23.1.4 at e152d9fa2bc2. A pin to an older release fails until it
+is put there the same way.
 
 ## The smoke corpus
 
 `harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
-`blaze test`, in dev and `--release`, each with the output it must print, and the projects
-(`smoke.json`). `harness/smoke.py` runs them against a blaze (its input's `blaze`, or `blaze` on
-PATH for an installed release).
+`blaze test`, each with the output it must print, and the projects (`smoke.json`).
+`harness/smoke.py` runs them against a blaze (its input's `blaze`, or `blaze` on PATH for an
+installed release), in dev and with `--release`, which v2's `run` and `test` do not take.
 
-- **std** (no dependencies; the merge gate runs these on every pull request, under two minutes):
+- **std** (no dependencies):
   `HashMap` insert and iterate, `thread::spawn` + `join`, `thread_local!`, `Mutex`/`OnceLock`/
-  atomic statics, `std::env` and `std::fs` basics, and `const_heap` (`Vec`, `String`, `Box` and
-  `BTreeMap` in constants).
+  atomic statics, `std::env` and `std::fs` basics, `const_heap` (`Vec`, `String`, `Box` and
+  `BTreeMap` in constants), and `arbitrary_ints` (`u3` and `i7` of `#![blaze::arbitrary_ints]`:
+  overflow panics in dev and wraps in release, compiled code agrees with const eval).
 - **crates** (from crates.io, at the versions their Cargo.lock pins): tokio (multi-threaded
   runtime, a TCP echo on localhost), a serde_json round trip, proc-macro derives (thiserror,
   clap's derive), and three constants of real crates: SHA-256 of 1 MiB (`ce_sha256`, sha2), a
@@ -165,8 +67,8 @@ PATH for an installed release).
   equals what the program computes at run time, and prints the values. `expected.txt` has the
   same values computed independently (Python's `hashlib` and `tomllib`, and the same
   arithmetic).
-- **projects** (real repositories at pinned commits): ripgrep, indexable-inc/anim, and blaze
-  itself.
+- **projects** (real repositories at pinned commits): ripgrep and blaze itself (whose entry
+  names `--bin blaze-engine`, which no crate has).
 - **apps** (large applications at pinned commits, with the system libraries each builds with
   in its entry): cargo 0.92.0 (which says `cargo 1.91.0`), zed v1.24.4 (a window it does not open: `--help`; its tests are
   those of the crates below gpui, since the whole suite with both builds is longer than a
@@ -185,12 +87,6 @@ PATH for an installed release).
   `dir`; `codex --version`; the tests of codex-apply-patch, codex-protocol, codex-execpolicy
   and codex-features, which need no model, network or credentials). What a runner without a
   GPU cannot build or test is listed with why in the entry's `excluded`, which smoke.py prints.
-  Each is also measured against cargo (above); cargo builds dynamo and codex with their pinned
-  Rust (1.96.1 and 1.99.1), which their users build with.
-
-The std cases are the merge gate's; all four groups are the promotion gate. blaze itself is in
-the corpus but not measured against cargo here: how fast blaze builds blaze is the self-build's
-measurement.
 
 ## Installing a channel
 
@@ -200,6 +96,4 @@ curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary  # the newest releas
 curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261028.0
 ```
 
-`BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel. A
-workspace's pin, `[workspace.metadata.blaze] version`, takes a version or `"stable"` /
-`"canary"` too.
+`BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel.

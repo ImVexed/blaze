@@ -9,7 +9,6 @@ use crate::ast::ThinVec;
 use crate::ast::visit::Visitor;
 use crate::span::Span;
 use crate::span::symbol::{self, Symbol, sym};
-use thiserror::Error;
 
 use crate::attr::MetaVisitor;
 use crate::config::FileName;
@@ -38,7 +37,7 @@ impl<'a> Module<'a> {
         mod_span: Span,
         ast_mod_kind: Option<Cow<'a, ast::ModKind>>,
         mod_items: Cow<'a, ThinVec<Box<ast::Item>>>,
-        mod_attrs: Cow<'a, ast::AttrVec>,
+        mod_attrs: &[ast::Attribute],
     ) -> Self {
         let inner_attr = mod_attrs
             .iter()
@@ -64,32 +63,86 @@ pub(crate) struct ModResolver<'ast, 'psess> {
     directory: Directory,
     file_map: FileModMap<'ast>,
     recursive: bool,
+    /// blaze: every `mod` whose file could not be resolved, in the order met. The walk goes on
+    /// past each one, so one run names them all instead of stopping at the first.
+    errors: Vec<ModuleResolutionError>, // alloc: a crate's resolution errors, reported once
 }
 
 /// Represents errors while trying to resolve modules.
-#[derive(Debug, Error)]
-#[error("failed to resolve mod `{module}`: {kind}")]
+#[derive(Debug)]
 pub struct ModuleResolutionError {
     pub(crate) module: String,
+    /// blaze: where the `mod` is declared (`file:line:col`), so the error names both the missing
+    /// file and the declaration that points at it.
+    pub(crate) declared_at: String,
     pub(crate) kind: ModuleResolutionErrorKind,
 }
 
+impl std::fmt::Display for ModuleResolutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to resolve `mod {}` declared at {}: {}",
+            self.module, self.declared_at, self.kind
+        )
+    }
+}
+
+impl std::error::Error for ModuleResolutionError {}
+
+/// blaze: every module of one crate that could not be resolved, one per line.
+#[derive(Debug)]
+pub struct ModuleResolutionErrors(pub(crate) Vec<ModuleResolutionError>);
+
+impl std::fmt::Display for ModuleResolutionErrors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, error) in self.0.iter().enumerate() {
+            if at > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "{error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ModuleResolutionErrors {}
+
 /// Defines variants similar to those of [crate::expand_module::ModError]
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub(crate) enum ModuleResolutionErrorKind {
     /// Find a file that cannot be parsed.
-    #[error("cannot parse {file}")]
     ParseError { file: PathBuf },
     /// File cannot be found.
-    #[error("{file} does not exist")]
     NotFound { file: PathBuf },
     /// File a.rs and a/mod.rs both exist
-    #[error("file for module found at both {default_path:?} and {secondary_path:?}")]
     MultipleCandidates {
         default_path: PathBuf,
         secondary_path: PathBuf,
     },
 }
+
+impl std::fmt::Display for ModuleResolutionErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ModuleResolutionErrorKind::ParseError { file } => {
+                write!(f, "cannot parse {}", file.display())
+            }
+            ModuleResolutionErrorKind::NotFound { file } => {
+                write!(f, "{} does not exist", file.display())
+            }
+            ModuleResolutionErrorKind::MultipleCandidates {
+                default_path,
+                secondary_path,
+            } => write!(
+                f,
+                "file for module found at both {default_path:?} and {secondary_path:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModuleResolutionErrorKind {}
 
 #[derive(Clone)]
 enum SubModKind<'a, 'ast> {
@@ -116,14 +169,18 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             file_map: BTreeMap::new(),
             psess,
             recursive,
+            errors: Vec::new(),
         }
     }
 
     /// Creates a map that maps a file name to the module in AST.
+    ///
+    /// blaze: the map holds every module that resolved; the second value is every one that did
+    /// not (`None` when all did), so a caller formats what it can and reports the rest in one go.
     pub(crate) fn visit_crate(
         mut self,
         krate: &'ast ast::Crate,
-    ) -> Result<FileModMap<'ast>, ModuleResolutionError> {
+    ) -> (FileModMap<'ast>, Option<ModuleResolutionErrors>) {
         let root_filename = self.psess.span_to_filename(krate.spans.inner_span);
         self.directory.path = match root_filename {
             FileName::Real(ref p) => p.parent().unwrap_or(Path::new("")).to_path_buf(),
@@ -132,7 +189,9 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
 
         // Skip visiting sub modules when the input is from stdin.
         if self.recursive {
-            self.visit_mod_from_ast(&krate.items)?;
+            if let Err(error) = self.visit_mod_from_ast(&krate.items) {
+                self.errors.push(error);
+            }
         }
 
         let snippet_provider = self.psess.snippet_provider(krate.spans.inner_span);
@@ -143,16 +202,17 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 mk_sp(snippet_provider.start_pos(), snippet_provider.end_pos()),
                 None,
                 Cow::Borrowed(&krate.items),
-                Cow::Borrowed(&krate.attrs),
+                &krate.attrs,
             ),
         );
-        Ok(self.file_map)
+        let errors = (!self.errors.is_empty()).then(|| ModuleResolutionErrors(self.errors));
+        (self.file_map, errors)
     }
 
     /// Visit `cfg_if` macro and look for module declarations.
-    fn visit_cfg_if(&mut self, item: Cow<'ast, ast::Item>) -> Result<(), ModuleResolutionError> {
+    fn visit_cfg_if(&mut self, item: &ast::Item) -> Result<(), ModuleResolutionError> {
         let mut visitor = visitor::CfgIfVisitor::new(self.psess);
-        visitor.visit_item(&item);
+        visitor.visit_item(item);
         for module_item in visitor.mods() {
             if let ast::ItemKind::Mod(_, _, ref sub_mod_kind) = module_item.item.kind {
                 self.visit_sub_mod(
@@ -161,7 +221,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         module_item.item.span,
                         Some(Cow::Owned(sub_mod_kind.clone())),
                         Cow::Owned(Vec::new()),
-                        Cow::Owned(ast::AttrVec::new()),
+                        &[],
                     ),
                 )?;
             }
@@ -169,12 +229,9 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         Ok(())
     }
 
-    fn visit_cfg_select(
-        &mut self,
-        item: Cow<'ast, ast::Item>,
-    ) -> Result<(), ModuleResolutionError> {
+    fn visit_cfg_select(&mut self, item: &ast::Item) -> Result<(), ModuleResolutionError> {
         let mut visitor = visitor::CfgSelectVisitor::new(self.psess);
-        visitor.visit_item(&item);
+        visitor.visit_item(item);
         for module_item in visitor.mods() {
             if let ast::ItemKind::Mod(_, _, ref sub_mod_kind) = module_item.item.kind {
                 self.visit_sub_mod(
@@ -183,7 +240,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         module_item.item.span,
                         Some(Cow::Owned(sub_mod_kind.clone())),
                         Cow::Owned(Vec::new()),
-                        Cow::Owned(ast::AttrVec::new()),
+                        &[],
                     ),
                 )?;
             }
@@ -198,12 +255,12 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
     ) -> Result<(), ModuleResolutionError> {
         for item in items {
             if is_cfg_if(&item) {
-                self.visit_cfg_if(Cow::Owned(*item))?;
+                self.visit_cfg_if(&item)?;
                 continue;
             }
 
             if is_cfg_select(&item) {
-                self.visit_cfg_select(Cow::Owned(*item))?;
+                self.visit_cfg_select(&item)?;
                 continue;
             }
 
@@ -215,7 +272,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         span,
                         Some(Cow::Owned(sub_mod_kind.clone())),
                         Cow::Owned(Vec::new()),
-                        Cow::Owned(ast::AttrVec::new()),
+                        &[],
                     ),
                 )?;
             }
@@ -230,11 +287,11 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
     ) -> Result<(), ModuleResolutionError> {
         for item in items {
             if is_cfg_if(item) {
-                self.visit_cfg_if(Cow::Borrowed(item))?;
+                self.visit_cfg_if(item)?;
             }
 
             if is_cfg_select(item) {
-                self.visit_cfg_select(Cow::Borrowed(item))?;
+                self.visit_cfg_select(item)?;
             }
 
             if let ast::ItemKind::Mod(_, _, ref sub_mod_kind) = item.kind {
@@ -245,7 +302,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         span,
                         Some(Cow::Borrowed(sub_mod_kind)),
                         Cow::Owned(Vec::new()),
-                        Cow::Borrowed(&item.attrs),
+                        &item.attrs,
                     ),
                 )?;
             }
@@ -259,7 +316,16 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         sub_mod: Module<'ast>,
     ) -> Result<(), ModuleResolutionError> {
         let old_directory = self.directory.clone();
-        let sub_mod_kind = self.peek_sub_mod(item, &sub_mod)?;
+        // blaze: a `mod` that does not resolve is recorded with where it is declared, and the
+        // walk goes on to its siblings (keep-going); nothing under it can be visited anyway.
+        let sub_mod_kind = match self.peek_sub_mod(item, &sub_mod) {
+            Ok(kind) => kind,
+            Err(mut error) => {
+                error.declared_at = self.psess.span_to_debug_info(item.span);
+                self.errors.push(error); // alloc: kept until the crate reports
+                None
+            }
+        };
         if let Some(sub_mod_kind) = sub_mod_kind {
             self.insert_sub_mod(sub_mod_kind.clone())?;
             self.visit_sub_mod_inner(sub_mod, sub_mod_kind)?;
@@ -383,15 +449,17 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         span,
                         Some(Cow::Owned(ast::ModKind::Unloaded)),
                         Cow::Owned(items),
-                        Cow::Owned(attrs),
+                        &attrs,
                     ),
                 ))),
                 Err(ParserError::ParseError) => Err(ModuleResolutionError {
                     module: mod_name.to_string(),
+                    declared_at: String::new(),
                     kind: ModuleResolutionErrorKind::ParseError { file: path },
                 }),
                 Err(..) => Err(ModuleResolutionError {
                     module: mod_name.to_string(),
+                    declared_at: String::new(),
                     kind: ModuleResolutionErrorKind::NotFound { file: path },
                 }),
             };
@@ -433,7 +501,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                                 span,
                                 Some(Cow::Owned(ast::ModKind::Unloaded)),
                                 Cow::Owned(items),
-                                Cow::Owned(attrs),
+                                &attrs,
                             ),
                         )))
                     }
@@ -445,7 +513,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                                 span,
                                 Some(Cow::Owned(ast::ModKind::Unloaded)),
                                 Cow::Owned(items),
-                                Cow::Owned(attrs),
+                                &attrs,
                             ),
                         ));
                         if should_insert {
@@ -455,10 +523,12 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                     }
                     Err(ParserError::ParseError) => Err(ModuleResolutionError {
                         module: mod_name.to_string(),
+                        declared_at: String::new(),
                         kind: ModuleResolutionErrorKind::ParseError { file: file_path },
                     }),
                     Err(..) if outside_mods_empty => Err(ModuleResolutionError {
                         module: mod_name.to_string(),
+                        declared_at: String::new(),
                         kind: ModuleResolutionErrorKind::NotFound { file: file_path },
                     }),
                     Err(..) => {
@@ -480,18 +550,20 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         // since rustfmt only operates on the AST pre-expansion. In this case we'll
                         // be overly permissive and just ignore the file not found error so rustfmt
                         // can still try formatting the input.
-                        tracing::warn!("Couldn't find file for mod {};`", mod_name.to_string());
+                        blaze_trace::warn!("Couldn't find file for mod {};`", mod_name.to_string());
                         return Ok(None);
                     }
 
                     Err(ModuleResolutionError {
                         module: mod_name.to_string(),
+                        declared_at: String::new(),
                         kind: ModuleResolutionErrorKind::NotFound { file: default_path },
                     })
                 }
                 ModError::MultipleCandidates(default_path, secondary_path) => {
                     Err(ModuleResolutionError {
                         module: mod_name.to_string(),
+                        declared_at: String::new(),
                         kind: ModuleResolutionErrorKind::MultipleCandidates {
                             default_path,
                             secondary_path,
@@ -544,8 +616,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         }
         let mut result = vec![];
         for path in path_visitor.paths() {
-            let mut actual_path = self.directory.path.clone();
-            actual_path.push(&path);
+            let actual_path = self.directory.path.join(&path);
             if !actual_path.exists() {
                 continue;
             }
@@ -572,7 +643,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                     span,
                     Some(Cow::Owned(ast::ModKind::Unloaded)),
                     Cow::Owned(items),
-                    Cow::Owned(attrs),
+                    &attrs,
                 ),
             ));
         }

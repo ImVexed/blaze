@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::ast;
 use crate::span::Span;
-use tracing::debug;
+use blaze_trace::debug;
 
 use self::newline_style::apply_newline_style;
 use crate::comment::{CharClasses, FullCodeCharKind};
@@ -136,18 +136,19 @@ fn format_project<T: FormatHandler>(
     };
 
     let mut context = FormatContext::new(&krate, report, psess, config, handler);
-    let files = modules::ModResolver::new(
+    let (files, unresolved) = modules::ModResolver::new(
         &context.psess,
         directory_ownership.unwrap_or(DirectoryOwnership::UnownedViaBlock),
         !input_is_stdin && !config.skip_children(),
     )
-    .visit_crate(&krate)?
-    .into_iter()
-    .filter(|(path, module)| {
-        input_is_stdin
-            || !should_skip_module(config, &context, input_is_stdin, &main_file, path, module)
-    })
-    .collect::<Vec<_>>();
+    .visit_crate(&krate);
+    let files = files
+        .into_iter()
+        .filter(|(path, module)| {
+            input_is_stdin
+                || !should_skip_module(config, &context, input_is_stdin, &main_file, path, module)
+        })
+        .collect::<Vec<_>>();
 
     timer = timer.done_parsing();
 
@@ -162,6 +163,12 @@ fn format_project<T: FormatHandler>(
         context.format_file(path, &module, is_macro_def)?;
     }
     timer = timer.done_formatting();
+
+    // blaze: the modules that resolved are formatted; each that did not is an error naming its
+    // `mod` and the file it points at, all of them at once.
+    if let Some(unresolved) = unresolved {
+        return Err(ErrorKind::ModuleResolutionError(unresolved));
+    }
 
     should_emit_verbose(input_is_stdin, config, || {
         println!(
@@ -216,7 +223,7 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             &self.psess,
             self.config,
             &snippet_provider,
-            self.report.clone(),
+            blaze_own::LocalShare::local_share(&self.report),
         );
         visitor.skip_context.update_with_attrs(&self.krate.attrs);
         visitor.is_macro_def = is_macro_def;
@@ -260,12 +267,12 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             self.report.add_macro_format_failure();
         }
         self.report
-            .add_non_formatted_ranges(visitor.skipped_range.borrow().clone());
+            .add_non_formatted_ranges(core::mem::take(&mut *visitor.skipped_range.borrow_mut()));
 
         self.handler.handle_formatted_file(
             &self.psess,
             path,
-            visitor.buffer.to_owned(),
+            core::mem::take(&mut visitor.buffer),
             &mut self.report,
         )
     }
@@ -297,7 +304,7 @@ impl<'b, T: Write + 'b> FormatHandler for Session<'b, T> {
                 &path,
                 &result,
                 out,
-                &mut *self.emitter,
+                &mut self.emitter,
                 self.config.newline_style(),
             ) {
                 Ok(ref result) if result.has_diff => report.add_diff(),
