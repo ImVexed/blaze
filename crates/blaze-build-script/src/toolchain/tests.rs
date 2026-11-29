@@ -31,13 +31,15 @@ fn the_pin_table_holds_both_archives() {
     assert_eq!(clang_pin(PIN, "x86_64-pc-windows-msvc"), Err(PinError::NoRow { target: "x86_64-pc-windows-msvc" }));
 }
 
-/// macOS takes the machine's SDK, Linux ARM64 uses the host `/usr` sysroot, and Linux x86_64
-/// remains unpinned (`null`: a typed refusal).
+/// macOS takes the machine's SDK and both Linux targets use the host `/usr` sysroot; a target
+/// whose row is `null` is refused by name (a typed refusal).
 #[test]
-fn linux_has_no_sysroot_pinned_yet() {
+fn linux_sysroots_are_the_host_and_null_is_refused() {
     assert_eq!(sysroot(PIN, "aarch64-apple-darwin"), Ok(Sysroot::MacosSdk));
     assert_eq!(sysroot(PIN, "aarch64-unknown-linux-gnu"), Ok(Sysroot::LinuxHost));
-    let refused = sysroot(PIN, "x86_64-unknown-linux-gnu").expect_err("no sysroot is pinned for x86_64");
+    assert_eq!(sysroot(PIN, "x86_64-unknown-linux-gnu"), Ok(Sysroot::LinuxHost));
+    let unpinned = r#"{"sysroots": {"x86_64-unknown-linux-gnu": null}}"#;
+    let refused = sysroot(unpinned, "x86_64-unknown-linux-gnu").expect_err("a null row pins no sysroot");
     assert_eq!(refused, PinError::NoSysroot { target: "x86_64-unknown-linux-gnu" });
     assert!(refused.to_string().contains("no sysroot pinned for x86_64-unknown-linux-gnu"), "{refused}");
 }

@@ -97,8 +97,10 @@ fn linux_fact_pins_answers_clang_and_pkg_config_and_refuses_sw_vers() {
     assert_eq!(answer(&pkg, &pins, alloc).expect("answered").code, 1);
     let sw = question("sw_vers", &["-productVersion"]).expect("a fact");
     assert_eq!(answer(&sw, &pins, alloc), Err(FactRefused::NoAppleUserland));
+    let x86 = linux_fact_pins(PIN, "x86_64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).expect("x86_64 Linux pins");
+    assert!(x86.clang_version_text.as_str().contains("Target: x86_64-unknown-linux-gnu\n"), "{}", x86.clang_version_text.as_str());
     assert_eq!(
-        linux_fact_pins(PIN, "x86_64-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).err(),
-        Some(FactPinsError::NoTriple { target: "x86_64-unknown-linux-gnu" })
+        linux_fact_pins(PIN, "riscv64gc-unknown-linux-gnu", CLANG_GUEST_DIR, alloc).err(),
+        Some(FactPinsError::NoTriple { target: "riscv64gc-unknown-linux-gnu" })
     );
 }
