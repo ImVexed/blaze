@@ -1234,7 +1234,7 @@ impl<'db> Builder<'_, '_, 'db> {
             // The lifetime elision gives the elided lifetimes of the return type.
             let self_region = match owner {
                 InferBodyId::DefWithBodyId(DefWithBodyId::FunctionId(function))
-                    if FunctionSignature::of(self.ctx.db, function).has_self_param() =>
+                    if receiver_elides(FunctionSignature::of(self.ctx.db, function)) =>
                 {
                     body.param_locals.first().and_then(|&it| {
                         let ty = local_tys[it.into_raw().into_u32() as usize]?;
@@ -5570,7 +5570,7 @@ impl<'db> Builder<'_, '_, 'db> {
                                             if path.is_self_type())
                                 });
                                 (
-                                    written.has_self_param(),
+                                    receiver_elides(written),
                                     writes_static_object(&written.store),
                                     returns_self,
                                     written.has_self_param() && self.impl_of_static_object(it),
@@ -6757,6 +6757,18 @@ fn static_trait(db: &dyn hir_ty::db::HirDatabase, trait_: hir_def::TraitId) -> b
                         && matches!(region.kind(), RegionKind::ReStatic))
         })
     })
+}
+
+/// A by-value receiver can be a reference when `Self` is a reference. Rust's receiver
+/// elision applies only to a reference to `Self`.
+fn receiver_elides(signature: &FunctionSignature) -> bool {
+    use hir_def::type_ref::TypeRef;
+
+    signature.has_self_param()
+        && !matches!(
+            signature.params.first().map(|&param| &signature.store[param]),
+            Some(TypeRef::Path(path)) if path.is_self_type()
+        )
 }
 
 /// Whether the type `ty` in `store` writes `Self`, anywhere in it: in a trait object's or

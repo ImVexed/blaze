@@ -610,6 +610,23 @@ impl<'a, 'db> Ctx<'a, 'db> {
         )
     }
 
+    /// Look through an associated type before classifying the base of a dereference.
+    pub(crate) fn deref_base_ty(
+        &self,
+        body: &MirBody<'db>,
+        local: LocalId,
+        projection: &[PlaceElem],
+    ) -> Ty<'db> {
+        use rustc_type_ir::inherent::IntoKind;
+
+        let ty = self.place_ty(body, local, projection).ty;
+        if matches!(ty.kind(), hir_ty::next_solver::TyKind::Alias(_)) {
+            regions::normalize(self, ty).unwrap_or(ty)
+        } else {
+            ty
+        }
+    }
+
     pub(crate) fn project(&self, ty: PlaceTy<'db>, elem: &PlaceElem) -> PlaceTy<'db> {
         ty.projection_ty(&self.infcx, elem, self.env)
     }

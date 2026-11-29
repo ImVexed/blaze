@@ -2109,6 +2109,14 @@ impl<'a, 'db> Checker<'a, '_, 'db> {
         if depth > 4 {
             return false;
         }
+        // A projection can normalize to another projection with a known bound.
+        if let Some(normalized) = regions::normalize(self.ctx, ty)
+            && normalized != ty
+            && let TyKind::Alias(alias) = normalized.kind()
+            && self.alias_test_holds(normalized, alias, lower, depth + 1)
+        {
+            return true;
+        }
         let mut components = Vec::new();
         let mut params = Vec::new();
         let captured = match alias.kind {
@@ -2401,7 +2409,7 @@ impl<'a, 'db> Checker<'a, '_, 'db> {
                 if base.projection.is_empty() && self.static_muts.contains(&base.local) {
                     return Ok(Root::Other);
                 }
-                let base_ty = self.ctx.place_ty(self.body, base.local, base.projection).ty;
+                let base_ty = self.ctx.deref_base_ty(self.body, base.local, base.projection);
                 match base_ty.kind() {
                     TyKind::Ref(_, _, rustc_ast_ir::Mutability::Not) => Err(len),
                     TyKind::Ref(_, _, rustc_ast_ir::Mutability::Mut) => {

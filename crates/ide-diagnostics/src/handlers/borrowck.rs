@@ -523,6 +523,88 @@ fn bad<'world>() -> <Read as Data>::Item<'world> {
     }
 
     #[test]
+    fn by_value_receiver_elides_from_the_other_argument() {
+        check_diagnostics(
+            r#"
+//- minicore: sized
+struct Cell<'w>(&'w u8);
+trait Fetch {
+    type Ref<'w>;
+    fn fetch(self, cell: Cell<'_>) -> Self::Ref<'_>;
+}
+impl Fetch for [usize; 1] {
+    type Ref<'w> = &'w u8;
+    fn fetch(self, cell: Cell<'_>) -> Self::Ref<'_> {
+        <&Self>::fetch(&self, cell)
+    }
+}
+impl Fetch for &'_ [usize; 1] {
+    type Ref<'w> = &'w u8;
+    fn fetch(self, cell: Cell<'_>) -> Self::Ref<'_> {
+        cell.0
+    }
+}
+trait BorrowedReceiver {
+    fn fetch(&self, other: &u8) -> &u8;
+}
+impl BorrowedReceiver for &'_ u8 {
+    fn fetch(&self, other: &u8) -> &u8 {
+        other
+      //^^^^^ error: lifetime may not live long enough
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn an_associated_mutable_reference_can_be_reborrowed() {
+        check_diagnostics(
+            r#"
+//- minicore: sized
+trait Input {
+    type Param<'i>;
+    type Inner<'i>;
+    fn wrap(this: Self::Inner<'_>) -> Self::Param<'_>;
+}
+struct InMut<'a, T: ?Sized>(&'a mut T);
+impl<T: ?Sized + 'static> Input for InMut<'_, T> {
+    type Param<'i> = InMut<'i, T>;
+    type Inner<'i> = &'i mut T;
+    fn wrap(this: Self::Inner<'_>) -> Self::Param<'_> {
+        InMut(this)
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn nested_associated_item_uses_its_equivalent_outlives_bound() {
+        check_diagnostics(
+            r#"
+//- minicore: sized
+trait Iterator {
+    type Item;
+}
+trait IntoIterator {
+    type Item;
+    type IntoIter: Iterator<Item = Self::Item>;
+    fn into_iter(self) -> Self::IntoIter;
+}
+fn require_static<I: Iterator>(_: I) where I::Item: 'static {}
+fn accepted<I: IntoIterator>(value: I) where I::Item: 'static {
+    require_static(value.into_iter());
+}
+fn rejected<I: IntoIterator>(value: I) {
+    require_static(value.into_iter());
+  //^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ error: the associated type may not live long enough
+}
+"#,
+        );
+    }
+
+    #[test]
     fn bevy_param_set_signature_compatibility() {
         use syntax::{AstNode as _, ast};
         use test_fixture::WithFixture as _;

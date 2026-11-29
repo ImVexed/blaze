@@ -91,12 +91,7 @@ fn ignored<'db>(
     }
     for (index, elem) in projection.iter().enumerate() {
         if *elem == ProjectionElem::Deref {
-            let ty = ctx.place_ty(body, local, &projection[..index]).ty;
-            let ty = if matches!(ty.kind(), TyKind::Alias(_)) {
-                super::regions::normalize(ctx, ty).unwrap_or(ty)
-            } else {
-                ty
-            };
+            let ty = ctx.deref_base_ty(body, local, &projection[..index]);
             match ty.kind() {
                 TyKind::Ref(_, _, rustc_ast_ir::Mutability::Not) | TyKind::RawPtr(..) => {
                     return true;
@@ -845,8 +840,8 @@ pub(super) fn places_conflict<'db>(
     let borrow = loan.projection.as_slice();
     for (index, &elem) in borrow.iter().enumerate() {
         let base = &borrow[..index];
-        let base_ty = ctx.place_ty(body, local, base);
         if let Some(&access) = projection.get(index) {
+            let base_ty = ctx.place_ty(body, local, base);
             match projection_conflict(ctx, base_ty, elem, access, bias) {
                 Overlap::Arbitrary => return true,
                 Overlap::EqualOrDisjoint => (),
@@ -854,7 +849,11 @@ pub(super) fn places_conflict<'db>(
             }
         } else {
             // The loan is of a part of the place accessed.
-            match (elem, base_ty.ty.kind(), depth) {
+            let base_ty = match elem {
+                ProjectionElem::Deref => ctx.deref_base_ty(body, local, base),
+                _ => ctx.place_ty(body, local, base).ty,
+            };
+            match (elem, base_ty.kind(), depth) {
                 (_, _, Depth::ShallowArtificial) => return false,
                 (ProjectionElem::Deref, _, Depth::Shallow) => return false,
                 (
