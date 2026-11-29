@@ -398,7 +398,7 @@ impl<'db> FunctionCx<'_, 'db> {
             destination,
             target,
         };
-        self.lower_fma("simd_fma", &site, dst, dst_ty)?;
+        self.lower_fma(&name, &site, dst, dst_ty)?;
         Ok(true)
     }
 
@@ -1316,7 +1316,7 @@ impl<'db> FunctionCx<'_, 'db> {
         Ok(reaches_fma(self.cg.db, func))
     }
 
-    /// `func`'s body as a wrapper of one `simd_fma` of its parameters, some negated.
+    /// `func`'s body as a wrapper of one fused operation on its parameters, some negated.
     fn wrapper(&mut self, func: FunctionId) -> Result<Option<Wrapper>> {
         let db = self.cg.db;
         let Ok((body, _)) = root_body(db, func) else { return Ok(None) };
@@ -1380,6 +1380,10 @@ impl<'db> FunctionCx<'_, 'db> {
                     {
                         return Ok(None);
                     }
+                    let scalar_float = matches!(
+                        body.locals[destination.local].ty.as_ref().kind(),
+                        TyKind::Float(rustc_type_ir::FloatTy::F32 | rustc_type_ir::FloatTy::F64)
+                    );
                     match (FunctionSignature::of(db, callee).name.as_str(), &args[..]) {
                         ("simd_neg", [op]) => match local_of(op).and_then(|it| of.get(&it)) {
                             Some(&(param, false)) => {
@@ -1387,7 +1391,12 @@ impl<'db> FunctionCx<'_, 'db> {
                             }
                             _ => return Ok(None),
                         },
-                        ("simd_fma", [x, y, z]) if found.is_none() => {
+                        (name, [x, y, z])
+                            if found.is_none()
+                                && (name == "simd_fma"
+                                    || scalar_float
+                                        && matches!(name, "fma" | "fmaf32" | "fmaf64")) =>
+                        {
                             let mut params = [0; 3];
                             let mut negated = [false; 3];
                             for (i, op) in [x, y, z].into_iter().enumerate() {

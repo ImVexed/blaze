@@ -20,6 +20,7 @@ CRATES = ["devdep", "blanket", "edition2015", "fragment", "procmacro", "overlap"
 NIGHTLY_CRATES = ["allocated"]
 NIGHTLY_ENV = {"RUSTC_BOOTSTRAP": "1", "CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "false"}
 if sys.platform.startswith("linux") and platform.machine().lower() in ("x86_64", "amd64"):
+    CRATES.append("scalar_mul_add")
     NIGHTLY_CRATES.append("f16_fma_relaxed")
 CRATE_ENV = {
     "f16_fma_relaxed": {
