@@ -648,7 +648,17 @@ pub fn Constraints(comptime Q: type) type {
 
         /// Nothing is known about how these terms relate.
         fn lose(s: *S, terms: []const T) !void {
+            if (@import("../../../fast/os_fast.zig").why()) {
+                for (terms) |t| s.print("lose", t);
+                std.debug.dumpCurrentStackTrace(.{});
+            }
             for (terms) |t| try s.tie(t, unknown);
+        }
+        pub fn print(s: *S, what: []const u8, t: T) void {
+            var buffer: [2048]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buffer);
+            @import("../../types/show.zig").write(&w, s.ts, s.q, t) catch {};
+            std.debug.print("   {s}: {s}\n", .{ what, w.buffered() });
         }
         /// These terms share one lifetime.
         fn tie(s: *S, t: T, n: Node) !void {
@@ -1144,7 +1154,15 @@ pub fn Constraints(comptime Q: type) type {
                 var hit: ?T = null;
                 for (list) |row| {
                     if (!try s.fits(row, kind, def, erased, how)) continue;
-                    if (hit) |p| if (!s.agree(p, row.pred)) return .{ .several = how };
+                    if (hit) |p| if (!try s.agree(p, row.pred)) {
+                        if (@import("../../../fast/os_fast.zig").why()) {
+                            std.debug.print("   several {t}\n", .{how});
+                            s.print("first", p);
+                            s.print("other", row.pred);
+                            s.print("wanted", erased);
+                        }
+                        return .{ .several = how };
+                    };
                     hit = row.pred;
                 }
                 if (hit) |p| return .{ .one = try s.landPred(try s.instantiate(p, .fresh)) };
@@ -1180,11 +1198,15 @@ pub fn Constraints(comptime Q: type) type {
             return value_.?;
         }
         /// Constness does not change what a bound says about lifetimes.
-        fn agree(s: *S, x: T, y: T) bool {
+        fn agree(s: *S, x: T, y: T) !bool {
             if (x == y) return true;
             const p = s.ts.get(x);
             const k = s.ts.get(y);
-            return p == .is_trait and k == .is_trait and p.is_trait.args == k.is_trait.args and p.is_trait.regions == k.is_trait.regions and p.is_trait.polarity == k.is_trait.polarity;
+            if (p != .is_trait or k != .is_trait or p.is_trait.polarity != k.is_trait.polarity) return false;
+            // Of a binder that nothing names, the number of lifetimes says nothing.
+            if (p.is_trait.regions != k.is_trait.regions and (s.ts.flags(p.is_trait.args).outer != 0 or s.ts.flags(k.is_trait.args).outer != 0)) return false;
+            // A bound as written names `'static` itself, and one that was read through a value names its node.
+            return p.is_trait.args == k.is_trait.args or try s.land(p.is_trait.args, .unknown) == try s.land(k.is_trait.args, .unknown);
         }
         fn landPred(s: *S, p: T) !T {
             var k = s.ts.get(p);
@@ -1482,10 +1504,13 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn trait(s: *S, tr: Def, args: T, depth: usize) anyerror!void {
-            if (depth == max_depth) return s.lose(&.{args});
             const items = s.ts.items(args);
             const self = items[0].term();
             const lang = s.q.langOf(tr);
+            if (depth == max_depth) {
+                if (s.thorough and (try s.q.trait(tr)).flags.auto and try s.auto().holds(tr, s.ts.items(try s.erase(args))[0].term(), 0)) return;
+                return s.lose(&.{args});
+            }
             if (lang != null and lang.? == .sized) return s.sized(self, 0);
             if (outlives.indifferent(lang)) return;
             const erased = try s.erase(args);
@@ -1499,7 +1524,10 @@ pub fn Constraints(comptime Q: type) type {
             }
             if (s.q.kind(tr) == .trait_alias) return s.demand(tr, args, depth + 1);
             if ((try s.q.trait(tr)).flags.auto) {
-                if (!try s.auto().holds(tr, s.ts.items(erased)[0].term(), 0)) try s.conducted(tr, args, depth);
+                const always = try s.auto().holds(tr, s.ts.items(erased)[0].term(), 0);
+                // What holds for any lifetimes can still rest on a projection whose impl asks for one: the type
+                // checker owes that apart, and only the way to it says that it is met.
+                if (!always or s.thorough) try s.conducted(tr, args, depth, always);
                 return;
             }
             if (lang) |item| switch (item) {
@@ -1595,35 +1623,48 @@ pub fn Constraints(comptime Q: type) type {
         }
         /// An auto trait that rests on which lifetimes the type has: an impl whose header says that
         /// two of them are one, say. Every proof below that needs no lifetime ends at its own type.
-        fn conducted(s: *S, tr: Def, args: T, depth: usize) anyerror!void {
+        fn conducted(s: *S, tr: Def, args: T, depth: usize, always: bool) anyerror!void {
             const self = s.ts.items(args)[0].term();
-            if (s.ts.tag(self) == .alias) return s.lose(&.{args});
+            if (s.ts.tag(self) == .alias) {
+                if (!always) return s.lose(&.{args});
+                const alias = s.ts.get(self).alias;
+                if (alias.kind != .opaque_) return;
+                var proof = s.auto();
+                proof.formed = true;
+                const inner = try proof.opened(alias) orelse return;
+                if (try proof.holds(tr, inner, 0)) try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(inner, .unknown))}), depth);
+                return;
+            }
             if (try s.select(tr, args, depth) != null) return;
+            const below = if (always) depth else depth + 1;
             switch (s.ts.get(self)) {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
-                    if (info.flags.phantom_data) return s.each(tr, v.args, depth);
+                    if (info.flags.phantom_data) return s.each(tr, v.args, below);
                     for (info.variants) |variant| for (variant.fields) |f|
-                        try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(try fold.subst(s.ts, try s.q.typeOf(f), v.args), .unknown))}), depth);
+                        try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(try fold.subst(s.ts, try s.q.typeOf(f), v.args), .unknown))}), below);
                 },
                 .coroutine => |v| {
                     const captures = try s.captured(self);
-                    try s.each(tr, captures, depth);
+                    try s.each(tr, captures, below);
                     const proof = s.auto();
                     // The locals that it keeps have lifetimes that nobody outside knows.
                     for (s.ts.items(try fold.subst(s.ts, try s.q.held(v.def), v.args))[s.ts.items(captures).len..]) |arg| {
-                        if (!try proof.holds(tr, try s.erase(arg.term()), 0)) return error.GapOutlives;
+                        const local = try s.erase(arg.term());
+                        if (!try proof.holds(tr, local, 0)) return error.GapOutlives;
+                        // What that rests on is owed as well, where the type itself says every lifetime.
+                        if (s.thorough and !outlives.mentions(s.ts, local)) try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(local, .unknown))}), below);
                     }
                 },
-                .closure, .coroutine_closure => try s.each(tr, try s.captured(self), depth),
-                .tuple => |v| try s.each(tr, v.elems, depth),
-                inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), depth),
-                inline .pattern, .ref, .ptr => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
-                else => try s.lose(&.{args}),
+                .closure, .coroutine_closure => try s.each(tr, try s.captured(self), below),
+                .tuple => |v| try s.each(tr, v.elems, below),
+                inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), below),
+                inline .pattern, .ref, .ptr => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), below),
+                else => if (!always) try s.lose(&.{args}),
             }
         }
         fn each(s: *S, tr: Def, list: T, depth: usize) !void {
-            for (s.ts.items(list)) |arg| if (arg.sort == .ty) try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
+            for (s.ts.items(list)) |arg| if (arg.sort == .ty) try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{arg})), depth);
         }
 
         /// The value of a projection, or itself when nothing more is known.

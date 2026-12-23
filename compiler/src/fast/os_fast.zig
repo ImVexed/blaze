@@ -637,3 +637,8 @@ pub extern "c" fn setitimer(which: c_int, timer: *const CellTimer, previous: ?*C
 pub extern "c" fn fflush(stream: ?*std.c.FILE) c_int;
 pub extern "c" fn sandbox_check(pid: c_int, operation: [*:0]const u8, flags: c_int, ...) c_int;
 pub extern "c" const SANDBOX_CHECK_NO_REPORT: c_int;
+
+/// `BLAZE_WHY=1` prints what a proof lacked.
+pub fn why() bool {
+    return envVar("BLAZE_WHY") != null;
+}

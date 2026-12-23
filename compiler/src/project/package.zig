@@ -90,6 +90,8 @@ pub const Ready = struct {
         try roots.appendSlice(a, o.roots);
         if (o.roots.len == 0) {
             try roots.append(a, o.dir);
+            // A member's target can lie beside the member: `path = "../../src/lib.rs"`.
+            if (o.file == null) try roots.append(a, try graph.workspaceDir(a, cache, o.dir));
             for (units) |u| {
                 const last = roots.items[roots.items.len - 1];
                 if (std.mem.eql(u8, last, u.package.dir)) continue;

@@ -93,7 +93,10 @@ pub fn observed(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h
             .body => {},
         }
         debts = none;
-        if (!try debts.settled(debt)) return error.GapOutlives;
+        if (!try debts.settled(debt)) {
+            if (@import("../../fast/os_fast.zig").why()) debts.print(debt);
+            return error.GapOutlives;
+        }
     }
     return out;
 }

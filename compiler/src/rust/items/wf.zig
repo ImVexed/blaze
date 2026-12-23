@@ -703,6 +703,14 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .ambiguous => return error.GapWellFormedAmbiguous,
                 .overflow => return error.ObligationOverflow,
             };
+            if (answer.status != .yes and @import("../../fast/os_fast.zig").why()) {
+                var buffer: [4096]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buffer);
+                @import("../types/show.zig").write(&w, c.ts, c.q, goal) catch {};
+                w.writeAll("  failed ") catch {};
+                if (answer.failed) |f| @import("../types/show.zig").write(&w, c.ts, c.q, f) catch {};
+                std.debug.print("   wf {t} cycles {d}: {s}\n", .{ answer.status, solver.cycles, w.buffered() });
+            }
             const text = switch (answer.status) {
                 .yes => return,
                 .no => switch (c.ts.tag(answer.failed orelse goal)) {
@@ -711,7 +719,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 },
                 // Nothing here is unknown, so only a goal that rests on itself is left without an answer.
                 .ambiguous => if (solver.cycles != 0) "E0275" else return error.GapWellFormedAmbiguous,
-                .overflow => "E0275",
+                // Work that ran out says nothing about the program: what is kept of earlier goals decides how much it takes.
+                .overflow => if (solver.remaining == 0) return error.GapWellFormedAmbiguous else "E0275",
             };
             try c.refuse(text);
         }

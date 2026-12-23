@@ -181,7 +181,7 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     for (params, pats) |*out, pat| out.pat = pat;
     const ret = try b.optType(x.ret);
     const inner = try b.expr(x.body);
-    const body = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const body = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .binds_parameters = true, .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
     return store(b, .{ .def = def, .moved = moved, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
 }
 pub fn store(b: anytype, data: h.Closure) Error!h.Node {

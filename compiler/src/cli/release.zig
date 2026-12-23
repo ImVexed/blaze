@@ -167,7 +167,7 @@ pub fn run(init: std.process.Init, args: []const S, out: *Io.Writer, err: *Io.Wr
             if (status != 0) return status;
             if (b.failed) return error.NativeExportFailed;
         } else {
-            const status = try commands.checkTarget(init.io, ".", target, .fresh, err, null, false);
+            const status = try commands.checkTarget(init.io, ".", target, .fresh, false, err, null, false);
             if (status != 0) return status;
         }
         try roots.append(a, .{ .name = target.triple(), .child = try b.finish() });

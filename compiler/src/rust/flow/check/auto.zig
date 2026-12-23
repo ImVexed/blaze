@@ -47,10 +47,17 @@ pub fn Auto(comptime Q: type) type {
             if (s.budget.* == 0) return error.GapRegionGoals;
             s.budget.* -= 1;
             const answer = try s.regardless(tr, goal, list, depth + 1);
+            if (!answer and @import("../../../fast/os_fast.zig").why()) s.print("no for any", goal);
             try s.known[@intFromBool(s.formed)].put(s.a, goal, answer);
             return answer;
         }
 
+        fn print(s: S, what: []const u8, t: T) void {
+            var buffer: [4096]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buffer);
+            @import("../../types/show.zig").write(&w, s.ts, s.q, t) catch {};
+            std.debug.print("   {s}: {s}\n", .{ what, w.buffered() });
+        }
         fn regardless(s: S, tr: Def, written: T, given: T, depth: usize) !bool {
             const auto = (try s.q.trait(tr)).flags.auto;
             const flags = s.ts.flags(given);
@@ -262,18 +269,23 @@ pub fn Auto(comptime Q: type) type {
             if (v.kind != .opaque_) return false;
             var inside = s;
             inside.formed = true;
-            const owner = query.definer(s.q, v.def) orelse return false;
+            return inside.holds(tr, try s.opened(v) orelse return false, depth);
+        }
+
+        /// The type behind an opaque one, erased. Null where nothing says it.
+        pub fn opened(s: S, v: @FieldType(ty.Kind, "alias")) !?T {
+            const owner = query.definer(s.q, v.def) orelse return null;
             const args = try query.front(s.q, s.ts, v.def, v.args);
             if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) {
                 const snap = s.table.snapshot();
                 defer s.table.rollback(snap);
                 var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
                 solver.ts = s.ts;
-                const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err| return if (err == error.OutOfMemory) err else false;
-                const hidden = try s.table.resolve(found orelse return false);
-                return !s.ts.flags(hidden).has_infer and try inside.holds(tr, try fold.erase(s.ts, hidden), depth);
+                const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err| return if (err == error.OutOfMemory) err else null;
+                const hidden = try s.table.resolve(found orelse return null);
+                return if (s.ts.flags(hidden).has_infer) null else try fold.erase(s.ts, hidden);
             };
-            return inside.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
+            return try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args));
         }
 
         /// Whether a bound in scope for any lifetimes gives an item without its value: `for<'a> &'a mut T: Tr<'a>`.

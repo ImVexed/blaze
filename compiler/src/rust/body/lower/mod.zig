@@ -148,7 +148,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
         };
     }
     const inner = try b.expr(body);
-    const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .binds_parameters = true, .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
     if (law) |origin| try contracts.append(a, .{ .condition = value, .origin = origin, .ensures = true, .native = false, .law = true });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
     // Blocks and loops reserve their id before their children. Each operand has one parent.

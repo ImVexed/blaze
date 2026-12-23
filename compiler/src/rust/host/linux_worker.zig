@@ -235,6 +235,7 @@ pub fn run(a: A, job: Job) !Status {
     _ = linux.close(down[0]);
     if (linux.errno(forked) != .SUCCESS) return error.HostBusy;
     var tree: Tree = .of(a);
+    tree.bounded = !job.confined;
     const pid: linux.pid_t = @intCast(forked);
     // The kernel's `poll` passes over a negative number.
     const listener: Fd = if (!job.confined) -1 else switch (answers.take(pid, up[0], down[1]) catch |err| {

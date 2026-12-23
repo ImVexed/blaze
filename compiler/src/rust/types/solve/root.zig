@@ -357,8 +357,9 @@ pub fn Solver(comptime Q: type) type {
         depth: usize = 0,
         /// The aliases that `normalize` is rewriting, each found alone in the value of the one before.
         rewriting: ?*const Rewriting = null,
-        // Branching searches can exhaust work long before exhausting stack.
-        goal_limit: usize = 8192,
+        // Branching searches can exhaust work long before exhausting stack. `#[derive(SystemParam)]` on a struct of
+        // fifty queries needs more than ten thousand goals when nothing of it was asked before.
+        goal_limit: usize = 1 << 17,
         remaining: usize = 0,
         /// Whether a goal was given up at `limit` or `goal_limit`. Whoever lowers them reads and clears it.
         cut: bool = false,

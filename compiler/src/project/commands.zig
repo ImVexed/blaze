@@ -407,7 +407,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
     const what: ?S = switch (how.from) {
-        .kept => "",
+        .kept => if (how.tests) "tests" else "",
         .built => |b| b.what,
         .fresh, .shared_source, .verdicts => null,
     };
@@ -577,7 +577,7 @@ fn loadFailure(a: A, w: *Io.Writer, rows: ?*Rows, action: S, dir: S, err: anyerr
 
 pub const Command = union(enum) {
     commands: struct { filter: S, collect: *const fn (A, Io, *Io.Writer, *Rows, S) anyerror!u8 },
-    check: struct { dir: S, from: From, stays: bool },
+    check: struct { dir: S, from: From, tests: bool = false, stays: bool },
     build: BuildOptions,
     tests: struct { options: TestOptions, args: []const S },
 
@@ -587,7 +587,7 @@ pub const Command = union(enum) {
         var rows = initial;
         const status = switch (command) {
             .commands => |o| try o.collect(rows.a, io, w, &rows, o.filter),
-            .check => |o| try checkRows(io, o.dir, o.from, w, &rows, o.stays),
+            .check => |o| try checkTarget(io, o.dir, checked, o.from, o.tests, w, &rows, o.stays),
             .build => |o| try buildRows(io, o, w, &rows),
             .tests => |o| try runTestsRows(io, o.options, o.args, w, &rows),
         };
@@ -602,10 +602,11 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
 
 /// `stays`: see `BuildOptions`.
 pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
-    return checkTarget(io, dir, checked, from, w, requested, stays);
+    return checkTarget(io, dir, checked, from, false, w, requested, stays);
 }
 
-pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
+/// `tests`: as a build of its tests sees it, with `cfg(test)`.
+pub fn checkTarget(io: Io, dir: S, target: Target, from: From, tests: bool, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
     var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
@@ -613,7 +614,7 @@ pub fn checkTarget(io: Io, dir: S, target: Target, from: From, w: *Io.Writer, re
     const rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = from, .tests = tests, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
         return loadFailure(a, w, rows, "checked", dir, err);
     };
@@ -965,8 +966,9 @@ fn expectsValue(args: []const S, i: usize) bool {
     return i != 0 and (std.mem.eql(u8, args[i - 1], "--opt") or std.mem.eql(u8, args[i - 1], "--source-root"));
 }
 
-pub fn checkOptions(args: []const S) ?struct { of: S, from: From } {
+pub fn checkOptions(args: []const S) ?struct { of: S, from: From, tests: bool = false } {
     var fresh = false;
+    var tests = false;
     var selected: ?S = null;
     var shared: ?S = null;
     var i: usize = 0;
@@ -975,6 +977,9 @@ pub fn checkOptions(args: []const S) ?struct { of: S, from: From } {
         if (std.mem.eql(u8, arg, "--fresh")) {
             if (fresh) return null;
             fresh = true;
+        } else if (std.mem.eql(u8, arg, "--tests")) {
+            if (tests) return null;
+            tests = true;
         } else if (std.mem.eql(u8, arg, "--source-root")) {
             i += 1;
             shared = sourceRoot(shared, args, i) orelse return null;
@@ -983,7 +988,7 @@ pub fn checkOptions(args: []const S) ?struct { of: S, from: From } {
             selected = arg;
         }
     }
-    return .{ .of = selected orelse ".", .from = if (shared) |root| .{ .shared_source = root } else if (fresh) .fresh else .kept };
+    return .{ .of = selected orelse ".", .from = if (shared) |root| .{ .shared_source = root } else if (fresh) .fresh else .kept, .tests = tests };
 }
 
 pub const BuildOptions = struct {

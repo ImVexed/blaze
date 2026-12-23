@@ -17,6 +17,8 @@ pub const Tree = struct {
     a: std.mem.Allocator,
     all: std.AutoHashMapUnmanaged(Pid, Facts) = .empty,
     last: Sum = .{},
+    /// A container bounds the memory of all of them.
+    bounded: bool = false,
     /// Forks that the guest asked for since `last`.
     forks: usize = 0,
 
@@ -50,7 +52,8 @@ pub const Tree = struct {
         var it = t.all.valueIterator();
         while (it.next()) |f| if (t.has(f.pid)) {
             // Its first thread ended and others work on, and then the system says nothing of its memory.
-            if (f.ended and f.threads > 1) return error.ProcessWithoutFirstThread;
+            // A process that is just ending looks the same, and a container has its own limit of memory.
+            if (f.ended and f.threads > 1 and !t.bounded) return error.ProcessWithoutFirstThread;
             t.last.ticks += f.ticks;
             if (f.ended) continue;
             t.last.count += 1;

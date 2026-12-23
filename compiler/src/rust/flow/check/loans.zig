@@ -723,7 +723,7 @@ fn Analysis(comptime Q: type) type {
         fn promises(s: *S) !void {
             const n = s.c.rigid.items.len;
             s.span = (n + 63) / 64;
-            if (n > 2048) return error.GapUniversalRegionCount;
+            if (n > 1 << 13) return error.GapUniversalRegionCount;
             s.promised = try s.a.alloc(u64, (n + 1) * s.span);
             @memset(s.promised, 0);
             var index: IdMap(Node, usize) = .empty;
@@ -952,6 +952,42 @@ fn Analysis(comptime Q: type) type {
         }
 
         /// Whether each lifetime of the caller got only what may outlive it.
+        fn explain(s: *S, how: []const u8, from: Node, to: Node, j: usize, i: usize) void {
+            const print = std.debug.print;
+            const o = s.b.owner;
+            print("WHY {s}: crate {any} def {any} kind {t} vague {} from {d} to {d} (rigid {d} -> {d} of {d}) fault {any}\n", .{ how, o.crate, o, s.q.kind(o), s.c.vague, from, to, j, i, s.c.rigid.items.len, s.fault });
+            for (s.c.rigid.items, 0..) |r, n| print("   rigid {d} node {d} placeholder {} subject {any} args {any}\n", .{ n, r.node, r.placeholder, r.subject, r.args });
+            for (s.c.known.items) |e| print("   known {d} -> {d}\n", .{ e.from, e.to });
+            // The shortest path.
+            const a = s.a;
+            const came = a.alloc(u32, s.sized) catch return;
+            @memset(came, none);
+            var walk: std.ArrayList(Node) = .empty;
+            walk.append(a, from) catch return;
+            var k: usize = 0;
+            while (k < walk.items.len) : (k += 1) {
+                var next = s.heads[walk.items[k]];
+                while (next != none) : (next = s.flows.items[next].next) {
+                    const m = s.flows.items[next].to;
+                    if (m == from or came[m] != none) continue;
+                    came[m] = walk.items[k];
+                    walk.append(a, m) catch return;
+                }
+            }
+            var n = to;
+            var steps: usize = 0;
+            while (n != from and steps < 40) : (steps += 1) {
+                if (came[n] == none) {
+                    print("   no path to {d}\n", .{n});
+                    break;
+                }
+                var next = s.heads[came[n]];
+                while (next != none and s.flows.items[next].to != n) next = s.flows.items[next].next;
+                const at = s.places.items[next];
+                print("   {d} -> {d} guess {} at {any}\n", .{ came[n], n, s.flows.items[next].guess, at });
+                n = came[n];
+            }
+        }
         fn holdsAll(s: *S) !bool {
             const rigid = s.c.rigid.items;
             for (0..rigid.len + 1) |i| {
@@ -963,10 +999,14 @@ fn Analysis(comptime Q: type) type {
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
                     if (rigid[j].fault) |own| if (to.fault) |other| try s.blame(if (to.placeholder) other else own, rigid[j].node, to.node);
+                    if (@import("../../../fast/os_fast.zig").why()) s.explain("rigid", rigid[j].node, to.node, j, i);
                     return false;
                 }
             }
-            if (!try s.choosesAll()) return false;
+            if (!try s.choosesAll()) {
+                if (@import("../../../fast/os_fast.zig").why()) s.explain("choice", 0, 0, 0, 0);
+                return false;
+            }
             // A placeholder is any lifetime, so nothing older can depend on it.
             var last: usize = rigid.len;
             while (last != 0 and !rigid[last - 1].placeholder) last -= 1;
@@ -984,6 +1024,7 @@ fn Analysis(comptime Q: type) type {
                 for (s.set(@intCast(n)), mask, 0..) |word, m, i| if (word & m != 0) {
                     const r = rigid[i * 64 + @ctz(word & m)];
                     if (r.fault) |code| try s.blame(code, r.node, @intCast(n));
+                    if (@import("../../../fast/os_fast.zig").why()) s.explain("placeholder", r.node, @intCast(n), 0, 0);
                     return false;
                 };
             }
