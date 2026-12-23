@@ -52,6 +52,8 @@ pub const Job = struct {
     /// Bytes that each process of the run has from the one that it is a copy of, where that is large, as a test program is.
     /// They do not count. The worker itself is small.
     copied: u64 = 0,
+    /// False where the container around the driver is the sandbox. The limits hold there as well.
+    confined: bool = true,
     /// The pinned C compiler rather than a guest that called for it.
     tool: bool = false,
     /// Where requests to the driver lie, which works for the guest meanwhile.
@@ -94,7 +96,8 @@ const libraries = [_]S{ "libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.s
 
 fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
-    if (!rules.supported()) return error.GapLandlock;
+    const contained = args.len > 5 and is(args[5], "+container");
+    if (!contained and !rules.supported()) return error.GapLandlock;
     var numbers: [5]u64 = undefined;
     var it = std.mem.splitScalar(u8, args[1], ',');
     for (&numbers) |*n| n.* = std.fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
@@ -102,12 +105,13 @@ fn parse(a: A, args: []const Z) !Job {
     const image, const source, const out = args[2..5].*;
     var grants: std.ArrayList(rules.Grant) = .empty;
     var env: std.ArrayList(?[*:0]const u8) = .empty;
-    var rest = args[5..];
+    var rest = args[if (contained) 6 else 5..];
     var job: Job = .{
         .limits = .{ .cpu = numbers[0], .file = numbers[1], .wall = numbers[2], .all = numbers[3], .memory = numbers[4] },
         .grants = undefined,
         .known = undefined,
         .cwd = source,
+        .confined = !contained,
         .forks = false,
         .start = undefined,
     };
@@ -232,7 +236,8 @@ pub fn run(a: A, job: Job) !Status {
     if (linux.errno(forked) != .SUCCESS) return error.HostBusy;
     var tree: Tree = .of(a);
     const pid: linux.pid_t = @intCast(forked);
-    const listener = switch (answers.take(pid, up[0], down[1]) catch |err| {
+    // The kernel's `poll` passes over a negative number.
+    const listener: Fd = if (!job.confined) -1 else switch (answers.take(pid, up[0], down[1]) catch |err| {
         try tree.clear();
         return err;
     }) {
@@ -244,7 +249,7 @@ pub fn run(a: A, job: Job) !Status {
     };
     const result = watch(job, .{ .grants = job.grants, .known = job.known, .listener = listener, .tree = &tree }, pid, parent);
     // A guest that still waits for an answer waits no longer.
-    _ = linux.close(listener);
+    if (listener >= 0) _ = linux.close(listener);
     try tree.clear();
     // Empty when it became its program.
     var why: u32 = undefined;
@@ -312,7 +317,7 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
     // The program itself gets none of the driver's files.
     if (!ok(linux.close_range(3, std.math.maxInt(Fd), .{ .UNSHARE = false, .CLOEXEC = true }))) fail(ends.tell, .preparation);
     if (!ok(linux.chdir(job.cwd))) fail(ends.tell, .directory);
-    if (answers.enter(job.grants, program, ends) != null) fail(ends.tell, .confinement);
+    if (job.confined and answers.enter(job.grants, program, ends) != null) fail(ends.tell, .confinement);
     switch (job.start) {
         .program => |p| {
             _ = linux.execve(p.image, p.args.ptr, p.env.ptr);

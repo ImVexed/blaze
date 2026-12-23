@@ -40,6 +40,14 @@ pub fn envVar(name: [*:0]const u8) ?[]const u8 {
     return std.mem.span(getenv(name) orelse return null);
 }
 
+/// Whether `BLAZE_SANDBOX=container` says that the container around this process is the sandbox. Scripts, macros, tests and
+/// programs then run with this process's own rights. Kernels of nested containers refuse the filter that Blaze's own
+/// sandbox needs: Incus fails SECCOMP_FILTER_FLAG_NEW_LISTENER with EINVAL, and Docker's profile fails pidfd_getfd.
+pub fn insideSandbox() bool {
+    const by = envVar("BLAZE_SANDBOX") orelse return false;
+    return std.mem.eql(u8, by, "container");
+}
+
 /// The user's folder.
 pub fn home() ?[]const u8 {
     return envVar("HOME") orelse if (os == .windows) envVar("USERPROFILE") else null;

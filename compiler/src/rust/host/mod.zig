@@ -174,6 +174,7 @@ pub const Runner = struct {
             try args.append(a, path);
             if (i == 0) try args.append(a, try limits.text(a));
         }
+        if (@import("../../fast/os_fast.zig").insideSandbox()) try args.append(a, "+container");
         if (self.program) |program| {
             try args.append(a, "+exec");
             if (program.library) |path| {
