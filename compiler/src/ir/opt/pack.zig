@@ -54,6 +54,8 @@ pub const Files = struct {
 
 const Row = struct { bytes: S, base: bool };
 const limit = 64 << 20;
+/// Of one program on this disk. The code of a large one with its tests takes hundreds of megabytes.
+const file_limit = 1 << 30;
 
 // Slot names and test storage choose where bytes live. Only code and encoding inputs travel.
 fn namespace(options: Options, target: S, cpu: @import("../../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
@@ -95,7 +97,7 @@ pub const Store = struct {
                 try s.read(try a.dupe(u8, files.contents.get(file) orelse continue), i == 0);
                 continue;
             };
-            const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(limit)) catch |err| switch (err) {
+            const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(file_limit)) catch |err| switch (err) {
                 error.FileNotFound, error.StreamTooLong => continue,
                 else => return err,
             };
@@ -163,7 +165,7 @@ pub const Store = struct {
                 misses += 1;
                 payload_bytes += w.bytes.items.len - pos - 4;
             }
-            if (w.bytes.items.len > limit - 32) return;
+            if (w.bytes.items.len > file_limit - 32) return;
             std.mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(w.bytes.items.len - pos - 4), .little);
         }
         if (@import("../../accel/platform.zig").timing()) {
