@@ -143,6 +143,18 @@ const Batch = struct {
     }
 };
 
+/// C code reaches an import through its slot. What the program defines itself after that has none, so the instruction
+/// before the distance at `at` goes to the thing itself. One that did so already stays.
+fn direct(bytes: []u8, at: u32) void {
+    if (at < 2) return;
+    const before = bytes[at - 2 ..][0..2];
+    if (std.mem.eql(u8, before, "\xff\x15")) {
+        before.* = .{ 0x67, 0xE8 };
+    } else if (std.mem.eql(u8, before, "\xff\x25")) {
+        before.* = .{ 0x90, 0xE9 };
+    } else if (before[0] == 0x8B and before[1] & 0xC7 == 5) before[0] = 0x8D;
+}
+
 /// Makes the references to what the module itself defines direct: `mov rax, [rip + slot]` becomes a `lea`, and
 /// `call [rip + slot]` a call with a prefix that means nothing to it.
 fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenError!void {
@@ -275,7 +287,9 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
         defer a.free(settled.places);
         settled.pointers(pointers);
         for (out.fields.items) |*p| if (p.target == .symbol) {
-            p.target = switch (settled.places[p.target.symbol]) {
+            const place = settled.places[p.target.symbol];
+            if (place != .import and !p.data and p.kind == .pc32) direct(out.bytes.items, p.at);
+            p.target = switch (place) {
                 .import => |i| .{ .symbol = i },
                 .code => |at| .{ .code = at },
                 .global => |at| .{ .global = at },
