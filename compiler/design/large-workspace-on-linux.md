@@ -6,7 +6,7 @@ This is the state of the branch `lead/v1-linux` on 23 December 2026. It started 
 
 | Change on this branch | Why it was needed |
 |---|---|
-| `BLAZE_SANDBOX=container` | Docker's seccomp profile refuses `pidfd_getfd`, and Incus refuses `SECCOMP_FILTER_FLAG_NEW_LISTENER`. Every build script and macro was then refused. With this variable Blaze runs them without its own sandbox, so use it only where a container is the sandbox. |
+| `BLAZE_SANDBOX=container` | Docker's seccomp profile refuses `pidfd_getfd`, and Incus refuses `SECCOMP_FILTER_FLAG_NEW_LISTENER`. Every build script and macro was then refused. With this variable Blaze runs them without its own sandbox, so use it only where a container is the sandbox. In Docker, `--cap-add SYS_PTRACE` is enough for Blaze's own sandbox to work. |
 | `nm` reads ELF objects | jemalloc's build script calls `nm`. |
 | Goal limit `1 << 17`, loans limit `1 << 13` | `#[derive(SystemParam)]` on a struct of fifty queries asks more than ten thousand goals. Running out of goals now means "not checked" and no longer E0275. |
 | Borrow check of suspended futures, opaque futures and auto traits | `tokio::spawn` of large futures. |
