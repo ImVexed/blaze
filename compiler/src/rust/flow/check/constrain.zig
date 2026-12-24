@@ -1541,7 +1541,11 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn trait(s: *S, tr: Def, args: T, depth: usize) anyerror!void {
-            if (depth == max_depth) return s.lose(&.{args});
+            if (depth == max_depth) {
+                // What the impls on the way ask stays owed then, and nobody says that it is paid.
+                if (s.thorough and (try s.q.trait(tr)).flags.auto and try s.auto().holds(tr, s.ts.items(try s.erase(args))[0].term(), 0)) return;
+                return s.lose(&.{args});
+            }
             const items = s.ts.items(args);
             const self = items[0].term();
             const lang = s.q.langOf(tr);
@@ -1663,7 +1667,14 @@ pub fn Constraints(comptime Q: type) type {
         fn conducted(s: *S, tr: Def, args: T, depth: usize, proved: bool) anyerror!void {
             const self = s.ts.items(args)[0].term();
             if (s.ts.tag(self) == .alias) {
-                if (!proved) try s.lose(&.{args});
+                if (!proved) return s.lose(&.{args});
+                // What an opaque type hides can rest on an impl that asks for a lifetime, as a field can.
+                const alias = s.ts.get(self).alias;
+                if (alias.kind != .opaque_) return;
+                var proof = s.auto();
+                proof.formed = true;
+                const inner = try proof.opened(alias) orelse return;
+                if (try proof.holds(tr, inner, 0)) try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(inner, .unknown))}), depth);
                 return;
             }
             if (try s.select(tr, args, depth) != null) return;
@@ -1677,11 +1688,13 @@ pub fn Constraints(comptime Q: type) type {
                 .coroutine => |v| {
                     const captures = try s.captured(self);
                     try s.each(tr, captures, depth);
-                    if (proved) return;
                     const proof = s.auto();
                     // The locals that it keeps have lifetimes that nobody outside knows.
                     for (s.ts.items(try fold.subst(s.ts, try s.q.held(v.def), v.args))[s.ts.items(captures).len..]) |arg| {
-                        if (!try proof.holds(tr, try s.erase(arg.term()), 0)) return error.GapOutlives;
+                        const local = try s.erase(arg.term());
+                        if (!proved and !try proof.holds(tr, local, 0)) return error.GapOutlives;
+                        // What that rests on is owed as well, where the type itself says every lifetime.
+                        if (s.thorough and !outlives.mentions(s.ts, local)) try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(local, .unknown))}), depth);
                     }
                 },
                 .closure, .coroutine_closure => try s.each(tr, try s.captured(self), depth),
