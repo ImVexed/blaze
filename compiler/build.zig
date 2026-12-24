@@ -66,6 +66,9 @@ fn buildBlaze(b: *std.Build) void {
     const user_step = b.step("user", "Install the optimised, checked blaze that dev commands judges, with the tools that confine scripts");
     user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
+    // What a script needs of Blaze lies beside it. The big two are unoptimised here: the one script compiles no C.
+    const usable = b.addWriteFiles();
+    const asked = usable.addCopyFile(exe.getEmittedBin(), exe.out_filename);
     if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
         const mac = target.result.os.tag == .macos;
         // The bytes of the worker, the shim and the two libraries are in the names of what scripts and macros gave.
@@ -81,8 +84,11 @@ fn buildBlaze(b: *std.Build) void {
         // It compiles programs, so an unoptimised one takes minutes for each.
         const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
         tools.dependOn(&b.addInstallArtifact(ladder, .{}).step);
+        _ = usable.addCopyFile(worker.getEmittedBin(), worker.out_filename);
+        const fixture = b.step("host-fixture", "Install the command shim and macro library for dev host");
         for ([_]*std.Build.Step.Compile{ worker, shim }) |tool| {
             const put = b.addInstallArtifact(tool, .{});
+            if (tool == shim) fixture.dependOn(&put.step);
             tools.dependOn(&put.step);
             user_step.dependOn(&put.step);
             only.dependOn(&put.step);
@@ -90,7 +96,12 @@ fn buildBlaze(b: *std.Build) void {
         // Beside the programs, where --scripts and blaze look for them.
         const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
         if (mac) macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
+        const quick_shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .debug, .link_libc = true }) });
+        const quick_macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .debug, .link_libc = true }) });
+        if (mac) quick_macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
+        for ([_]*std.Build.Step.Compile{ quick_shim, quick_macros }) |part| _ = usable.addCopyFile(part.getEmittedBin(), part.out_filename);
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
+        fixture.dependOn(&beside.step);
         tools.dependOn(&beside.step);
         user_step.dependOn(&beside.step);
         only.dependOn(&beside.step);
@@ -99,6 +110,7 @@ fn buildBlaze(b: *std.Build) void {
         // Loaded into each script, so it holds nothing but its own few functions.
         const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
         parents.root_module.addCSourceFile(.{ .file = b.path(if (mac) "src/rust/host/parents.c" else "src/rust/host/linux_shells.c") });
+        _ = usable.addCopyFile(parents.getEmittedBin(), parents.out_filename);
         const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&loaded.step);
         user_step.dependOn(&loaded.step);
@@ -117,17 +129,30 @@ fn buildBlaze(b: *std.Build) void {
 
     // One conversation with the real program.
     const talk = b.createModule(.{ .root_source_file = b.path("tools/mcp/main.zig"), .target = b.graph.host });
-    const talking = b.addRunArtifact(b.addExecutable(.{ .name = "mcp", .root_module = talk }));
-    talking.addArtifactArg(exe);
+    const talker = b.addExecutable(.{ .name = "mcp", .root_module = talk });
+    const talking = b.addRunArtifact(talker);
+    const given = b.option([]const u8, "blaze", "The program that test-mcp and test-first-cell talk to, in place of building one");
+    if (given) |path| talking.addArg(path) else talking.addArtifactArg(exe);
     _ = talking.addOutputDirectoryArg("asked");
     talking.has_side_effects = true;
     b.step("test-mcp", "Talk to blaze mcp as an agent does").dependOn(&talking.step);
-    check.dependOn(&b.addExecutable(.{ .name = "mcp", .root_module = talk }).step);
+    const starting = b.addRunArtifact(talker);
+    if (given) |path| starting.addArg(path) else starting.addArtifactArg(exe);
+    _ = starting.addOutputDirectoryArg("started");
+    starting.addArg("first");
+    starting.has_side_effects = true;
+    b.step("test-first-cell", "Give a published blaze a cell as its first command, in an empty home folder").dependOn(&starting.step);
+    const greeting = b.addRunArtifact(talker);
+    greeting.addArtifactArg(exe);
+    _ = greeting.addOutputDirectoryArg("greeted");
+    greeting.addArg("few");
+    greeting.has_side_effects = true;
+    check.dependOn(&talker.step);
 
     // What "main works" means: works.yml runs it on main.
     const works = b.createModule(.{ .root_source_file = b.path("tools/works/main.zig"), .target = b.graph.host });
     const working = b.addRunArtifact(b.addExecutable(.{ .name = "works", .root_module = works }));
-    working.addArtifactArg(exe);
+    working.addFileArg(asked);
     _ = working.addOutputDirectoryArg("works");
     working.addDirectoryArg(b.path("."));
     working.has_side_effects = true;
@@ -257,7 +282,7 @@ fn buildBlaze(b: *std.Build) void {
         // CI runs only this step.
         if (correctness and filters.len == 0) {
             binary.step.dependOn(structure);
-            run_step.dependOn(&talking.step);
+            run_step.dependOn(&greeting.step);
             run_step.dependOn(dev_tests);
         }
     }

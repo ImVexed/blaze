@@ -1,6 +1,6 @@
 # Native host
 
-Run `dev host` on an AC-powered Mac. This builds the
+Run `dev host` on an AC-powered Mac. The `host-fixture` build step supplies the same command shim and macro library that ship with Blaze. The test builds the
 supervisor and two private Rust libraries, runs the filtered tests with
 `BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
 worker. The supervised fixture skips without the temporary tree.
@@ -15,10 +15,14 @@ fresh private output directory. The supervisor spawns itself with a clean
 environment. The child confines itself before loading the library, including
 its initializers. Commands and arbitrary executables have no grant.
 
-`Image.program` marks an image that is an executable with `main` instead of a
-library. The worker applies the same rules, then replaces itself
-with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
-our shims, which only ask the driver, and what it compiled itself: see "Programs that a script starts". Memory,
+The trusted runtime selects one executable profile before launching a worker. A build script uses
+ordinary `Command::new` and file APIs. Its source cannot select the backend or grant access.
+`Program.script` with no tools denies child commands. With pinned tools it permits the shims
+and programs built below OUT_DIR. `Program.macro_library` opens one library and grants no commands.
+The workers reject combined profiles. The OS enforces the sandbox even when a shim answers locally.
+See "Programs that a script starts" for the command implementations.
+
+Memory,
 processes and processor time count the script with every process it started, and all of them end with it. The
 supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
@@ -90,12 +94,29 @@ run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is 
 
 ## What a script reads
 
-Its package, declared local build dependencies, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
+Its package, what the package declares of its workspace, local build dependencies, its dependencies' OUT_DIRs, and the package of each direct dependency whose `links` metadata it
 gets (`Image.published`): cxx-build links the headers that `DEP_CXXBRIDGE1_HEADER` names. That last grant is only for
 packages of the registry. `corpus.intact` holds the directory against the archive before the script starts, and refuses
 one with a file more, less or other than the checksum covers. The checksum is in `modules.run`.
 A link in OUT_DIR to anything else is refused with its name, before the first C command and each time their number
 doubles, not only after the whole build.
+
+A package declares more in its Cargo.toml, by names in the workspace's directory:
+
+    [package.metadata.blaze]
+    build-reads = ["docs", "Cargo.lock"]
+
+The script then finds them where they lie, such as `../../docs`. All of them are in the key of its run, so an edit in
+`docs` runs it again. A directory comes with all below it, hidden files too, so name the smallest one. Refused with a reason:
+the whole workspace, `..`, an absolute path, a hidden name such as `.git` or `.env`, a symlink, and what is not there. A package
+that you copied into the workspace, such as `vendor/x`, can declare too if it is a member: read its Cargo.toml first. The
+declaration of a package that is not of the caller's workspace has no effect: its script would need the word of the caller, and
+there is no way to give it yet.
+
+A script, a macro crate and what they use are *compiled* from more: files elsewhere in the workspace that their sources name, if
+their package is a member (`package/reach.zig` says which files those can be). `foreseen.zig` looks for them before the
+key is made, so they are named by their content too. It finds plain texts only. The compiler refuses any other with its place, since the
+key would not have it. A script may not read such a file while it runs: declare it for that.
 
 ## Programs that a script starts
 
@@ -154,7 +175,10 @@ The digest of Zig and its library is part of the tool set and of each script's i
 Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
 grants fails every compile without a message.
 
-`pkg-config` (`libraries.zig`) knows the libraries of the tool set, none so far, and never the machine's.
+`pkg-config` (`libraries.zig`) knows the libraries of the tool set, and never the machine's. For a glibc target those are
+the rows of `fast/system_libraries.zig`: the program names the file, and nothing of the library is on the machine that builds.
+There are no headers, so C that includes one fails with the header and its library by name. `PKG_CONFIG_ALLOW_CROSS` is set
+for another target, since the answer does not depend on the machine.
 A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name.
 If the script reads `DOCS_RS`, it first gets a second run with that variable, and `Cache.output` keeps what
 it says as an output for checking only: `Output.without` names the libraries, also in every script above.

@@ -109,6 +109,7 @@ comptime {
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/system_exports.zig");
+    _ = @import("fast/system_libraries.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("generated.zig");
@@ -199,6 +200,7 @@ comptime {
     _ = @import("project/live_effects.zig");
     _ = @import("project/live_session.zig");
     _ = @import("project/live_session_test.zig");
+    _ = @import("project/loaded.zig");
     _ = @import("project/merge.zig");
     _ = @import("project/merge_markdown.zig");
     _ = @import("project/merge_rust.zig");
@@ -217,6 +219,7 @@ comptime {
     _ = @import("project/shared.zig");
     _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
+    _ = @import("project/weak.zig");
     _ = @import("project/wrappers.zig");
     _ = @import("project_io_test.zig");
     _ = @import("rust/body/check/calls.zig");
@@ -369,6 +372,7 @@ comptime {
     _ = @import("rust/package/project.zig");
     _ = @import("rust/package/project_file.zig");
     _ = @import("rust/package/project_lock.zig");
+    _ = @import("rust/package/reach.zig");
     _ = @import("rust/package/references.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
