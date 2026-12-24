@@ -1300,7 +1300,7 @@ const Builder = struct {
                     s.cell = v.tail.unwrap();
                 }
                 const jumps = s.waits.items.len;
-                const legacy = s.h.longTemporaries(o);
+                const legacy = !v.binds_parameters and s.h.longTemporaries(o);
                 const waits = legacy and s.anyDrops(s.active.items[begin..]);
                 if (waits) try s.tails.append(s.a, tail);
                 if (!legacy) s.root = v.tail.unwrap();

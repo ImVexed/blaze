@@ -740,7 +740,7 @@ fn Analysis(comptime Q: type) type {
         /// outlives rigid `i`. The last row is `'static`.
         fn promises(s: *S) !void {
             const n = s.c.rigid.items.len;
-            if (n > 2048) return error.GapUniversalRegionCount;
+            if (n > 1 << 13) return error.GapUniversalRegionCount;
             s.promised = try .init(s.a, n);
             var index: IdMap(Node, usize) = .empty;
             try index.put(s.a, constrain.static, n);

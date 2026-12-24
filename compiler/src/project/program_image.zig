@@ -105,18 +105,18 @@ pub const Program = struct {
         const db = root.db;
         const lower = front.base.?;
         const own = db.crates.unkept[lower.crates.unkept.len..];
-        if (root.files.len != compared.files.count()) return error.NotSpliced;
+        if (root.files.len != compared.files.count()) return no(108);
         var texts: std.StringHashMapUnmanaged(S) = .empty;
         var witness: files.Witness = .{ .a = a, .io = reader.io };
         var again = reader;
         again.witness = &witness;
         for (root.files) |file| {
-            const row = compared.files.get(file.path) orelse return error.NotSpliced;
+            const row = compared.files.get(file.path) orelse return no(114);
             const is: ?files.Witness.Identity = if (row.kind == .missing) null else row.is;
             if (!compared.edited.contains(file.path) and std.meta.eql(is, file.is)) continue;
-            if (!row.kind.editable()) return error.NotSpliced;
+            if (!row.kind.editable()) return no(117);
             // Whoever checks it reads it again and says why it cannot be read.
-            const text = again.ofAny(a, file.path) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
+            const text = again.ofAny(a, file.path) catch |err| return if (err == error.OutOfMemory) err else no(119);
             try texts.put(a, file.path, text);
         }
         var scratch: Scratch = .init(backing);
@@ -151,10 +151,10 @@ pub const Program = struct {
                 const out = try splice.into(a, &scratch, crate, own, root.written, try plan.answering(a, built, unit), all.items);
                 found += all.items.len;
                 try edited.appendSlice(a, out.functions);
-                if (edited.items.len > most(root.base.bodies)) return error.NotSpliced;
+                if (edited.items.len > most(root.base.bodies)) return no(154);
                 for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
                 for (out.added) |d| {
-                    if (d.index >= db.room(d.crate)) return error.NotSpliced;
+                    if (d.index >= db.room(d.crate)) return no(157);
                     db.definitions[db.offsets[d.crate] + d.index] = d;
                 }
                 try added.appendSlice(a, out.added);
@@ -165,7 +165,7 @@ pub const Program = struct {
                 };
             }
         };
-        if (texts.count() != 0 and found == 0) return error.NotSpliced;
+        if (texts.count() != 0 and found == 0) return no(168);
         var methods: std.ArrayList(@import("../rust/items/index.zig").New) = .empty;
         var new: std.AutoHashMapUnmanaged(session.Def, void) = .empty;
         for (added.items) |d| try new.put(a, d, {});
@@ -173,7 +173,7 @@ pub const Program = struct {
             const row = db.crates.unkept[d.crate].row(d);
             if (row.kind == .assoc_fn and !new.contains(row.parent)) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
         }
-        const named = try db.index.extend(a, methods.items) orelse return error.NotSpliced;
+        const named = try db.index.extend(a, methods.items) orelse return no(176);
         const sought = try std.mem.concat(a, std.meta.Elem(@TypeOf(named)), &.{ named, try renewed(a, backing, db, gone.items, added.items) });
         // Nothing fails from here on but for memory.
         for (root.files) |file| if (!texts.contains(file.path)) {
@@ -192,8 +192,8 @@ pub const Program = struct {
         var q = db.worker(a, 0);
         q.query_scratch = backing;
         defer @import("../rust/body/mod.zig").stored.release(&q);
-        const keys = db.index.renew(&q, gone, added) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
-        return if (q.faults.items.len != 0) error.NotSpliced else keys orelse error.NotSpliced;
+        const keys = db.index.renew(&q, gone, added) catch |err| return if (err == error.OutOfMemory) err else no(195);
+        return if (q.faults.items.len != 0) error.NotSpliced else keys orelse no(196);
     }
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
@@ -905,4 +905,10 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
     // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes ten to
     // twenty times the instructions of a release, where it is 40,000, and the most beside other work.
     try t.expect(spent[2][0] -| spent[0][0] <= 180 * 1_000_000);
+}
+
+/// Says with `BLAZE_WHY` which rule refused an edit.
+fn no(line: u32) error{NotSpliced} {
+    if (@import("../fast/os_fast.zig").why()) std.debug.print("not spliced: program_image.zig:{d}\n", .{line});
+    return error.NotSpliced;
 }

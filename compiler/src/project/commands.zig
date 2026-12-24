@@ -404,7 +404,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
     const what: ?S = switch (how.from) {
-        .kept => "",
+        .kept => if (how.tests) "tests" else "",
         .built => |b| b.what,
         .fresh, .verdicts => null,
     };
@@ -628,7 +628,7 @@ fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: 
     const rows = requested orelse &local;
     const lease = try acquire(io);
     defer lease.release();
-    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = o.from, .depth = .flow, .rust_version = o.rust_version }) catch |err| {
+    const l = load(a, io, testLibrary(), dir, target, lease.pool, w, .{ .rows = rows, .from = o.from, .tests = o.tests, .depth = .flow, .rust_version = o.rust_version }) catch |err| {
         if (err == error.Unchanged) return 0;
         return loadFailure(a, w, rows, "checked", dir, err);
     };
@@ -979,10 +979,11 @@ fn expectsValue(args: []const S, i: usize) bool {
     return i != 0 and std.mem.eql(u8, args[i - 1], "--opt");
 }
 
-pub const CheckOptions = struct { dir: S, from: From, stays: bool = false, rust_version: ?[3]u16 = null };
+pub const CheckOptions = struct { dir: S, from: From, tests: bool = false, stays: bool = false, rust_version: ?[3]u16 = null };
 
 pub fn checkOptions(args: []const S) ?CheckOptions {
     var fresh = false;
+    var tests = false;
     var selected: ?S = null;
     var release: ?[3]u16 = null;
     var words: Words = .{ .args = args };
@@ -990,6 +991,9 @@ pub fn checkOptions(args: []const S) ?CheckOptions {
         if (std.mem.eql(u8, arg, "--fresh")) {
             if (fresh) return null;
             fresh = true;
+        } else if (std.mem.eql(u8, arg, "--tests")) {
+            if (tests) return null;
+            tests = true;
         } else if (std.mem.eql(u8, arg, "--rust-version")) {
             if (release != null) return null;
             release = @import("../rust/names/cfg.zig").version(words.next() orelse return null) orelse return null;
@@ -998,7 +1002,7 @@ pub fn checkOptions(args: []const S) ?CheckOptions {
             selected = arg;
         }
     }
-    return .{ .dir = selected orelse ".", .from = if (fresh) .fresh else .kept, .rust_version = release };
+    return .{ .dir = selected orelse ".", .from = if (fresh) .fresh else .kept, .tests = tests, .rust_version = release };
 }
 
 test "rust.check rust-version accepts a single explicit release" {

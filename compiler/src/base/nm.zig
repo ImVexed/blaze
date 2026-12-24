@@ -1,7 +1,8 @@
-//! `nm` of a Mach-O object of 64 bits, the only kind that the C compiler here writes for the host.
+//! `nm` of an object of 64 bits, Mach-O or ELF, as the C compiler here writes them for the host.
 const std = @import("std");
 const tool = @import("tool.zig");
 const macho = std.macho;
+const elf = std.elf;
 const S = tool.S;
 
 const Symbol = struct { name: S, value: u64, kind: u8, defined: bool };
@@ -77,8 +78,9 @@ fn at(comptime T: type, t: *tool.Tool, file: S, text: S, i: usize) tool.Error!T 
 }
 
 fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Symbol {
+    if (std.mem.startsWith(u8, text, elf.MAGIC)) return readElf(t, file, text, all, outer);
     const head = if (text.len < 4) return t.unsupported("the file {s}, which is no object", .{file}) else try at(macho.mach_header_64, t, file, text, 0);
-    if (head.magic != macho.MH_MAGIC_64) return t.unsupported("the file {s}, which is no Mach-O object of 64 bits", .{file});
+    if (head.magic != macho.MH_MAGIC_64) return t.unsupported("the file {s}, which is neither a Mach-O nor an ELF object of 64 bits", .{file});
     var sections: std.ArrayList([2]S) = .empty;
     var out: std.ArrayList(Symbol) = .empty;
     var i: usize = @sizeOf(macho.mach_header_64);
@@ -126,5 +128,38 @@ fn read(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Sy
         if (!external and defined) letter = std.ascii.toLower(letter);
         try out.append(t.a, .{ .name = name, .value = s.n_value, .kind = letter, .defined = defined });
     }
+    return out.items;
+}
+
+fn readElf(t: *tool.Tool, file: S, text: S, all: bool, outer: bool) tool.Error![]Symbol {
+    const head = try at(elf.Elf64_Ehdr, t, file, text, 0);
+    if (head.e_ident[elf.EI.CLASS] != elf.ELFCLASS64 or head.e_ident[elf.EI.DATA] != elf.ELFDATA2LSB) return t.unsupported("the file {s}, which is no little-endian ELF object of 64 bits", .{file});
+    var out: std.ArrayList(Symbol) = .empty;
+    const sections = try t.a.alloc(elf.Elf64_Shdr, head.e_shnum);
+    for (sections, 0..) |*x, n| x.* = try at(elf.Elf64_Shdr, t, file, text, @as(usize, @intCast(head.e_shoff)) + n * @sizeOf(elf.Elf64_Shdr));
+    if (sections.len != 0 and head.e_shstrndx >= sections.len) return t.unsupported("the object {s}, which names no section", .{file});
+    for (sections) |table| if (table.sh_type == elf.SHT_SYMTAB) {
+        if (table.sh_link >= sections.len) return t.unsupported("the object {s}, which names no section", .{file});
+        // The first symbol stands for none.
+        for (1..@max(1, table.sh_size / @sizeOf(elf.Elf64_Sym))) |n| {
+            const s = try at(elf.Elf64_Sym, t, file, text, @as(usize, @intCast(table.sh_offset)) + n * @sizeOf(elf.Elf64_Sym));
+            const kind = s.st_info & 0xf;
+            const bind = s.st_info >> 4;
+            if (!all and (kind == elf.STT_FILE or kind == elf.STT_SECTION)) continue;
+            if (outer and bind == elf.STB_LOCAL) continue;
+            const common = s.st_shndx == elf.SHN_COMMON;
+            const defined = s.st_shndx != elf.SHN_UNDEF;
+            const weak = bind == elf.STB_WEAK;
+            const in: ?elf.Elf64_Shdr = if (!defined or common or s.st_shndx == elf.SHN_ABS) null else if (s.st_shndx < sections.len) sections[s.st_shndx] else return t.unsupported("the object {s}, which names no section", .{file});
+            const letter: u8 = if (common) 'C' else if (!defined) (if (weak) @as(u8, if (kind == elf.STT_OBJECT) 'v' else 'w') else 'U') else if (weak) @as(u8, if (kind == elf.STT_OBJECT) 'V' else 'W') else blk: {
+                const where = in orelse break :blk if (bind == elf.STB_LOCAL) 'a' else 'A';
+                const big: u8 = if (where.sh_flags & elf.SHF_ALLOC == 0) (if (std.mem.startsWith(u8, std.mem.sliceTo(text[@min(text.len, @as(usize, @intCast(sections[head.e_shstrndx].sh_offset + where.sh_name)))..], 0), ".debug")) @as(u8, 'N') else 'n') else if (where.sh_flags & elf.SHF_EXECINSTR != 0) 'T' else if (where.sh_type == elf.SHT_NOBITS) 'B' else if (where.sh_flags & elf.SHF_WRITE != 0) 'D' else 'R';
+                break :blk if (bind == elf.STB_LOCAL and big != 'N') std.ascii.toLower(big) else big;
+            };
+            const name = if (kind == elf.STT_SECTION) sections[head.e_shstrndx].sh_offset + (in orelse continue).sh_name else sections[table.sh_link].sh_offset + s.st_name;
+            if (name > text.len) return t.unsupported("the object {s}, which ends too early", .{file});
+            try out.append(t.a, .{ .name = std.mem.sliceTo(text[@intCast(name)..], 0), .value = if (common) s.st_size else s.st_value, .kind = letter, .defined = defined });
+        }
+    };
     return out.items;
 }

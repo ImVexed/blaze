@@ -347,7 +347,9 @@ pub const Broker = struct {
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
         var args: std.ArrayList(S) = .empty;
-        try args.appendSlice(a, &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
+        try args.appendSlice(a, &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out });
+        if (@import("../../fast/os_fast.zig").insideSandbox()) try args.append(a, "+container");
+        try args.appendSlice(a, &.{ "+tool", store, cwd, lib });
         try args.appendSlice(a, b.o.reads);
         try args.appendSlice(a, more);
         for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "ZIG_LIB_DIR" }, [_]S{ store, store, store, lib }) |name, value| {

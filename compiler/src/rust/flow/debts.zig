@@ -58,6 +58,29 @@ pub fn Debts(comptime Q: type) type {
             return s.valued.?.contains(value);
         }
 
+        pub fn print(s: *S, debt: Debt) void {
+            var buffer: [8192]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buffer);
+            const show = @import("../types/show.zig");
+            show.path(&w, s.q, s.owner) catch {};
+            w.print("  owes {t} def ", .{debt.need}) catch {};
+            if (debt.def != ids.Def.none) show.path(&w, s.q, debt.def) catch {};
+            switch (debt.need) {
+                .goal => |g| {
+                    w.writeAll(" goal ") catch {};
+                    show.write(&w, s.ts, s.q, g) catch {};
+                },
+                .predicate => |i| w.print(" predicate {d}", .{i}) catch {},
+                else => {},
+            }
+            w.writeAll(" args ") catch {};
+            for (s.ts.items(debt.args)) |arg| {
+                show.write(&w, s.ts, s.q, arg.term()) catch {};
+                w.writeAll(", ") catch {};
+            }
+            std.debug.print("DEBT {s}\n", .{w.buffered()});
+        }
+
         fn normalize(s: *S, table: *types.infer.Table, debt: Debt) !?Debt {
             if (s.env == null) {
                 var ignored: facts.Facts = .{};

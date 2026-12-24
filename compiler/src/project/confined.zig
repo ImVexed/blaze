@@ -835,15 +835,16 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
 /// The program, and who answers what its filter asks.
 const Started = struct {
     pid: linux.pid_t,
-    beside: answers.Beside,
+    /// Null where the container around this process is the sandbox.
+    beside: ?answers.Beside,
 
     fn wait(s: Started) !u8 {
-        defer s.beside.end();
+        defer if (s.beside) |beside| beside.end();
         return waitLinux(s.pid);
     }
 
     fn waitUntil(s: Started, io: Io, d: *Deadline) !u8 {
-        defer s.beside.end();
+        defer if (s.beside) |beside| beside.end();
         return d.wait(io, s.pid);
     }
 };
@@ -896,6 +897,7 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     const whole = try filter(a, unknown, .{ .net = may.net, .audio = may.audio }, starts);
     const asks = try rules.asking(a, whole);
     const program = try rules.refusing(a, whole);
+    const outside = @import("../fast/os_fast.zig").insideSandbox();
     // The child allocates nothing.
     const environ = try env.createPosixBlock(a, .{});
 
@@ -920,7 +922,7 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
             const most: linux.rlimit = .{ .cur = d.cpu_s, .max = @as(u64, d.cpu_s) + 1 };
             if (linux.errno(linux.setrlimit(.CPU, &most)) != .SUCCESS) linux.exit_group(127);
         }
-        become(report[1], hand[1], input, if (may.output) |file| file.handle else -1, if (may.errors) |file| file.handle else -1, at, grants.items, starts == .scoped or starts == .host, asks, program, unknown, argv, environ.slice.ptr);
+        become(report[1], hand[1], input, if (may.output) |file| file.handle else -1, if (may.errors) |file| file.handle else -1, at, grants.items, !outside, starts == .scoped or starts == .host, asks, program, unknown, argv, environ.slice.ptr);
     }
     _ = linux.close(report[1]);
     _ = linux.close(hand[1]);
@@ -943,6 +945,7 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
         try Io.File.stderr().writeStreamingAll(io, text);
         return error.ConfinementFailed;
     }
+    if (outside) return .{ .pid = pid, .beside = null };
     // It runs, and at most waits for an answer.
     const beside = answers.Beside.receive(grants.items, hand[0]) catch |err| {
         _ = linux.kill(pid, .KILL);
@@ -1062,7 +1065,7 @@ fn waitLinux(pid: linux.pid_t) !u8 {
 }
 
 /// Only system calls: no other thread of the compiler lives here, and one may have held a lock.
-fn become(report: linux.fd_t, hand: linux.fd_t, input: c_int, output: c_int, errors: c_int, home: ?[*:0]const u8, grants: []const Grant, scoped: bool, asks: []const Filter, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
+fn become(report: linux.fd_t, hand: linux.fd_t, input: c_int, output: c_int, errors: c_int, home: ?[*:0]const u8, grants: []const Grant, confines: bool, scoped: bool, asks: []const Filter, program: []Filter, unknown: u32, argv: [*:null]const ?[*:0]const u8, environ: [*:null]const ?[*:0]const u8) noreturn {
     const Report = struct {
         to: linux.fd_t,
         fn check(r: @This(), step: Step, result: usize) usize {
@@ -1078,12 +1081,16 @@ fn become(report: linux.fd_t, hand: linux.fd_t, input: c_int, output: c_int, err
     if (errors >= 0 and errors != 2) _ = r.check(.start, linux.dup3(errors, 2, 0));
     if (input >= 0) _ = r.check(.start, linux.dup3(input, 0, 0));
     if (home) |p| _ = r.check(.path, linux.chdir(p));
-    switch (rules.landlock(grants, scoped)) {
+    if (confines) switch (rules.landlock(grants, scoped)) {
         .done => {},
         .failed => |f| _ = r.check(f.step, f.result),
-    }
+    };
     // What the compiler has open is not the program's.
     _ = r.check(.filter, linux.close_range(3, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = true }));
+    if (!confines) {
+        _ = r.check(.start, linux.execve(argv[0].?, argv, environ));
+        unreachable;
+    }
     const pid: u32 = @intCast(linux.getpid());
     for (program) |*f| {
         if (f.code == Filter.equal and f.value == unknown) f.value = pid;

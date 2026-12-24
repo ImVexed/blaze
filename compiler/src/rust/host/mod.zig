@@ -185,6 +185,7 @@ pub const Runner = struct {
             try args.append(a, path);
             if (i == 0) try args.append(a, try limits.text(a));
         }
+        if (@import("../../fast/os_fast.zig").insideSandbox()) try args.append(a, "+container");
         var broker: ?tool_broker.Broker = null;
         defer if (broker) |*b| b.deinit();
         if (self.program) |program| {

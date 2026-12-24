@@ -45,19 +45,19 @@ pub const Splice = struct {
 
     /// The definition that this one of the new body is, or null for `Crate.add` to make one.
     pub fn next(s: *Splice, c: *Crate, r: defs.Row, m: Attrs) !?Def {
-        for (m.places) |at| if (!plain(c, at)) return error.NotSpliced;
+        for (m.places) |at| if (!plain(c, at)) return no(48);
         const inside = r.parent.index >= s.fresh;
         switch (r.kind) {
             .closure, .anon_const, .opaque_type, .param_impl => {},
             // A block with items has no name.
-            .module => return if (inside or r.name == .empty) null else error.NotSpliced,
-            .use, .static, .const_, .macro => return if (inside) null else error.NotSpliced,
-            .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .assoc_type, .assoc_const => return if (inside) null else error.NotSpliced,
+            .module => return if (inside or r.name == .empty) null else no(53),
+            .use, .static, .const_, .macro => return if (inside) null else no(54),
+            .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .assoc_type, .assoc_const => return if (inside) null else no(55),
             // Of two impls the later one is at fault, and a new function has no place among the others.
-            .impl => return if (inside and !s.whole) null else error.NotSpliced,
-            .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => return if (s.whole or inside) null else error.NotSpliced,
+            .impl => return if (inside and !s.whole) null else no(57),
+            .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => return if (s.whole or inside) null else no(58),
             // The crate has lists of these, or names them outside.
-            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
+            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return no(60),
         }
         // A row that is taken keeps the attributes that it had. Those behind a new one are new too, for the order.
         if (m.places.len != 0) {
@@ -158,9 +158,9 @@ const Slot = struct {
 
     /// What the place knows of `macro_rules!`: the same as the item after it, or as the end of all of them.
     fn site(s: Slot, c: *const Crate, b: ids.Buffer) !Crate.Snapshot {
-        if (s.after == .none) return c.ends.get(s.parent) orelse error.NotSpliced;
+        if (s.after == .none) return c.ends.get(s.parent) orelse no(161);
         const p: Place = .{ .buffer = b, .node = s.after };
-        return if (c.owners.get(p)) |d| c.sites.items[own(c, d).index] else c.stops.get(p) orelse error.NotSpliced;
+        return if (c.owners.get(p)) |d| c.sites.items[own(c, d).index] else c.stops.get(p) orelse no(163);
     }
 };
 /// The item that stands where `d` does. The future of an `async fn` stands at the same place.
@@ -280,8 +280,7 @@ pub const File = struct { buffer: ids.Buffer, src: Str };
 /// `program` are its crates, `written` is what stood in them, `macros` answers the calls of procedural macros, and `keep`
 /// lives as long as they are used.
 pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate, written: Written, macros: ?@import("proc.zig").Expander, changed: []const File) !Out {
-    // Where a macro remembers calls, those behind an edited one can get another answer.
-    if (c.lost or c.remembered) return error.NotSpliced;
+    if (c.lost) return no(284);
     const top = scratch.mark();
     defer scratch.rewind(top);
     const a = scratch.allocator();
@@ -289,24 +288,26 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     const works = try a.alloc(Work, changed.len);
     var names: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
     for (changed, works) |file, *w| {
-        const text = c.texts.getPtr(file.buffer) orelse return error.NotSpliced;
-        if (text.fixed) return error.NotSpliced;
+        const text = c.texts.getPtr(file.buffer) orelse return no(292);
+        if (text.fixed) return no(293);
         const old = c.view(file.buffer);
         const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, .unspelled);
-        const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
+        const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err| return if (err == error.OutOfMemory) err else no(296);
         var now: std.ArrayList(Body) = .empty;
         const all = try bodies(a, c, file.buffer);
         const list = try outer(a, all);
         const now_text: Text = try .of(keep, text.file, file.src);
         const edits = try renumbered(a, c, file.buffer, new, now_text, list, try compare(a, old, new, file.src, list, all, try slots(a, c, file.buffer), &now));
-        if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return error.NotSpliced;
+        if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return no(302);
         for (edits) |x| if (x.new == null and x.of.def == Def.none) {
             const again = try @import("../syntax/parse.zig").parseFull(a, &new.tokens);
-            if (again.tree.faults().len != 0) return error.NotSpliced;
+            if (again.tree.faults().len != 0) return no(305);
             break;
         };
+        // Where a macro remembers calls, those behind an edited one can get another answer.
+        for (edits) |x| if (x.new == null) for (c.remembers.items) |call| if (call.buffer == file.buffer and x.of.open <= call.token and call.token <= x.of.close) return no(300);
         for (edits) |x| if (x.new) |f| {
-            if (written.has(f.name)) return error.NotSpliced;
+            if (written.has(f.name)) return no(309);
             try names.put(a, f.name, {});
         };
         w.* = .{ .new = new, .edits = edits, .text = now_text };
@@ -335,7 +336,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         c.files = undefined;
         c.splice = null;
     }
-    const before = .{ .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };
+    const before = .{ .remembers = c.remembers.items.len, .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };
     const fresh = c.rows.len;
     const read_before: gates.From = try .now(a, c);
     var functions: std.ArrayList(Def) = .empty;
@@ -361,7 +362,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     // An import in a crate above that takes all of a module takes a new one too, and that crate is done.
     if (names.count() != 0) for (program) |other| other.invalidateFound();
     var it = names.keyIterator();
-    while (it.next()) |name| for (program) |other| if (other != c and other.table.takes(&c.table, .values, name.*)) return error.NotSpliced;
+    while (it.next()) |name| for (program) |other| if (other != c and other.table.takes(&c.table, .values, name.*)) return no(364);
     for (functions.items) |d| {
         var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = &added, .whole = true, .fresh = fresh };
         c.splice = &s;
@@ -382,7 +383,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     try c.endImports();
     var named = c.table.named.keyIterator();
     // The impls of a crate count once a path names it. One with procedural macros gives nothing but those.
-    while (named.next()) |root| if (!c.loads(root.owner()) and !c.home(root.*).procedural) return error.NotSpliced;
+    while (named.next()) |root| if (!c.loads(root.owner()) and !c.home(root.*).procedural) return no(385);
     for (added.items) |d| if (c.row(d).kind == .module) try c.scoped(d);
     try nested.appendSlice(keep, added.items);
     if (added.items.len != 0 or gone.items.len != 0) try relink(keep, a, c, added.items, gone.items);
@@ -393,9 +394,9 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     if (c.options.libraries.len != 0) try gates.checkFrom(a, c, read_before);
     // A name that is nowhere is a fault as in a new crate. What leaves the crate open says so there.
     const faults = c.issues.items[before.faults..];
-    for (faults) |f| if (f.code.state() != .wrong) return error.NotSpliced;
-    if (c.raw.items.len != 0 or c.lost or c.remembered or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
-        return error.NotSpliced;
+    for (faults) |f| if (f.code.state() != .wrong) return no(396);
+    if (c.raw.items.len != 0 or c.lost or c.remembers.items.len != before.remembers or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
+        return no(398);
     return .{ .functions = functions.items, .nested = nested.items, .added = added.items, .gone = gone.items, .around = around.items };
 }
 /// Which names stand somewhere in the crates of a program, also in what a macro gave, by their number.
@@ -417,7 +418,7 @@ pub const Written = struct {
     }
 };
 fn unread(_: A, _: Str) anyerror!Str {
-    return error.NotSpliced;
+    return no(420);
 }
 
 /// Walks both files at once, over the bodies too. `now` gets those of the new file, and the new functions.
@@ -436,13 +437,13 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, all: 
             slot += 1;
             last = .{ .j = j, .next = next, .out = out.items.len, .now = now.items.len };
         }
-        if (j >= new.tokens.tags.len) return error.NotSpliced;
+        if (j >= new.tokens.tags.len) return no(439);
         const opens = next < list.len and list[next].open == i;
         // What the bracket of a body touches is in the body, and an item does not touch the next one.
         const loose = opens or (slot < places.len and places[slot].at == i + 1);
         if (!if (loose) try alike(old, new, src, i, j) else try same(old, new, src, i, j)) {
-            if (slot == 0) return error.NotSpliced;
-            const f = function(new, last.j) orelse return error.NotSpliced;
+            if (slot == 0) return no(444);
+            const f = function(new, last.j) orelse return no(445);
             const at = places[slot - 1];
             out.shrinkRetainingCapacity(last.out);
             now.shrinkRetainingCapacity(last.now);
@@ -471,7 +472,7 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, all: 
         i += 1;
         j += 1;
     }
-    if (j != new.tokens.tags.len) return error.NotSpliced;
+    if (j != new.tokens.tags.len) return no(474);
     return out.items;
 }
 
@@ -526,7 +527,7 @@ fn renumbered(a: A, c: *const Crate, b: ids.Buffer, new: tt.View, text: Text, li
         }) continue;
         const of = for (list) |f| {
             if (f.open < x.token and x.token < f.close) break f;
-        } else return error.NotSpliced;
+        } else return no(529);
         if ((try seen.getOrPut(a, of.open)).found_existing) continue;
         const from = j + of.open - i;
         try out.append(a, .{ .of = of, .from = from, .to = new.mate(from) });
@@ -635,15 +636,15 @@ fn parse(keep: A, a: A, c: *Crate, file: File, start: u32, end: u32, comptime wh
     const node = (switch (what) {
         .body => @import("../syntax/stmts.zig").block(&state, .plain, .none),
         .function => read(&state),
-    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.NotSpliced;
-    if (state.pos != end + 1 or state.tree.faults().len != 0) return error.NotSpliced;
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else no(638);
+    if (state.pos != end + 1 or state.tree.faults().len != 0) return no(639);
     buffer.tree = state.tree;
     for (first..buffer.tree.len()) |i| {
         const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
         if (buffer.tree.tag(n) != .attr) continue;
         // It would add nodes while somebody holds the tree.
         const path = buffer.tree.as(.path, buffer.tree.as(.attr, n).path);
-        if (path.segments.len == 1 and buffer.tokens.text.at(@backingInt(buffer.tree.token(buffer.tree.list(path.segments)[0]))) == known("cfg_attr")) return error.NotSpliced;
+        if (path.segments.len == 1 and buffer.tokens.text.at(@backingInt(buffer.tree.token(buffer.tree.list(path.segments)[0]))) == known("cfg_attr")) return no(646);
     }
     try @import("files.zig").spell(a, &buffer.tree, &buffer.tokens, c.symbols, file.src, start, first);
     return node;
@@ -656,7 +657,7 @@ fn read(p: *@import("../syntax/parse.zig").Parser) !tree.Index {
 fn add(keep: A, a: A, c: *Crate, file: File, slot: Slot, start: u32, end: u32, added: *std.ArrayList(Def)) !Def {
     c.current = try slot.site(c, file.buffer);
     const node = try parse(keep, a, c, file, start, end, .function);
-    if (c.ast(file.buffer).tag(node) != .item_fn) return error.NotSpliced;
+    if (c.ast(file.buffer).tag(node) != .item_fn) return no(659);
     var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = added, .whole = true, .fresh = c.rows.len };
     c.splice = &s;
     defer c.splice = null;
@@ -731,8 +732,14 @@ fn within(a: A, c: *const Crate, d: Def, inside: bool, out: *std.ArrayList(Def))
             .param_type, .param_const, .param_lifetime => if (inside) try out.append(a, x),
             .module, .use, .static, .const_, .fn_, .macro => try out.append(a, x),
             .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .assoc_fn, .assoc_const => try out.append(a, x),
-            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
+            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return no(734),
         }
         try within(a, c, x, inside or row.kind == .module, out);
     }
+}
+
+/// Says with `BLAZE_WHY` which rule refused an edit.
+fn no(line: u32) error{NotSpliced} {
+    if (@import("../../fast/os_fast.zig").why()) std.debug.print("not spliced: splice.zig:{d}\n", .{line});
+    return error.NotSpliced;
 }
