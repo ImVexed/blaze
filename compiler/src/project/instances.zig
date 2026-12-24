@@ -25,6 +25,8 @@ pub const Shelf = struct {
     shared: Kept.Shared = .{},
 
     const slots = 1 << 8;
+    /// The instances of a test program with a million functions take 1.4 GB. A larger file is made anew each time.
+    const most = 1 << 32;
 
     pub const Place = struct { shelf: *Shelf, path: []const u8, kept: *Kept };
 
@@ -51,8 +53,8 @@ pub const Shelf = struct {
         h.final(&key);
         const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/instances-1/{x:0>2}", .{ s.home, name[0] });
         comptime std.debug.assert(slots == 1 << 8);
-        const bytes: []align(16) const u8 = Io.Dir.cwd().readFileAllocOptions(s.io, path, a, .limited(1 << 30), .@"16", null) catch |err| switch (err) {
-            error.FileNotFound => &.{},
+        const bytes: []align(16) const u8 = Io.Dir.cwd().readFileAllocOptions(s.io, path, a, .limited(most), .@"16", null) catch |err| switch (err) {
+            error.FileNotFound, error.StreamTooLong => &.{},
             else => return err,
         };
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
@@ -70,6 +72,9 @@ pub const Shelf = struct {
         s.past.?.lanes = try p.kept.finish(a);
         if (!whole) return;
         const parts = try p.kept.save(a) orelse return;
+        var size: u64 = 0;
+        for (parts) |part| size += part.len;
+        if (size >= most) return;
         try publication.write(s.io, Io.Dir.cwd(), p.path, parts, .{ .kind = .private, .make_path = true });
     }
 };
