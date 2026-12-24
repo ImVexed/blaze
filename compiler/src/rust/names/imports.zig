@@ -220,6 +220,8 @@ pub const Table = struct {
     sorts: Map(Def, Sort) = .empty,
     dependencies: Map(ids.Crate, *const Table) = .empty,
     faults: List(defs.Fault) = .empty,
+    /// Definitions whose name another one in the same scope has.
+    twice: List(struct { def: Def, name: Symbol }) = .empty,
     modules: Map(Def, Module) = .empty,
     externs: Map(Symbol, Def) = .empty,
     /// The roots among them that a path began at, until `settle`.
@@ -338,7 +340,7 @@ pub const Table = struct {
         if (t.settled != null and !t.modules.get(scope).?.late) return t.late(key, .{ .def = def, .vis = vis });
         // Also when it is the same one: `extern crate std;` twice.
         if (t.slots.get(key)) |slot| if (t.candidate(slot, none) != null)
-            return t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
+            return t.twice.append(t.a, .{ .def = def, .name = name });
         try t.offer(key, none, .{ .def = def, .vis = vis });
     }
 
@@ -805,6 +807,7 @@ pub const Table = struct {
         t.candidates = .empty;
         t.events = .empty;
         t.faults = .empty;
+        t.twice = .empty;
         t.a = undefined;
     }
 

@@ -631,6 +631,8 @@ pub fn checkTarget(io: Io, dir: S, target: Target, from: From, tests: bool, w: *
         if (l.program) |p| {
             try w.flush();
             var front = l.package.front;
+            const keeping = now();
+            defer if (timing()) std.debug.print("us keep the program {d}\n", .{(now() - keeping) / 1000});
             p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
         }
     }

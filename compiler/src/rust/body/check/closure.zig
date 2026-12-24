@@ -269,7 +269,8 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         }
         if (s.patterns.get(last)) |pats| {
             if (!changes.borrows.contains(last)) {
-                if (pats.len == 0) try places.record(c, id, out, .shared, x.by_move);
+                // `let _ = *x` still calls the `deref` of `x`.
+                if (pats.len == 0 or called) try places.record(c, id, out, .shared, x.by_move);
                 for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
                 continue;
             }

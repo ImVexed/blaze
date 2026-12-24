@@ -149,6 +149,9 @@ pub const Case = struct { path: []const u8, how: []const u8, ignored: bool };
 /// The other two: what a header says beyond its words, which blaze-2027 always has.
 const meanings = [_][]const u8{ "staged_api", "generic_const_exprs", "blaze_implied_bounds", "blaze_anon_params" };
 
+/// `macros` names the macro crate as the host does. The call stands at `token` of a file.
+pub const Remembered = struct { macros: [32]u8, buffer: ids.Buffer, token: u32 };
+
 pub const Crate = struct {
     pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
     /// Other crates point to it.
@@ -216,8 +219,8 @@ pub const Crate = struct {
     foreign: List(?*const Crate) = .empty,
     /// Which of `foreign` a program of this crate holds: not what a crate of procedural macros uses to run.
     loaded: List(bool) = .empty,
-    /// A call in it changed what the macros of a crate remember, so the answer of each call can follow from those before it.
-    remembered: bool = false,
+    /// The calls in it that changed what the macros of a crate remember, so the answer of each later one can follow from them.
+    remembers: List(Remembered) = .empty,
     /// It has procedural macros, so a crate that uses it gets nothing else of it.
     procedural: bool = false,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
@@ -1142,6 +1145,13 @@ pub const Crate = struct {
         try c.table.finish();
         for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
         try c.issues.appendSlice(c.a, c.table.faults.items);
+        // An `extern crate` gives a name to what stands in another crate.
+        for (c.table.twice.items) |x| {
+            const name = c.symbols.get(x.name);
+            if (x.def.owner() == c.options.id and c.row(x.def).place.node != .none) {
+                try c.fault(c.row(x.def).place, .duplicate, name);
+            } else try c.issues.append(c.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = name });
+        }
     }
 };
 

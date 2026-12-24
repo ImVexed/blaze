@@ -288,6 +288,8 @@ const Run = struct {
 
     fn prepare(r: *Run, call: *const proc.Call, at: usize) !Work {
         const home = try r.caller.home(r.a, r.c, call.macro);
+        // The calls that it remembers are in the crate as it was read, and nobody makes them again for an edited body.
+        if (r.c.splice != null) for (r.c.remembers.items) |x| if (std.mem.eql(u8, &x.macros, &home.id)) return error.MacroRemembersCalls;
         const index = for (home.list, 0..) |m, i| {
             if (m.def == call.macro) break i;
         } else return error.UnknownMacro;
@@ -481,7 +483,9 @@ const Run = struct {
             if (!try r.settle(w, one.answer) or !one.changed) continue;
             try memory.earlier.append(r.c.a, try kept(r.c.a, request(w)));
             memory.chain = Memory.add(memory.chain, w.key(memory.chain));
-            r.c.remembered = true;
+            const at = r.calls[w.call].at;
+            const spot = r.c.whence(at.buffer, @backingInt(r.c.ast(at.buffer).token(at.node))) catch |err| return if (err == error.OutOfMemory) err else error.MacroCallWithoutPlace;
+            try r.c.remembers.append(r.c.a, .{ .macros = w.home.id, .buffer = spot.buffer, .token = spot.token });
         }
     }
 
