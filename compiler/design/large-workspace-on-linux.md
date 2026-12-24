@@ -24,7 +24,7 @@ State on 23 December 2026 of the branch `lead/v1-linux`. It started at 77079f5dc
 | Native code above 64 MiB is kept | It was dropped without a word, so each build of a large program generated all of its code again. |
 | Instances above 1 GiB are read | They were written and then refused with StreamTooLong, so the second build of the large test crate failed. |
 
-The last three were made after the measurements below and are not in them. They compile, and the tests of the topics `any number of calls`, `native pack`, `instances` and `splice` pass, but none of the three has been tried on the workspace. The whole test suite was not run on this branch.
+The last three were made after the measurements below and are not in them. They compile, and the tests of the topics `any number of calls`, `native pack`, `instances` and `splice` pass, and a small program with a static behind 140 calls now builds and runs, but none of the three has been tried on the workspace. The whole test suite was not run on this branch.
 
 ## What fails
 
@@ -50,7 +50,7 @@ A `fast` build of commit 6b4f35bbb6 on an x86-64 server (Broadwell) with much ot
 
 Two causes make up most of the 137 s of an unchanged test:
 
-1. `mono/footprint.zig` walks the calls of all 426 tests, although one is selected. That takes 71 s of wall time.
+1. `mono/footprint.zig` walks the calls of all 426 tests, although one is selected. That takes 71 s of wall time. A small library shows the same: with 1, 100 and 400 tests that reach 3,000 functions, one selected test spends 0.08, 0.7 and 3.3 s there.
 2. The native code of 351,419 functions is generated again, because it was not kept above 64 MiB. That takes 10 to 32 s.
 
 A check after an edit takes 0.6 s when the kept image of the program fits. The first edit after the program was read anew costs 37 s: 13 s of it write that image and about 15 s read the package.
