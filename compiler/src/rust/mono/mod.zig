@@ -417,7 +417,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "binding", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -480,6 +480,8 @@ pub const Queue = struct {
     unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
+    /// How many statics are being given their value, each for the one before it.
+    binding: u32 = 0,
     /// Of the question that `constant` answers now.
     bounds: ?T = null,
     /// The instances that constants call, and what the evaluator knows about them. The same few functions serve
@@ -925,7 +927,10 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
-        if (depth >= 128) return error.ConstantDepth;
+        // Statics inside statics. `depth` counts the calls on the way here too, and a program may have any number of those.
+        if (self.binding >= 128) return error.ConstantDepth;
+        self.binding += 1;
+        defer self.binding -= 1;
         const source = self.q.fact(d, .shell);
         if (source.metadata.items[d.index].link_section) |s| {
             if (thread) return error.GapLinkSection;
