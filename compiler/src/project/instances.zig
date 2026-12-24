@@ -25,7 +25,7 @@ pub const Shelf = struct {
     shared: Kept.Shared = .{},
 
     const slots = 1 << 8;
-    /// The instances of a test program with a million functions take 1.4 GB. A larger file is made anew each time.
+    /// A larger file is made anew each time.
     const most = 1 << 32;
 
     pub const Place = struct { shelf: *Shelf, path: []const u8, kept: *Kept };
