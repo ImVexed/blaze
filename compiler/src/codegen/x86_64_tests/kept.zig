@@ -531,6 +531,41 @@ test "x86 an edit is seen through a function that only passes its call on" {
     }
 }
 
+test "x86 a build knows a caller by what a function without code of its own has in it now" {
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixed = Source.fixed;
+    const first: Function = .{ .body = .calls, .n = 0, .to = @splat(fixed), .hint = false, .cold = false, .names = .{} };
+    // Only the last two are not named from elsewhere.
+    var functions: [fixed + 2]Function = @splat(first);
+    functions[fixed] = .{ .body = .passes, .n = 0, .to = @splat(fixed + 1), .hint = true, .cold = false, .names = .{} };
+    functions[fixed + 1] = .{ .body = .same, .n = 7, .to = @splat(0), .hint = true, .cold = false, .names = .{} };
+    const trial: Trial = .{ .home = try dir.dir.realPathFileAlloc(t.io, ".", a), .target = .x86_64_linux };
+    var rows: Rows = .{};
+    defer rows.known.deinit(t.allocator);
+    for ([_]Body{ .same, .sum }) |body| {
+        functions[fixed + 1].body = body;
+        const source: Source = try .of(a, &functions, .linux);
+        const m = try source.module(a);
+        var now = try trial.options(a, &source, &rows);
+        if (body == .same) {
+            var hits: usize = 0;
+            _ = try native.build(a, t.io, trial.home, trial.target, &m, &hits, now);
+            continue;
+        }
+        try t.expectEqual(fixed, (try trial.follow(a, &m, now)).?.made);
+        now.name = "another";
+        now.origin.?.file = @splat(9);
+        const other = (try trial.follow(a, &m, now)).?;
+        try t.expectEqual(0, other.made);
+        const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
+        try t.expectEqualSlices(u8, fresh, try other.image.link(a, 0, "program"));
+    }
+}
+
 test "x86 an edit that says that a function does not return is seen through its caller" {
     var dir = t.tmpDir(.{});
     defer dir.cleanup();

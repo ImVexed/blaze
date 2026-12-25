@@ -144,7 +144,7 @@ fn buildX86(a: A, target: executable.Target, input: *const ssa.Module, cache: ?C
     defer if (made) |x| x.deinit();
     if (last != null) {
         timer.lap("native optimize");
-        made = try .of(scratch, team, input, view.functions.items, null);
+        made = try .of(scratch, team, input, &try .of(scratch, input), view.functions.items, null);
         timer.lap("native recipes");
     }
     const stays = try opt.reached.stays(scratch, team, &view, .all, null);

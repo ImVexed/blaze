@@ -57,9 +57,25 @@ pub const Earlier = struct {
     find: *const fn (of: *anyopaque, id: usize, key: Key) ?Places,
 };
 
+/// Where the constants and the globals of a module are, in order.
+pub const Pieces = struct {
+    lists: [2][]const Piece,
+
+    pub fn of(a: A, m: *const ssa.Module) A.Error!Pieces {
+        return .{ .lists = .{ try listed(a, m, false), try listed(a, m, true) } };
+    }
+};
+
 /// `m`: as the front end wrote it. `finished`: the same functions as `opt.finished` leaves them, or without it, what
 /// an earlier program knows. Then a function has a key only if that program has it. `a` is an arena.
-fn make(a: A, team: Team, m: *const ssa.Module, finished: ?[]const ssa.Function, earlier: ?Earlier) !Recipes {
+fn make(
+    a: A,
+    team: Team,
+    m: *const ssa.Module,
+    pieces: *const Pieces,
+    finished: ?[]const ssa.Function,
+    earlier: ?Earlier,
+) !Recipes {
     std.debug.assert((finished == null) != (earlier == null));
     const functions = m.functions.items;
     var temp: std.heap.ArenaAllocator = .init(general);
@@ -76,7 +92,7 @@ fn make(a: A, team: Team, m: *const ssa.Module, finished: ?[]const ssa.Function,
         .finished = finished,
         .earlier = earlier,
         .circles = try .of(scratch, team, functions),
-        .pieces = .{ try pieces(scratch, m, false), try pieces(scratch, m, true) },
+        .pieces = &pieces.lists,
         .seen = try scratch.alloc(u64, functions.len),
         .imports = try scratch.alloc(u64, m.extern_syms.items.len),
         .lanes = lanes,
@@ -104,14 +120,16 @@ fn make(a: A, team: Team, m: *const ssa.Module, finished: ?[]const ssa.Function,
 
 const Piece = struct { at: u32, len: u32 };
 
-fn pieces(a: A, m: *const ssa.Module, global: bool) ![]const Piece {
+fn listed(a: A, m: *const ssa.Module, global: bool) ![]const Piece {
     var out: ArrayList(Piece) = .empty;
     for (m.pieces.items) |p| if (p.global == global) try out.append(a, .{ .at = p.at, .len = p.len });
-    mem.sortUnstable(Piece, out.items, {}, struct {
+    const less = struct {
         fn less(_: void, x: Piece, y: Piece) bool {
             return if (x.at != y.at) x.at < y.at else x.len < y.len;
         }
-    }.less);
+    }.less;
+    // The front end mostly makes them in this order.
+    if (!std.sort.isSorted(Piece, out.items, {}, less)) mem.sortUnstable(Piece, out.items, {}, less);
     return out.items;
 }
 
@@ -169,7 +187,7 @@ const Work = struct {
     earlier: ?Earlier,
     circles: Circles,
     /// The constants and the globals by place.
-    pieces: [2][]const Piece,
+    pieces: *const [2][]const Piece,
     /// By function, all that its callers see of it.
     seen: []u64,
     /// By import, its name.

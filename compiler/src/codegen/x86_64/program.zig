@@ -231,9 +231,9 @@ pub const Program = struct {
         return p;
     }
 
-    /// The code of `old`, which stays there, for the functions of another module. `from` is by function: one of `old`
-    /// with the same code, or `none`. Then `named` says what the code names here, in the order of the one there. Null if
-    /// the two do not belong together.
+    /// The code of `old`, which goes over to this one, for the functions of another module. `from` is by function: one
+    /// of `old` with the same code, or `none`. Then `named` says what the code names here, in the order of the one
+    /// there. Null if the two do not belong together.
     pub fn adopt(
         a: A,
         team: Team,
@@ -248,9 +248,9 @@ pub const Program = struct {
             .numbers = numbers,
             .group = try a.alloc(u32, all),
             .calls = try a.alloc(u32, all),
-            .code = .{ .base = old.code.base },
-            .landings = .{ .base = old.landings.base },
-            .frames = .{ .base = old.frames.base },
+            .code = old.code,
+            .landings = old.landings,
+            .frames = old.frames,
         };
         for ([_][]u32{ p.group, p.calls }) |list| @memset(list, none);
         // Functions that share their code there can name different things here.

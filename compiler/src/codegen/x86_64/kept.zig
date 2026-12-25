@@ -2,7 +2,8 @@
 //! an edit reaches. Every other function keeps its code, which names all that it needs by the numbers of the module, so
 //! that the linker can place it anywhere.
 //! It lies in two files. The second has what was made since the first was written. A third one says what each function
-//! of the first was made from, so that a program with other numbers finds its code there too.
+//! of the first was made from, and the second says it of its own, so that a program with other numbers finds its code
+//! there too.
 const std = @import("std");
 const builtin = @import("builtin");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -95,7 +96,7 @@ pub const Session = struct {
         const numbers = try s.both(a, original);
         const known = try s.know(a, team, original);
         const p: Program = try .of(a, team, m, .{ .m = original, .known = known }, bodies, results, numbers);
-        try s.leave(a, team, known, &p, made);
+        try s.leave(a, team, known, &p, Sources{ .since = null, .first = .{ .module = made }, .numbers = numbers });
         return p;
     }
 
@@ -120,33 +121,14 @@ pub const Session = struct {
         return known;
     }
 
-    /// Writes a whole program that has all in its own lists. `made` is by function of its module.
-    fn leave(s: *Session, a: A, team: Team, known: []Known, p: *const Program, made: Recipes) program.Error!void {
+    /// Writes a whole program that has all in its own lists.
+    fn leave(s: *Session, a: A, team: Team, known: []Known, p: *const Program, made: Sources) program.Error!void {
         var file: First = .{ .known = known, .group = p.group, .calls = p.calls };
         inline for (shared) |name| @field(file, name) = @field(p, name).own.items;
         if (!s.write(team, 0, &file)) return;
-        const third: Third = .{
-            .keys = try a.alloc(recipes.Key, known.len),
-            .at = try a.alloc(u32, known.len),
-            .places = try a.alloc([2]u32, count: {
-                var n: usize = 0;
-                for (made.places) |x| n += 1 + x.all.len;
-                break :count n;
-            }),
-        };
-        @memset(third.keys, recipes.unknown);
-        @memset(third.at, none);
-        var n: usize = 0;
-        for (made.keys, made.places, 0..) |key, x, i| {
-            if (key == recipes.unknown) continue;
-            const at = p.at(i);
-            third.keys[at] = key;
-            third.at[at] = std.math.cast(u32, n) orelse return error.BranchOutOfRange;
-            third.places[n] = .{ x.callees, @intCast(x.all.len) };
-            @memcpy(third.places[n + 1 ..][0..x.all.len], x.all);
-            n += 1 + x.all.len;
-        }
-        if (!s.write(team, 2, &Third{ .keys = third.keys, .at = third.at, .places = third.places[0..n] })) return;
+        var third: Written = try .init(a, known.len);
+        for (0..known.len) |i| try third.put(a, i, made.of(i));
+        if (!s.write(team, 2, &third.lists())) return;
         const name = std.fs.path.basename(s.paths[0]);
         publication.write(s.io, Io.Dir.cwd(), s.latest, &.{name}, .{ .kind = .private, .make_path = true }) catch {};
     }
@@ -190,11 +172,12 @@ pub const Session = struct {
         return true;
     }
 
-    fn read(s: *Session, team: Team, comptime n: usize, comptime Lists: type, from: S, of: enum { own, any }) !?Lists {
+    /// `file`: of the bodies that it has to go with, or null if any will do.
+    fn read(s: *Session, team: Team, comptime n: usize, comptime Lists: type, from: S, file: ?pack.Key) !?Lists {
         if (s.memory[n]) |memory| publication.unmap(memory);
         s.memory[n] = null;
         s.memory[n] = try publication.map(s.io, Io.Dir.cwd(), from);
-        return s.listsOf(team, n, Lists, s.memory[n] orelse return null, of == .own);
+        return s.listsOf(team, n, Lists, s.memory[n] orelse return null, file);
     }
 
     fn listsOf(
@@ -203,13 +186,13 @@ pub const Session = struct {
         comptime n: usize,
         comptime Lists: type,
         memory: publication.Mapping,
-        own: bool,
+        file: ?pack.Key,
     ) A.Error!?Lists {
         if (memory.len < first_list) return null;
         var head = mem.bytesToValue(Head, memory[0..@sizeOf(Head)]);
         if (head.magic != s.head.magic or
             !mem.eql(u8, &head.domain, &s.head.domain) or
-            own and !mem.eql(u8, &head.file, &s.head.file))
+            file != null and !mem.eql(u8, &head.file, &file.?))
         {
             return null;
         }
@@ -239,11 +222,13 @@ pub const Session = struct {
         return out;
     }
 
-    /// The last program, if this one can start from it. `count`: of the lasting numbers. There can be new ones.
-    fn open(s: *Session, a: A, team: Team, count: usize) !?Old {
+    /// What the files at `paths` have, if they go with `file`. `count`: of the lasting numbers, if they are the same.
+    /// There can be new ones.
+    fn open(s: *Session, a: A, team: Team, paths: [3]S, file: ?pack.Key, same: ?usize) !?Old {
         s.head.beside = 0;
-        const first = try s.read(team, 0, First, s.paths[0], .own) orelse return null;
+        const first = try s.read(team, 0, First, paths[0], file) orelse return null;
         const before = first.known.len;
+        const count = same orelse before;
         if (before > count or first.group.len != before or first.calls.len != before) return null;
         var old: Old = .{
             .known = try more(a, first.known, count, Known{}),
@@ -254,13 +239,17 @@ pub const Session = struct {
             },
         };
         inline for (shared) |name| @field(old.program, name).base = @field(first, name);
-        const second = try s.read(team, 1, Second, s.paths[1], .own) orelse return old;
+        const second = try s.read(team, 1, Second, paths[1], file) orelse return old;
         for (second.changed) |x| {
             if (x.function >= count) return null;
             old.known[x.function] = x.known;
             old.program.group[x.function] = x.group;
             old.program.calls[x.function] = x.calls;
             old.since.set(x.function);
+        }
+        for (second.of, 0..) |id, i| {
+            if (id >= count) return null;
+            if (sourceOf(&second, i)) |made| try old.made.put(a, id, made);
         }
         inline for (shared) |name| try @field(old.program, name).own.appendSlice(a, @field(second, name));
         return old;
@@ -269,32 +258,36 @@ pub const Session = struct {
     /// The code of an earlier program with other numbers, or of another program, for the functions of `input` that are
     /// made from the same. Null if they are less than half.
     fn adopt(s: *Session, a: A, team: Team, input: *const ssa.Module) !?Adopted {
-        if (try s.adoptFrom(a, team, input, s.paths[0])) |x| return x;
+        if (try s.adoptFrom(a, team, input, s.paths)) |x| return x;
         const name = try publication.read(s.io, Io.Dir.cwd(), s.latest, a, .@"1") orelse return null;
         if (name.len != 2 or mem.eql(u8, name, std.fs.path.basename(s.paths[0]))) return null;
-        return s.adoptFrom(a, team, input, try mem.concat(a, u8, &.{ s.paths[0][0 .. s.paths[0].len - 2], name }));
+        const path = try mem.concat(a, u8, &.{ s.paths[0][0 .. s.paths[0].len - 2], name });
+        return s.adoptFrom(a, team, input, try pathsOf(a, path));
     }
 
-    fn adoptFrom(s: *Session, a: A, team: Team, input: *const ssa.Module, path: S) !?Adopted {
-        const paths = try pathsOf(a, path);
-        s.head.beside = 0;
-        const first = try s.read(team, 0, First, paths[0], .any) orelse return null;
-        const third = try s.read(team, 2, Third, paths[2], .any) orelse return null;
+    fn adoptFrom(s: *Session, a: A, team: Team, input: *const ssa.Module, paths: [3]S) !?Adopted {
+        var old = try s.open(a, team, paths, null, null) orelse return null;
+        const third = try s.read(team, 2, Third, paths[2], null) orelse return null;
         s.timer.lap("native follow read");
-        const count = first.known.len;
-        if (first.group.len != count or first.calls.len != count) return null;
+        const count = old.known.len;
         if (third.keys.len != count or third.at.len != count) return null;
         const functions = input.functions.items;
-        var there: There = .{ .first = first, .third = third, .from = try a.alloc(u32, functions.len) };
+        var there: There = .{
+            .made = .{ .since = &old.since, .made = &old.made, .first = .{ .file = third } },
+            .calls = old.program.calls,
+            .from = try a.alloc(u32, functions.len),
+        };
         @memset(there.from, none);
         try there.by.ensureTotalCapacity(a, @intCast(count));
-        for (third.keys, first.calls, 0..) |key, calls, i| {
+        for (old.program.calls, 0..) |calls, i| {
+            const key = there.made.of(i).key;
             if (key == recipes.unknown) continue;
             const slot = there.by.getOrPutAssumeCapacity(key);
             // One that no code has can still say what is in its callers.
             if (!slot.found_existing or calls != none) slot.value_ptr.* = @intCast(i);
         }
-        const found: Recipes = try .of(a, team, input, null, .{ .of = &there, .find = There.find });
+        const pieces: recipes.Pieces = try .of(a, input);
+        const found: Recipes = try .of(a, team, input, &pieces, null, .{ .of = &there, .find = There.find });
         s.timer.lap("native follow keys");
         errdefer found.deinit();
         var all: usize = 0;
@@ -303,23 +296,24 @@ pub const Session = struct {
             all += @intFromBool(!f.absent() and f.machine == null);
             same += @intFromBool(key != recipes.unknown);
         }
-        const old: Program = .{ .group = first.group, .calls = first.calls };
         const p: ?Program = if (2 * same < all) null else blk: {
-            var from = old;
-            inline for (shared) |name| @field(from, name).base = @field(first, name);
             const known = try s.know(a, team, input);
             const numbers = try s.both(a, input);
             const p = try Program.adopt(
                 a,
                 team,
-                &from,
+                &old.program,
                 .{ .m = input, .known = known },
                 numbers,
                 there.from,
                 found.named,
             ) orelse break :blk null;
             s.timer.lap("native follow names");
-            return .{ .old = .{ .known = known, .since = try .init(a, known.len), .program = p }, .recipes = found };
+            return .{
+                .old = .{ .known = known, .since = try .init(a, known.len), .program = p },
+                .recipes = found,
+                .pieces = pieces,
+            };
         };
         std.debug.assert(p == null);
         found.deinit();
@@ -346,18 +340,29 @@ pub const Session = struct {
         vectors: bool,
     ) !?Followed {
         const count = s.origin.rows.len;
+        const many = count / 8 + few;
         s.timer = .start();
-        if (try s.open(a, team, count)) |old| {
+        if (try s.open(a, team, s.paths, s.origin.file, count)) |old| {
             var f: Follow = try .init(a, team, input, old, vectors, s.cpu);
             f.program.numbers = try s.both(a, input);
             const edited = try f.compare(s.origin.rows) orelse return null;
             s.timer.lap("native follow compare");
-            if (f.since.popCount() + edited.len <= count / 8 + few) return try s.go(&f, edited, mode, lower);
+            if (edited.len <= many) {
+                if (f.since.popCount() + edited.len > many) {
+                    // All goes into the first file again.
+                    const third = try s.read(team, 2, Third, s.paths[2], s.origin.file);
+                    f.first = if (third) |x| .{ .file = x } else .none;
+                    f.whole = true;
+                }
+                return try s.go(&f, edited, mode, lower);
+            }
         }
         var x = try s.adopt(a, team, input) orelse return null;
         defer x.recipes.deinit();
         var f: Follow = try .init(a, team, input, x.old, vectors, s.cpu);
-        f.recipes = &x.recipes;
+        f.first = .{ .module = x.recipes };
+        f.pieces = x.pieces;
+        f.whole = true;
         // Whatever is missing is made when something reaches it.
         return try s.go(&f, &.{}, mode, lower);
     }
@@ -386,9 +391,9 @@ pub const Session = struct {
         s.timer.lap("native follow make");
         var all: usize = 0;
         for (f.program.calls) |at| all += @intFromBool(at != none);
-        if (f.recipes) |x| {
+        if (f.whole) {
             const own = try f.program.alone(a, team);
-            try s.leave(a, team, f.known, &own, x.*);
+            try s.leave(a, team, f.known, &own, f.sources());
         } else try s.save(a, team, f);
         s.timer.report("native follow save");
         if (s.timer.started != 0) f.say(made);
@@ -416,7 +421,20 @@ pub const Session = struct {
                 });
             }
         }
-        var file: Second = .{ .changed = changed.items };
+        const of = try a.alloc(u32, f.made_from.count());
+        var it = f.made_from.keyIterator();
+        for (of) |*id| id.* = it.next().?.*;
+        mem.sortUnstable(u32, of, {}, std.sort.asc(u32));
+        var written: Written = try .init(a, of.len);
+        for (of, 0..) |id, i| try written.put(a, i, f.made_from.get(id).?);
+        const made = written.lists();
+        var file: Second = .{
+            .changed = changed.items,
+            .of = of,
+            .keys = made.keys,
+            .at = made.at,
+            .places = made.places,
+        };
         inline for (shared) |name| @field(file, name) = @field(f.program, name).own.items;
         _ = s.write(team, 1, &file);
     }
@@ -435,13 +453,77 @@ pub const Followed = struct {
     made: usize,
 };
 
-const Old = struct { known: []Known, since: Bitset, program: Program };
-const Adopted = struct { old: Old, recipes: Recipes };
+const Old = struct { known: []Known, since: Bitset, program: Program, made: Sources.Since = .empty };
+const Adopted = struct { old: Old, recipes: Recipes, pieces: recipes.Pieces };
+
+/// What a function was made from, and what its code names.
+const Source = struct { key: recipes.Key = recipes.unknown, places: recipes.Places = .{} };
+
+/// The same for each function, by lasting number.
+const Sources = struct {
+    /// These go before `first`, where the functions of `since` have none.
+    made: *const Since = &.empty,
+    since: ?*const Bitset,
+    first: Of,
+    numbers: ?*const Both = null,
+
+    const Since = std.AutoHashMapUnmanaged(u32, Source);
+    /// The third file, or lists by function of the module.
+    const Of = union(enum) { none, file: Third, module: Recipes };
+
+    fn of(x: *const Sources, i: usize) Source {
+        const now: usize = if (x.numbers) |both| both.now.functions[i] else i;
+        if (now == gone) return .{};
+        if (x.made.get(@intCast(i))) |made| return made;
+        if (x.since) |since| if (since.get(i)) return .{};
+        return switch (x.first) {
+            .none => .{},
+            .file => |third| sourceOf(&third, i) orelse .{},
+            .module => |all| .{ .key = all.keys[now], .places = all.places[now] },
+        };
+    }
+};
+
+/// One of a file. Null if it has none.
+fn sourceOf(file: anytype, i: usize) ?Source {
+    if (i >= file.keys.len or i >= file.at.len or file.keys[i] == recipes.unknown) return null;
+    const from = file.at[i];
+    if (from >= file.places.len) return null;
+    const callees, const count = file.places[from];
+    if (count > file.places.len - from - 1 or callees > count) return null;
+    return .{ .key = file.keys[i], .places = .{ .callees = callees, .all = file.places[from + 1 ..][0..count] } };
+}
+
+/// Such lists for a file.
+const Written = struct {
+    keys: []recipes.Key,
+    at: []u32,
+    places: ArrayList([2]u32) = .empty,
+
+    fn init(a: A, count: usize) A.Error!Written {
+        const w: Written = .{ .keys = try a.alloc(recipes.Key, count), .at = try a.alloc(u32, count) };
+        @memset(w.keys, recipes.unknown);
+        @memset(w.at, none);
+        return w;
+    }
+
+    fn put(w: *Written, a: A, i: usize, x: Source) program.Error!void {
+        if (x.key == recipes.unknown) return;
+        w.keys[i] = x.key;
+        w.at[i] = std.math.cast(u32, w.places.items.len) orelse return error.BranchOutOfRange;
+        try w.places.append(a, .{ x.places.callees, @intCast(x.places.all.len) });
+        try w.places.appendSlice(a, x.places.all);
+    }
+
+    fn lists(w: *const Written) Third {
+        return .{ .keys = w.keys, .at = w.at, .places = w.places.items };
+    }
+};
 
 /// An earlier program that is asked by key.
 const There = struct {
-    first: First,
-    third: Third,
+    made: Sources,
+    calls: []const u32,
     by: std.AutoHashMapUnmanaged(recipes.Key, u32) = .empty,
     /// By function that asked, the one with its code, or `none`.
     from: []u32,
@@ -449,20 +531,15 @@ const There = struct {
     fn find(of: *anyopaque, id: usize, key: recipes.Key) ?recipes.Places {
         const x: *There = @ptrCast(@alignCast(of));
         const at = x.by.get(key) orelse return null;
-        const from = x.third.at[at];
-        const all = x.third.places;
-        if (from >= all.len) return null;
-        const callees, const count = all[from];
-        if (count > all.len - from - 1 or callees > count) return null;
-        if (x.first.calls[at] != none) x.from[id] = at;
-        return .{ .callees = callees, .all = all[from + 1 ..][0..count] };
+        if (x.calls[at] != none) x.from[id] = at;
+        return x.made.of(at).places;
     }
 };
 
 const alignment = 64;
 const zeros: [alignment]u8 = @splat(0);
 const Head = extern struct {
-    magic: u64 = 0x3272676f_72705a42,
+    magic: u64 = 0x3372676f_72705a42,
     /// Of all else here and of the lists.
     sum: u64 = 0,
     /// In the second file, the sum of the first.
@@ -472,7 +549,7 @@ const Head = extern struct {
     /// Of `pack.Origin`.
     file: pack.Key,
     /// How many each list has.
-    lens: [12]u64 = @splat(0),
+    lens: [13]u64 = @splat(0),
 };
 const first_list = mem.alignForward(usize, @sizeOf(Head), alignment);
 
@@ -492,10 +569,16 @@ const First = struct {
 };
 /// By lasting number, the key of a function and where its places begin. The first of them says how many are callees and
 /// how many there are.
-const Third = struct { keys: []recipes.Key, at: []u32, places: [][2]u32 };
+const Third = struct { keys: []const recipes.Key, at: []const u32, places: []const [2]u32 };
 const Changed = extern struct { function: u32, group: u32, calls: u32, known: Known };
 const Second = struct {
     changed: []const Changed,
+    /// Like those of the third file, for the functions in `of`: what changed, and what has one of them in it without
+    /// having code of its own.
+    of: []const u32,
+    keys: []const recipes.Key,
+    at: []const u32,
+    places: []const [2]u32,
     called: []const u32 = &.{},
     groups: []const program.Group = &.{},
     code: []const u8 = &.{},
@@ -554,8 +637,13 @@ const Follow = struct {
     told: []bool = &.{},
     changed: bool = false,
     made: ArrayList(Made) = .empty,
-    /// Of a program that was adopted, for the file that is written then.
-    recipes: ?*Recipes = null,
+    /// What functions were made from, as far as builds after the one that wrote the first file know, and where it
+    /// stands for the other ones.
+    made_from: Sources.Since,
+    first: Sources.Of = .none,
+    /// All is written again.
+    whole: bool = false,
+    pieces: ?recipes.Pieces = null,
 
     /// `id`: in the module.
     const Made = struct { id: u32, function: ssa.Function };
@@ -568,11 +656,16 @@ const Follow = struct {
             .known = old.known,
             .since = old.since,
             .program = old.program,
+            .made_from = old.made,
             .vectors = vectors,
             .cpu = cpu,
             .touched = try .init(a, old.known.len),
             .offered = try .init(a, old.known.len),
         };
+    }
+
+    fn sources(f: *const Follow) Sources {
+        return .{ .since = &f.since, .made = &f.made_from, .first = f.first, .numbers = f.program.numbers };
     }
 
     /// The number in the module of the function with the lasting number `i`.
@@ -660,20 +753,23 @@ const Follow = struct {
         const part: opt.Part = try .of(f.a, f.input, ids);
         var view = try @import("../native.zig").prepareBuild(f.a, f.team, &part.module, f.vectors);
         try regalloc_check.signatures(&view);
-        if (f.recipes) |all| {
-            const own: Recipes = try .of(f.a, f.team, &part.module, view.functions.items, null);
-            defer own.deinit();
-            for (part.whole.items, own.keys, own.places) |id, key, places| {
-                if (id >= all.keys.len or key == recipes.unknown) continue;
-                all.keys[id] = key;
-                all.places[id] = .{ .callees = places.callees, .all = try f.a.dupe([2]u32, places.all) };
-            }
-        }
+        if (f.pieces == null) f.pieces = try .of(f.a, f.input);
+        const own: Recipes = try .of(f.a, f.team, &part.module, &f.pieces.?, view.functions.items, null);
+        defer own.deinit();
         for (ids, view.functions.items[0..ids.len]) |id, *x| {
             part.back(x);
             try f.program.tell(f.a, id, x, .{ .m = f.input, .known = f.known });
             f.since.set(f.program.at(id));
             try f.made.append(f.a, .{ .id = id, .function = x.* });
+        }
+        for (part.whole.items, own.keys, own.places, 0..) |id, key, places, i| {
+            const at = if (id < f.input.functions.items.len) f.program.at(id) else continue;
+            // Of the others only some are here with their bodies.
+            if (i >= ids.len and key == recipes.unknown) continue;
+            try f.made_from.put(f.a, at, .{
+                .key = key,
+                .places = .{ .callees = places.callees, .all = try f.a.dupe([2]u32, places.all) },
+            });
         }
     }
 
