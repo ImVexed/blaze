@@ -284,6 +284,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
             const cc = condition(x.op).?;
             try enc.cmpReg64(b, a, .rax, .r10);
+            if (!c.strict) return enc.setReg64(b, a, cc, .rax);
             try enc.movImm32(b, a, .rax, 1);
             try enc.jccRel8(b, a, cc, 5);
             try enc.movImm32(b, a, .rax, 0);
