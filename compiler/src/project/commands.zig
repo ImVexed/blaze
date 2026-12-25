@@ -1822,7 +1822,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var times = l.times;
     var status = if (l.report.starts()) 0 else l.report.status();
     var stopped: std.ArrayList(report.Where) = .empty;
-    var linked = false;
+    const witness: ?*files.Witness = if (l.settling) |s| s.witness else null;
     var shelf: instances.Shelf = .{ .io = io, .home = home, .own = l.judged };
     for (bins.items, 0..) |i, at| {
         if (o.each and !clean[i]) continue;
@@ -1839,11 +1839,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const collect = (o.tests or o.sample_run) and target == .aarch64_macos and o.goal != .size and !l.alone and at < asked and o.output == null;
         if (collect) settings.map = &dest.sampler_map;
         settings.opportunistic = collect;
-        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, at >= asked, settings, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, at >= asked, settings, null, if (o.tests and at < asked and o.output == null) &dest else null, witness) orelse {
             status = 2;
             continue;
         };
-        linked = linked or p.linked;
         times.lower += p.lower_ns;
         times.native += p.native_ns;
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
@@ -1889,7 +1888,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     for (entries) |d| {
         const root = l.db.crates.unkept[d.crate];
         const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
-        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal, .inventory = o.inventory }, d, null) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, false, .{ .goal = o.goal, .inventory = o.inventory }, d, null, witness) orelse {
             status = 2;
             continue;
         };
@@ -1901,9 +1900,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.write += now() - start;
         try modules.append(a, out);
     }
-    // Nobody notes the archives and the system's libraries that a script asked for.
     // An open condition is told at each build, so this one is not remembered as done.
-    if (status == 0 and l.report.status() == 0 and !linked and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    if (status == 0 and l.report.status() == 0 and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
@@ -2009,12 +2007,12 @@ pub fn userHome() !S {
 }
 
 /// `tests`: those of a harness.
-pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: ?executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64, linked: bool };
+pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: ?executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64 };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
-    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, false, .{ .goal = .build }, null, null);
+    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, false, .{ .goal = .build }, null, null, null);
 }
 
 /// By test of `root`, whether `select` takes it.
@@ -2025,7 +2023,8 @@ fn taken(a: A, root: *const names.Crate, select: ?passed.Filter) !?[]const bool 
     return out;
 }
 
-fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, child: bool, optimization: Optimization, entry: ?Def, dest: ?*TestOutput) !?Program {
+/// `witness` hears of the files that are looked for besides the sources.
+fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, child: bool, optimization: Optimization, entry: ?Def, dest: ?*TestOutput, witness: ?*files.Witness) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -2033,7 +2032,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     }
     const start = now();
     var absent: ?archives.Missing = null;
-    const linked = try archives.find(a, io, root, target.convention(), &absent);
+    const linked = try archives.find(a, io, root, target.convention(), &absent, witness);
     var product: mono.Product = .{ .target = target.convention(), .library = !target.programs(), .archives = linked.archives, .function = optimization.function, .test_child = child, .explain = optimization.explanation, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
     if (absent) |x| {
         if (x.static) {
@@ -2043,15 +2042,16 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     }
     var q = db.worker(a, 0);
     if (target != .x86_64_windows) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
-    const external = linked.archives.len != 0 or linked.libraries.count() != 0 or linked.needed.items.len != 0;
+    const sought = linked.needed.items.len;
+    if (dest) |d| d.linked = linked.digest();
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
-    const early = dest != null and place != null and !external and policy == null and optimization.inventory == null and root.harness != Def.none;
+    const early = dest != null and place != null and policy == null and optimization.inventory == null and root.harness != Def.none;
     if (early) if (place.?.kept.proof) |proof| {
         const prepared = now();
-        if (try dest.?.earlier(a, io, home, target, proof)) |tests| {
+        if (try dest.?.earlier(a, io, home, target, proof, linked, witness)) |tests| {
             try instances.Shelf.close(place.?, a, false);
             if (timing()) std.debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{ (prepared - start) / 1000, dest.?.name });
-            return .{ .tests = tests, .image = null, .product = product, .lower_ns = prepared - start, .native_ns = now() - prepared, .linked = false };
+            return .{ .tests = tests, .image = null, .product = product, .lower_ns = prepared - start, .native_ns = now() - prepared };
         }
     };
     if (place) |p| product.kept = try p.kept.keeper();
@@ -2081,7 +2081,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
         if (!try limits.check(a, &product, w)) return null;
     }
-    if (try archives.unresolved(a, io, &product.module, linked, target.convention())) |import| {
+    if (try archives.unresolved(a, io, &product.module, linked, target.convention(), witness)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
@@ -2093,11 +2093,11 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const measured: samples.Program = if (goal == .size) .{ .module = &product.module, .target = target.triple(), .symbols = &.{} } else try sampleProgram(a, &q, &product, target);
     const symbols = measured.symbols;
     if (if (early) place.?.kept.proof else null) |proof| {
-        try dest.?.remember(a, io, home, target, proof, tests, &product.module);
-    } else if (dest) |d| if (!external and optimization.inventory == null and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
-        if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
+        try dest.?.remember(a, io, home, target, proof, tests, &product.module, linked.needed.items[sought..]);
+    } else if (dest) |d| if (optimization.inventory == null and try d.holds(a, io, home, &product.module, symbols, target, product.entry, linked)) {
+        if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module, linked.libraries.keys())) {
             if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
-            return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = false };
+            return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
         }
     };
     var hits: usize = 0;
@@ -2170,7 +2170,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
             return null;
         };
     }
-    return .{ .tests = tests, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = external };
+    return .{ .tests = tests, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
 /// One line for each cause, the one that stops most functions first.

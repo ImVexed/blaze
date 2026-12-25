@@ -7,13 +7,16 @@ const executable = @import("../codegen/executable.zig");
 const ssa = @import("../ir/ssa/mod.zig");
 const add = ssa.digest.add;
 const publication = @import("../store/publication.zig");
+const Witness = @import("files.zig").Witness;
 const Hash = std.crypto.hash.sha2.Sha256;
 const Key = [32]u8;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const Test = @import("../rust/mono/footprint.zig").Test;
-const Details = struct { tests: []const Test, imports: []const []u8 };
+const archives = @import("archives.zig");
+/// `added`: what `archives.unresolved` found for the module.
+const Details = struct { tests: []const Test, imports: []const []u8, added: []const archives.Needed };
 const limit = 16 << 20;
 
 pub const Output = struct {
@@ -25,6 +28,8 @@ pub const Output = struct {
     receipt: ?S = null,
     key: Key = undefined,
     details: S = "",
+    /// `archives.Found.digest`, before `archives.unresolved` adds to it.
+    linked: Key = @splat(0),
     /// The tests that are to run, or null for all of them.
     select: ?@import("passed.zig").Filter = null,
 
@@ -37,22 +42,24 @@ pub const Output = struct {
         return imports.items;
     }
 
-    pub fn available(a: A, m: *const ssa.Module) !bool {
-        return try @import("archives.zig").absent(a, try importsOf(a, m), &.{}) == null;
+    pub fn available(a: A, m: *const ssa.Module, libraries: []const S) !bool {
+        return try archives.absent(a, try importsOf(a, m), libraries) == null;
     }
 
     fn bind(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key) !void {
         var h = Hash.init(.{});
-        add(&h, .{ try @import("../store/artifact_cache.zig").compilerId(io), target, target.features(), o.goal, o.name, proof });
+        add(&h, .{ try @import("../store/artifact_cache.zig").compilerId(io), target, target.features(), o.goal, o.name, o.linked, proof });
         h.final(&o.key);
         try o.locate(a, home);
     }
 
-    pub fn earlier(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key) !?[]const Test {
+    /// `found` is what `linked` is of.
+    pub fn earlier(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key, found: archives.Found, witness: ?*Witness) !?[]const Test {
         try o.bind(a, io, home, target, proof);
         if (!try o.verify(a, io) or o.details.len == 0) return null;
         const saved = std.json.parseFromSliceLeaky(Details, a, o.details, .{}) catch |err| return if (err == error.OutOfMemory) err else null;
-        if (builtin.os.tag == .macos and target == .aarch64_macos and try @import("archives.zig").absent(a, saved.imports, &.{}) != null) return null;
+        if (builtin.os.tag == .macos and target == .aarch64_macos and try archives.absent(a, saved.imports, found.libraries.keys()) != null) return null;
+        if (!try archives.stillThere(a, io, saved.added, found, witness)) return null;
         // A second question about the same program: now all of them are read, so that there is no third.
         for (saved.tests) |t| if (t.unread and (o.select == null or o.select.?.takes(t.path))) {
             o.select = null;
@@ -61,19 +68,20 @@ pub const Output = struct {
         return saved.tests;
     }
 
-    pub fn remember(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key, tests: []const Test, m: *const ssa.Module) !void {
+    pub fn remember(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key, tests: []const Test, m: *const ssa.Module, added: []const archives.Needed) !void {
         try o.bind(a, io, home, target, proof);
-        const data: Details = .{ .tests = tests, .imports = try importsOf(a, m) };
+        const data: Details = .{ .tests = tests, .imports = try importsOf(a, m), .added = added };
         o.details = try std.json.Stringify.valueAlloc(a, data, .{});
         if (o.details.len > limit - 64) o.receipt = null;
     }
 
-    pub fn holds(o: *Output, a: A, io: Io, home: S, m: *const ssa.Module, names: []const S, target: executable.Target, entry: u32) !bool {
+    /// `found` is what `archives.unresolved` left. The module has the code of the archives.
+    pub fn holds(o: *Output, a: A, io: Io, home: S, m: *const ssa.Module, names: []const S, target: executable.Target, entry: u32, found: archives.Found) !bool {
         var timer = @import("../accel/platform.zig").Timer.start();
         var h = Hash.init(.{});
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
         h.update(&@import("sources").native);
-        add(&h, .{ target, target.features(), o.goal, o.name, entry, names });
+        add(&h, .{ target, target.features(), o.goal, o.name, entry, names, found.libraries.keys(), found.needed.items });
         // The map is only an index into extern_syms.
         inline for (comptime std.meta.fieldNames(ssa.Module)) |field| {
             if (comptime !std.mem.eql(u8, field, "extern_sym_map")) add(&h, @field(m, field));
@@ -144,38 +152,55 @@ test "rust.mono native test image checks all data, names and published bytes" {
     const entry = try m.addFunction(a, try f.finish());
     const target = executable.Target.aarch64_macos;
     const image: executable.Image = .{ .aarch64_macos = try @import("../codegen/aarch64/module.zig").compileModule(a, &m, .native, target.features()) };
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    var libraries: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var needed: std.ArrayList(archives.Needed) = .empty;
+    var found: archives.Found = .{ .archives = &.{}, .libraries = &libraries, .crates = &.{}, .needed = &needed, .dirs = &.{} };
+    out.linked = found.digest();
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
     try out.write(a, t.io, &image, entry);
-    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
     const tests = [_]Test{.{ .path = "one", .key = @splat(0xff), .outside = "clock", .group = 1 }};
-    try out.remember(a, t.io, home, target, @splat(3), &tests, &m);
+    try out.remember(a, t.io, home, target, @splat(3), &tests, &m, &.{});
     try out.write(a, t.io, &image, entry);
-    try t.expectEqualDeep(@as([]const Test, &tests), (try out.earlier(a, t.io, home, target, @splat(3))).?);
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(4)) == null);
+    try t.expectEqualDeep(@as([]const Test, &tests), (try out.earlier(a, t.io, home, target, @splat(3), found, null)).?);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(4), found, null) == null);
     out.goal = .speed;
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3)) == null);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
     out.goal = .build;
+    // Another archive, or a library that a name in the module finds elsewhere now.
+    found.archives = &.{.{ .name = "x", .bytes = "one", .whole = false }};
+    out.linked = found.digest();
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
+    found.archives = &.{};
+    out.linked = found.digest();
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) != null);
+    try out.remember(a, t.io, home, target, @splat(3), &tests, &m, &.{.{ .name = "nowhere", .soname = "libnowhere.so" }});
+    try out.write(a, t.io, &image, entry);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
     // What was not read for one selection is read for every other one, and then for all.
     const part = [_]Test{ tests[0], .{ .path = "two", .key = @splat(0), .outside = "unread", .unread = true } };
-    try out.remember(a, t.io, home, target, @splat(3), &part, &m);
+    try out.remember(a, t.io, home, target, @splat(3), &part, &m, &.{});
     try out.write(a, t.io, &image, entry);
     out.select = .{ .words = &.{"one"}, .exact = true };
-    try t.expectEqualDeep(@as([]const Test, &part), (try out.earlier(a, t.io, home, target, @splat(3))).?);
+    try t.expectEqualDeep(@as([]const Test, &part), (try out.earlier(a, t.io, home, target, @splat(3), found, null)).?);
     out.select = .{ .words = &.{"two"}, .exact = true };
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3)) == null);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
     try t.expect(out.select == null);
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3)) == null);
-    try out.remember(a, t.io, home, target, @splat(3), &tests, &m);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
+    try out.remember(a, t.io, home, target, @splat(3), &tests, &m, &.{});
     try out.write(a, t.io, &image, entry);
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
     try out.write(a, t.io, &image, entry);
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{"renamed"}, target, entry));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{"renamed"}, target, entry, found));
     try m.rodata.append(a, 1);
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
     m.rodata.clearRetainingCapacity();
-    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    try libraries.put(a, "libx.so", {});
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
+    libraries.clearRetainingCapacity();
+    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
     const file = try tmp.dir.openFile(t.io, "program", .{ .mode = .read_write });
     defer file.close(t.io);
     try file.writePositionalAll(t.io, "torn", 0);
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
 }
