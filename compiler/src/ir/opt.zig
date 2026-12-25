@@ -32,6 +32,7 @@ pub const max_clones = driver.max_clones;
 pub const inlineSingle = inliner.inlineSingle;
 pub const finished = @import("opt/finished.zig");
 pub const offers = finished.offers;
+pub const max_calls = @import("opt/call_graph.zig").max_calls;
 pub const Part = @import("opt/part.zig").Part;
 pub const reach = reached.run;
 pub const reached = @import("opt/reach.zig");

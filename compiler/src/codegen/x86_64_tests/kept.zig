@@ -521,7 +521,7 @@ test "x86 an edit that says that a function does not return is seen through its 
     var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const most = @import("../../ir/opt/call_graph.zig").max_calls;
+    const most = @import("../../ir/opt.zig").max_calls;
     var functions: [most + 3]Function = @splat(.{
         .body = .long,
         .n = 1,
@@ -545,7 +545,8 @@ test "x86 an edit that says that a function does not return is seen through its 
         var v = try b.param(1);
         for (2..functions.len) |id| v = try b.call(@intCast(id), .u64, &.{ p, v });
         try b.ret(v);
-        m.functions.items[1] = try b.finish();
+        const second = try b.finish();
+        m.functions.items[1] = second;
         m.functions.items[1].attrs.inlining = .always;
         m.functions.items[2].attrs.noreturn_ = stops;
         var now = try trial.options(a, &source, &rows);
