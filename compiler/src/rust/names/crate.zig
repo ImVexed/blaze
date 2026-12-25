@@ -103,6 +103,8 @@ pub const Options = struct {
     lane: ?*Lane = null,
     /// A later check can replace bodies here; see `splice.zig`.
     again: bool = false,
+    /// The same crate before an edit: definitions that are in both have its numbers.
+    like: ?*const Crate = null,
     /// Where the text of its files is found once the crate is built: here, or by reading the file again.
     shown: enum { kept, read } = .kept,
 };
@@ -271,7 +273,7 @@ pub const Crate = struct {
         is: u32,
         pub const What = enum { line, column };
     };
-    const plain: attrs_mod.Attrs = .{};
+    pub const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
     const Frame = struct { start: usize, caller: Snapshot };
     pub const Arm = struct { def: Def, at: u32 };
@@ -1518,6 +1520,10 @@ pub fn build(a: A, o: Options) !Crate {
             .compile_error,
             "blaze-2027 has no user macros. Put the proc-macro target in a small Rust-edition crate.",
         );
+    if (o.like) |old| {
+        const numbers = @import("numbers.zig");
+        try numbers.take(&c, try .of(work, old, &c));
+    }
     try c.settle();
     return c;
 }

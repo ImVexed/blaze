@@ -282,6 +282,7 @@ comptime {
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modes.zig");
     _ = @import("rust/names/modules.zig");
+    _ = @import("rust/names/numbers.zig");
     _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/replaced.zig");
     _ = @import("rust/names/settings.zig");
