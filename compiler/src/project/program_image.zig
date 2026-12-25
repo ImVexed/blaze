@@ -1436,6 +1436,137 @@ test "rust.reuse a build follows the last program" {
     }
 }
 
+test "rust.reuse a build that follows any edits makes the program of a build from nothing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const core =
+        \\#[lang="panic_location"] pub struct Location<'a> {filename:&'a str,pub line:u32,pub col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;
+        \\#[lang="unsize"] pub trait Unsize<T:?Sized> {} #[lang="coerce_unsized"] pub trait CoerceUnsized<T> {} impl<'a,T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<&'a U> for &'a T {}
+        \\pub trait Of { fn of(&self)->i32; fn twice(&self)->i32 {both(self.of(), self.of())} }
+        \\pub fn both(_a:i32,b:i32)->i32 {b} pub fn any<T:Of>(x:T)->i32 {x.twice()} pub fn dynamic(x:&dyn Of)->i32 {x.of()}
+        \\#[track_caller] pub fn here()->i32 {both(caller_location().line as i32, caller_location().col as i32)}
+        \\pub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn object(f:&dyn Fn(i32)->i32)->i32 {f(1)}
+        \\macro_rules! many { ($($n:ident)*)=>{$(pub fn $n(x:i32)->i32 {both(x, x)})* pub fn all()->i32 {$(both($n(1), 0);)* 1}} }
+        \\many!(m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m30 m31 m32 m33 m34 m35 m36 m37 m38 m39);
+        \\
+    ;
+    // Something that the crate can have, and what a function then asks of it.
+    const Way = struct { items: S = "", asks: S };
+    // One of each is there. The first ones stand before all other items.
+    const parts = [_][]const Way{
+        &.{
+            .{ .asks = "0" },
+            .{ .items = "pub fn front(x:i32)->i32 {both(x, 1)}", .asks = "front(x)" },
+            .{ .items = "pub fn front(x:i32, y:i32)->i32 {both(x, y)}", .asks = "front(x, 1)" },
+            .{ .items = "pub fn unused()->i32 {1} pub fn front<T>(_x:T)->i32 {2}", .asks = "front(x)" },
+            .{ .items = "pub static NEW:i32=9; pub fn front(x:i32)->i32 {both(x, NEW)}", .asks = "front(x)" },
+            .{ .items = "pub const NEW:i32=9; pub fn front(x:i32)->i32 {both(x, NEW)}", .asks = "both(1, front(x))" },
+            .{ .items = "pub fn unused()->i32 {1}", .asks = "1" },
+            .{ .items = "#[no_mangle] pub fn front(x:i32)->i32 {both(x, 3)}", .asks = "front(x)" },
+        },
+        &.{
+            .{ .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {self.0} }", .asks = "any(S(x))" },
+            .{ .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {3} }", .asks = "any(S(x))" },
+            .{
+                .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {self.0} fn twice(&self)->i32 {4} }",
+                .asks = "any(S(x))",
+            },
+            .{
+                .items = "pub struct S(pub u8, pub i32); impl Of for S { fn of(&self)->i32 {self.1} }",
+                .asks = "any(S(1, x))",
+            },
+            .{
+                .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {self.0} }",
+                .asks = "dynamic(&S(x))",
+            },
+            .{
+                .items = "pub struct S(pub u8, pub i32); impl Of for S { fn of(&self)->i32 {self.1} }",
+                .asks = "dynamic(&S(1, x))",
+            },
+            .{ .items = "impl Of for i32 { fn of(&self)->i32 {*self} }", .asks = "any(x)" },
+        },
+        &.{
+            .{ .items = "pub static ONE:i32=5; pub static TWO:i32=6;", .asks = "both(ONE, TWO)" },
+            .{ .items = "pub static ONE:i32=5; pub static TWO:i32=6;", .asks = "both(TWO, ONE)" },
+            .{ .items = "pub static TWO:i32=6; pub static ONE:i32=5;", .asks = "both(ONE, TWO)" },
+            .{ .items = "pub static ONE:i32=7; pub static TWO:&i32=&ONE;", .asks = "both(ONE, *TWO)" },
+            .{ .items = "pub static ONE:i32=7;", .asks = "ONE" },
+            .{ .items = "#[thread_local] pub static ONE:i32=7;", .asks = "ONE" },
+        },
+        &.{
+            .{ .asks = "with(|y| y)" },
+            .{ .asks = "with(|y| both(y, 2))" },
+            .{ .asks = "both(with(|y| y), with(|_y| 3))" },
+            .{ .asks = "{let k = x; with(|_y| k)}" },
+            .{ .asks = "{let k = x; object(&|_y| k)}" },
+            .{ .asks = "{let k = x; object(&move |_y| k)}" },
+            .{ .items = "fn inner(x:i32)->i32 {x}", .asks = "{let f: fn(i32)->i32 = inner; f(4)}" },
+        },
+        &.{
+            .{ .items = "pub fn tail()->i32 {here()}", .asks = "tail()" },
+            .{ .items = "\n\npub fn tail()->i32 {here()}", .asks = "tail()" },
+            .{ .items = "#[track_caller] pub fn tail()->i32 {here()}", .asks = "tail()" },
+            .{ .items = "#[cold] #[inline(never)] pub fn tail()->i32 {both(here(),\nhere())}", .asks = "tail()" },
+            .{ .items = "#[track_caller] pub fn tail()->i32 {here()}", .asks = "{let f: fn()->i32 = tail; f()}" },
+            .{ .items = "pub mod low { pub fn tail()->i32 {super::here()} }", .asks = "low::tail()" },
+            .{ .items = "pub fn tail()->i32 {fn low()->i32 {here()} low()}", .asks = "tail()" },
+            .{
+                .items = "pub struct P(pub i32); #[track_caller] pub fn tail(_x:P)->i32 {here()}",
+                .asks = "{let f: fn(P)->i32 = tail; f(P(1))}",
+            },
+            .{
+                .items = "pub struct P(pub u8, pub i32); #[track_caller] pub fn tail(_x:P)->i32 {here()}",
+                .asks = "{let f: fn(P)->i32 = tail; f(P(1, 2))}",
+            },
+        },
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::all(), app::asks(x)) }",
+    });
+    var random = std.Random.DefaultPrng.init(7);
+    const r = random.random();
+    var now: [parts.len]usize = @splat(0);
+    var followed: usize = 0;
+    var grown: usize = 0;
+    const steps = 80;
+    for (0..steps) |n| {
+        for (0..r.intRangeAtMost(usize, 1, 2)) |_| {
+            const i = r.uintLessThan(usize, parts.len);
+            now[i] = r.uintLessThan(usize, parts[i].len);
+        }
+        const x = [_]Way{ parts[0][now[0]], parts[1][now[1]], parts[2][now[2]], parts[3][now[3]], parts[4][now[4]] };
+        const lib = try fmt.allocPrint(
+            a,
+            "#![feature(lang_items,intrinsics,thread_local)] {s} {s}pub fn asks(x:i32)->i32 {{both({s}, both({s}, both({s}, both({s}, {s}))))}} {s} {s} {s} {s}\n",
+            .{
+                x[0].items, core,       x[0].asks,  x[1].asks, x[2].asks, x[3].asks, x[4].asks, x[1].items,
+                x[2].items, x[3].items, x[4].items,
+            },
+        );
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib });
+        errdefer debug.print("step {d} {any}\n", .{ n, now });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("{s}\n{s}{s}\n", .{ again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        followed += @intFromBool(again.walked == null);
+        grown += @intFromBool(again.grown);
+    }
+    // Else this shows little.
+    errdefer debug.print("{d} followed, {d} grown\n", .{ followed, grown });
+    try t.expect(grown >= steps / 4);
+}
+
 test "rust.reuse a build follows the last program where it links compiled C" {
     const builtin = @import("builtin");
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
