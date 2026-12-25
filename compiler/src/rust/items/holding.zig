@@ -168,7 +168,7 @@ pub const Holding = struct {
         const record = reads.from(q);
         if (record) |x| {
             x.open();
-            h.nodes.items[id].from = x.here();
+            h.nodes.items[id].from = x.hereAndLater();
         }
         defer if (record) |x| {
             _ = x.close();

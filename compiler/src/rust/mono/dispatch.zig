@@ -509,6 +509,7 @@ pub const Dispatch = struct {
                     p.pieces[n].at,
                 );
                 try queue.pool.pieces.put(queue.a, .{ .offset = span.offset, .global = 0 }, n);
+                self.origins.tables.kept(r, table);
                 return log.touch(.piece, n);
             }
         }

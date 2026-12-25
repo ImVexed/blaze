@@ -132,6 +132,7 @@ pub const Shelf = struct {
         s.past.?.known = try p.kept.known();
         s.past.?.lanes = try p.kept.finish(a);
         const made = product orelse return;
+        p.kept.tell();
         const n = p.kept.choice();
         var timer = @import("../accel/platform.zig").Timer.start();
         const rewritten: [2]bool = .{ n == 0, n != null };
@@ -147,17 +148,7 @@ pub const Shelf = struct {
             for (&x.files, p.kept.heads, rewritten) |*to, head, new| to.* = if (new) @splat(0) else head[0];
         }
         timer.lap("last capture");
-        const written = try p.kept.save(a);
-        if (written) |left| {
-            try publication.write(s.io, Io.Dir.cwd(), try fileOf(a, p.path, left.file), left.parts, .{
-                .kind = .private,
-                .make_path = true,
-            });
-            if (left.file == 0) {
-                Io.Dir.cwd().deleteFile(s.io, try fileOf(a, p.path, 1)) catch |err|
-                    if (err != error.FileNotFound) return err;
-            }
-        }
+        const written = if (n) |x| try leave(p, a, x) else null;
         made.standing = try last.standingIn(p.kept, a, made, written);
         if (program) |*x| {
             if (p.kept.followed == null) try last.locateRows(p.kept, a, x, if (written) |left| left.rows else null);
@@ -180,4 +171,36 @@ pub const Shelf = struct {
         }
         timer.lap("last save");
     }
+
+    /// The file is never in memory as a whole.
+    fn leave(p: Place, a: A, n: u1) !?Kept.Left {
+        const io = p.shelf.io;
+        var file: File = .{
+            .io = io,
+            .tmp = try publication.stage(io, Io.Dir.cwd(), try fileOf(a, p.path, n), &.{}, .{
+                .kind = .private,
+                .make_path = true,
+            }),
+        };
+        defer file.tmp.deinit(io);
+        const left = try p.kept.save(a, n, .{ .of = &file, .put = File.put }) orelse return null;
+        const failed = file.failed.load(.monotonic);
+        if (failed != 0) return @as(Io.File.WritePositionalError, @errorCast(@errorFromInt(failed)));
+        try publication.replace(io, &file.tmp, false);
+        if (left.file == 0) {
+            Io.Dir.cwd().deleteFile(io, try fileOf(a, p.path, 1)) catch |err| if (err != error.FileNotFound) return err;
+        }
+        return left;
+    }
+
+    const File = struct {
+        io: Io,
+        tmp: Io.File.Atomic,
+        failed: std.atomic.Value(u16) = .init(0),
+
+        fn put(context: *anyopaque, at: u64, bytes: []const u8) void {
+            const f: *File = @ptrCast(@alignCast(context));
+            f.tmp.file.writePositionalAll(f.io, bytes, at) catch |err| f.failed.store(@intFromError(err), .monotonic);
+        }
+    };
 };

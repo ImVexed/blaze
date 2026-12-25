@@ -497,6 +497,7 @@ const Rig = struct {
     pool: *WorkPool,
     lanes: u32,
     app: S = "app",
+    archives: []const mono.Archive = &.{},
     /// By file and row, the body that `mono.Product.standing` said to be there, in lasting numbers.
     stood: *std.AutoHashMapUnmanaged(struct { [32]u8, u32 }, u64),
 
@@ -682,10 +683,10 @@ const Rig = struct {
     }
 
     fn make(rig: Rig, a: A, mem: A, db: *session.Database, root: *const names.Crate, by: ?*Program, said: *Said) !void {
-        var product: mono.Product = .{ .roots = &.{.{
-            .name = "start",
-            .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } },
-        }} };
+        var product: mono.Product = .{
+            .archives = rig.archives,
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+        };
         var shelf: ?@import("instances.zig").Shelf = if (by) |x|
             .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps }
         else
@@ -701,6 +702,7 @@ const Rig = struct {
                 .pool = rig.pool,
             });
         defer if (place == null) kept_.close();
+        kept_.at_once = 3;
         said.stands = kept_.proof != null;
         try expectKnown(mem, kept_, .{ .pool = rig.pool });
         product.kept = try kept_.keeper();
@@ -1118,7 +1120,7 @@ test "rust.reuse an image stays when a build finds out more about the library, a
     }
 }
 
-test "rust.reuse a build follows the last program where only bodies were edited" {
+test "rust.reuse a build follows the last program" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const items =
@@ -1153,8 +1155,7 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         "mine\"] #[used] pub static M:i32=3; extern \"C\" { #[link_name=\"" ++
         (if (mac) "\\x01section$start$__DATA$" else "__start_") ++
         "mine\"] static START:i32; }";
-    const other = "more than the bodies of functions changed";
-    const gone = "a function of the last program names something that is gone";
+    const made_for = "what the program made for itself can be another one now";
     const older = "the instances are of another program";
     const closed = "the program has a table or a shim of a closure that is another one now";
     // Why the build did not follow the last program, or null. `grown`: an edited function asks for something else than
@@ -1163,6 +1164,8 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         lib: Lib = .{},
         part: S = "both(1, super::here())",
         other: [2]S = .{ "", "" },
+        /// The module is in `part/mod.rs`.
+        moved: bool = false,
         walked: ?S = null,
         grown: bool = false,
         made: ?usize = null,
@@ -1254,20 +1257,20 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         // Around a closure, and in it.
         .{ .lib = .{ .a = "both(2, N)", .c = "both(1, with(|_y| 5))" } },
         .{ .lib = .{ .a = "both(2, N)", .c = "both(1, with(|_y| 6))" } },
-        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 6), with(|_y| 5))" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 6), with(|_y| 5))" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))" } },
         // A new closure is behind all others until a body that nobody can put in has the build read everything.
-        .{ .lib = .{ .a = "both(2, N)", .d = unput ++ "both(1, with(|_y| 1))" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .d = unput ++ "both(1, with(|_y| 1))" }, .grown = true },
         .{
             .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))", .d = "both(1, with(|_y| 1))" },
-            .walked = other,
+            .grown = true,
         },
         .{ .lib = .{
             .a = "both(2, N)",
             .c = "both(with(|_y| 7), with(|_y| 5))",
             .d = unput ++ "both(1, with(|_y| 1))",
         } },
-        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
         // A table of a closure has the size of what it captures.
         .{ .lib = .{ .a = "both(2, N)", .c = "let k = 5; object(&|_y| k)" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; object(&|_y| k)" } },
@@ -1275,15 +1278,15 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         // Also one that captures another closure.
         .{
             .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = move |_y: i32| k; object(&move |y| g(y))" },
-            .walked = other,
+            .grown = true,
         },
         .{
             .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = |_y: i32| k; object(&move |y| g(y))" },
             .walked = closed,
         },
-        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)" }, .walked = made_for },
         // A pointer to a closure.
-        .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |y| y; f(3)" }, .walked = gone },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |y| y; f(3)" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |_y| 4; f(3)" } },
         .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
         // A constant that the body has a pointer to, and one that it works out.
@@ -1291,13 +1294,13 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = &6; both(with(|_y| 5), *r)" }, .grown = true },
         .{
             .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &7 }; both(with(|_y| 5), *r)" },
-            .walked = other,
+            .grown = true,
         },
         .{
             .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &8 }; both(with(|_y| 5), *r)" },
             .grown = true,
         },
-        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
         // Two calls report the place of one macro, then each its own, and the other way round.
         .{ .lib = .{ .a = "both(2, N)", .d = "both(here(), here())" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .d = "both(here(),\nhere())" } },
@@ -1314,26 +1317,34 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         },
         .{ .other = .{ "{f(1)}", "{both(2, f(1))}" }, .part = "both(3, super::here())", .lib = .{ .a = "both(3, N)" } },
         .{ .other = .{ "{f(1)}", "{f(1)}" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
-        .{ .other = .{ "both(self.0, 2)", "both(self.0, 3)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        // What reports a place says which file it is in. The same text in another one, and then in the first one again
+        // with an edit of the function that reports it.
+        .{ .lib = .{ .a = "both(3, N)" }, .moved = true, .walked = "a caller location is in another file" },
+        .{ .lib = .{ .a = "both(3, N)" }, .part = "both(2, super::here())", .grown = true },
+        .{ .lib = .{ .a = "both(4, N)" }, .part = "both(2, super::here())" },
+        .{ .other = .{ "both(self.0, 2)", "both(self.0, 3)" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
         // A static, a constant, a signature and an impl say more than their function.
-        .{ .other = .{ "STEP:i32=3", "STEP:i32=4" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
-        .{ .other = .{ "N:i32=7", "N:i32=8" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
-        .{ .other = .{ "spare(x:i32)", "spare(x:i32, _y:i32)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .other = .{ "STEP:i32=3", "STEP:i32=4" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
+        .{ .other = .{ "N:i32=7", "N:i32=8" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
+        .{ .other = .{ "spare(x:i32)", "spare(x:i32, _y:i32)" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
         .{
             .other = .{ "impl Of for One {", "impl Of for i32 { fn of(&self)->i32 {1} } impl Of for One {" },
             .lib = .{ .a = "both(3, N)" },
-            .walked = other,
+            .grown = true,
         },
         // Nobody keeps a function with a value that follows from a line, or the program with it, and an edit above that
         // line can change a static.
-        .{ .lib = .{ .a = "both(3, N)", .b = "both(3, W)", .rest = line }, .walked = other },
+        .{ .lib = .{ .a = "both(3, N)", .b = "both(3, W)", .rest = line }, .grown = true },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, W)", .rest = line } },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, V)", .rest = line } },
         .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, V)", .rest = line } },
         .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, *P)", .rest = line } },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, *P)", .rest = line } },
         // One that is in the program although nobody asks for it. The last program that is kept is an older one then.
-        .{ .lib = .{ .a = "\nboth(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = other },
+        .{
+            .lib = .{ .a = "\nboth(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" },
+            .walked = "a definition that nobody asks for changed",
+        },
         .{ .lib = .{ .a = "both(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = older },
         // The same definitions in another order.
         .{ .lib = .{ .a = "both(3, N)" }, .walked = older },
@@ -1343,20 +1354,23 @@ test "rust.reuse a build follows the last program where only bodies were edited"
                 "pub static FAR:[i32;2]=[4,5]; pub static STEP:i32=3;",
             },
             .lib = .{ .a = "both(3, N)" },
-            .walked = other,
+            .grown = true,
         },
         // A pointer to a function that wants to know its caller gives the place where the function is declared.
-        .{ .lib = .{ .a = "both(3, N)", .b = "let f: fn()->i32 = late; f()", .rest = late }, .walked = other },
+        .{ .lib = .{ .a = "both(3, N)", .b = "let f: fn()->i32 = late; f()", .rest = late }, .grown = true },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "let f: fn()->i32 = late; f()", .rest = late } },
         // A function that asks for the ends of a section is in no file.
-        .{ .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 2) })", .rest = bounds }, .walked = other },
+        .{
+            .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 2) })", .rest = bounds },
+            .walked = made_for,
+        },
         .{
             .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds },
             .walked = "the program makes an edited function for itself",
         },
         .{ .lib = .{ .a = "both(5, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds } },
         // So many that the build writes the first file again, and then on from there.
-        .{ .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(3, N)" }, .walked = made_for },
         .{
             .other = .{ "{both(x, x)}", "{both(x, 1)}" },
             .lib = .{ .a = "both(3, N)" },
@@ -1364,7 +1378,11 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         },
         .{ .other = .{ "{both(x, x)}", "{both(x, 1)}" }, .lib = .{ .a = "both(4, N)" } },
         // More than a body.
-        .{ .lib = .{ .rest = "pub fn unused()->i32 {1}" }, .walked = other },
+        .{
+            .other = .{ "{both(x, x)}", "{both(x, 1)}" },
+            .lib = .{ .a = "both(4, N)", .rest = "pub fn unused()->i32 {1}" },
+            .grown = true,
+        },
     };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1390,10 +1408,14 @@ test "rust.reuse a build follows the last program where only bodies were edited"
             .{ own, x.a, x.b, x.c, x.d, x.rest },
         );
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib });
+        const places = [_]S{ "app/src/part.rs", "app/src/part/mod.rs" };
+        try tmp.dir.createDirPath(t.io, "app/src/part");
         try tmp.dir.writeFile(t.io, .{
-            .sub_path = "app/src/part.rs",
+            .sub_path = places[@intFromBool(row.moved)],
             .data = try fmt.allocPrint(a, "use super::*; pub fn inner()->i32 {{{s}}}", .{row.part}),
         });
+        tmp.dir.deleteFile(t.io, places[@intFromBool(!row.moved)]) catch |err|
+            if (err != error.FileNotFound) return err;
         errdefer debug.print("step {d}\n", .{n});
         const whole = try rig.run(a, false, true);
         const again = try rig.run(a, true, true);
@@ -1411,6 +1433,194 @@ test "rust.reuse a build follows the last program where only bodies were edited"
             try t.expect(std.mem.eql(u8, last.code, again.code) and std.mem.eql(u8, last.data, again.data));
         }
         last = again;
+    }
+}
+
+test "rust.reuse a build that follows any edits makes the program of a build from nothing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const core =
+        \\#[lang="panic_location"] pub struct Location<'a> {filename:&'a str,pub line:u32,pub col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;
+        \\#[lang="unsize"] pub trait Unsize<T:?Sized> {} #[lang="coerce_unsized"] pub trait CoerceUnsized<T> {} impl<'a,T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<&'a U> for &'a T {}
+        \\pub trait Of { fn of(&self)->i32; fn twice(&self)->i32 {both(self.of(), self.of())} }
+        \\pub fn both(_a:i32,b:i32)->i32 {b} pub fn any<T:Of>(x:T)->i32 {x.twice()} pub fn dynamic(x:&dyn Of)->i32 {x.of()}
+        \\#[track_caller] pub fn here()->i32 {both(caller_location().line as i32, caller_location().col as i32)}
+        \\pub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn object(f:&dyn Fn(i32)->i32)->i32 {f(1)}
+        \\macro_rules! many { ($($n:ident)*)=>{$(pub fn $n(x:i32)->i32 {both(x, x)})* pub fn all()->i32 {$(both($n(1), 0);)* 1}} }
+        \\many!(m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m30 m31 m32 m33 m34 m35 m36 m37 m38 m39);
+        \\
+    ;
+    // Something that the crate can have, and what a function then asks of it.
+    const Way = struct { items: S = "", asks: S };
+    // One of each is there. The first ones stand before all other items.
+    const parts = [_][]const Way{
+        &.{
+            .{ .asks = "0" },
+            .{ .items = "pub fn front(x:i32)->i32 {both(x, 1)}", .asks = "front(x)" },
+            .{ .items = "pub fn front(x:i32, y:i32)->i32 {both(x, y)}", .asks = "front(x, 1)" },
+            .{ .items = "pub fn unused()->i32 {1} pub fn front<T>(_x:T)->i32 {2}", .asks = "front(x)" },
+            .{ .items = "pub static NEW:i32=9; pub fn front(x:i32)->i32 {both(x, NEW)}", .asks = "front(x)" },
+            .{ .items = "pub const NEW:i32=9; pub fn front(x:i32)->i32 {both(x, NEW)}", .asks = "both(1, front(x))" },
+            .{ .items = "pub fn unused()->i32 {1}", .asks = "1" },
+            .{ .items = "#[no_mangle] pub fn front(x:i32)->i32 {both(x, 3)}", .asks = "front(x)" },
+        },
+        &.{
+            .{ .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {self.0} }", .asks = "any(S(x))" },
+            .{ .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {3} }", .asks = "any(S(x))" },
+            .{
+                .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {self.0} fn twice(&self)->i32 {4} }",
+                .asks = "any(S(x))",
+            },
+            .{
+                .items = "pub struct S(pub u8, pub i32); impl Of for S { fn of(&self)->i32 {self.1} }",
+                .asks = "any(S(1, x))",
+            },
+            .{
+                .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {self.0} }",
+                .asks = "dynamic(&S(x))",
+            },
+            .{
+                .items = "pub struct S(pub u8, pub i32); impl Of for S { fn of(&self)->i32 {self.1} }",
+                .asks = "dynamic(&S(1, x))",
+            },
+            .{ .items = "impl Of for i32 { fn of(&self)->i32 {*self} }", .asks = "any(x)" },
+        },
+        &.{
+            .{ .items = "pub static ONE:i32=5; pub static TWO:i32=6;", .asks = "both(ONE, TWO)" },
+            .{ .items = "pub static ONE:i32=5; pub static TWO:i32=6;", .asks = "both(TWO, ONE)" },
+            .{ .items = "pub static TWO:i32=6; pub static ONE:i32=5;", .asks = "both(ONE, TWO)" },
+            .{ .items = "pub static ONE:i32=7; pub static TWO:&i32=&ONE;", .asks = "both(ONE, *TWO)" },
+            .{ .items = "pub static ONE:i32=7;", .asks = "ONE" },
+            .{ .items = "#[thread_local] pub static ONE:i32=7;", .asks = "ONE" },
+        },
+        &.{
+            .{ .asks = "with(|y| y)" },
+            .{ .asks = "with(|y| both(y, 2))" },
+            .{ .asks = "both(with(|y| y), with(|_y| 3))" },
+            .{ .asks = "{let k = x; with(|_y| k)}" },
+            .{ .asks = "{let k = x; object(&|_y| k)}" },
+            .{ .asks = "{let k = x; object(&move |_y| k)}" },
+            .{ .items = "fn inner(x:i32)->i32 {x}", .asks = "{let f: fn(i32)->i32 = inner; f(4)}" },
+        },
+        &.{
+            .{ .items = "pub fn tail()->i32 {here()}", .asks = "tail()" },
+            .{ .items = "\n\npub fn tail()->i32 {here()}", .asks = "tail()" },
+            .{ .items = "#[track_caller] pub fn tail()->i32 {here()}", .asks = "tail()" },
+            .{ .items = "#[cold] #[inline(never)] pub fn tail()->i32 {both(here(),\nhere())}", .asks = "tail()" },
+            .{ .items = "#[track_caller] pub fn tail()->i32 {here()}", .asks = "{let f: fn()->i32 = tail; f()}" },
+            .{ .items = "pub mod low { pub fn tail()->i32 {super::here()} }", .asks = "low::tail()" },
+            .{ .items = "pub fn tail()->i32 {fn low()->i32 {here()} low()}", .asks = "tail()" },
+            .{
+                .items = "pub struct P(pub i32); #[track_caller] pub fn tail(_x:P)->i32 {here()}",
+                .asks = "{let f: fn(P)->i32 = tail; f(P(1))}",
+            },
+            .{
+                .items = "pub struct P(pub u8, pub i32); #[track_caller] pub fn tail(_x:P)->i32 {here()}",
+                .asks = "{let f: fn(P)->i32 = tail; f(P(1, 2))}",
+            },
+        },
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::all(), app::asks(x)) }",
+    });
+    var random = std.Random.DefaultPrng.init(7);
+    const r = random.random();
+    var now: [parts.len]usize = @splat(0);
+    var followed: usize = 0;
+    var grown: usize = 0;
+    const steps = 80;
+    for (0..steps) |n| {
+        for (0..r.intRangeAtMost(usize, 1, 2)) |_| {
+            const i = r.uintLessThan(usize, parts.len);
+            now[i] = r.uintLessThan(usize, parts[i].len);
+        }
+        const x = [_]Way{ parts[0][now[0]], parts[1][now[1]], parts[2][now[2]], parts[3][now[3]], parts[4][now[4]] };
+        const lib = try fmt.allocPrint(
+            a,
+            "#![feature(lang_items,intrinsics,thread_local)] {s} {s}pub fn asks(x:i32)->i32 {{both({s}, both({s}, both({s}, both({s}, {s}))))}} {s} {s} {s} {s}\n",
+            .{
+                x[0].items, core,       x[0].asks,  x[1].asks, x[2].asks, x[3].asks, x[4].asks, x[1].items,
+                x[2].items, x[3].items, x[4].items,
+            },
+        );
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib });
+        errdefer debug.print("step {d} {any}\n", .{ n, now });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("{s}\n{s}{s}\n", .{ again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        followed += @intFromBool(again.walked == null);
+        grown += @intFromBool(again.grown);
+    }
+    // Else this shows little.
+    errdefer debug.print("{d} followed, {d} grown\n", .{ followed, grown });
+    try t.expect(grown >= steps / 4);
+}
+
+test "rust.reuse a build follows the last program where it links compiled C" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const t = std.testing;
+    const items =
+        \\#![feature(lang_items,thread_local)] pub fn both(_a:i32,b:i32)->i32 {b} pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} } pub fn any<T:Of>(x:T)->i32 {x.of()}
+        \\pub static STEP:i32=3; pub static NEAR:&i32=&STEP; pub static mut WRITTEN:[i32;5]=[4;5]; #[thread_local] pub static TICK:i32=11; #[thread_local] pub static TOCK:i32=12;
+        \\// Its code reads the address of its data from a slot.
+        \\#[link(name="slot",kind="static")] unsafe extern "C" { fn count()->i32; } pub fn asked()->i32 {both(TICK, unsafe {count()})}
+        \\macro_rules! many { ($($n:ident)*)=>{$(pub fn $n(x:i32)->i32 {both(x, x)})* pub fn all()->i32 {$(both($n(1), 0);)* 1}} }
+        \\many!(m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m30 m31 m32 m33 m34 m35 m36 m37 m38 m39);
+        \\
+    ;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    rig.archives = &.{.{ .name = "slot", .bytes = @embedFile("../rust/tests/x86_64-linux-gnu-slot.a") }};
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::a(x), app::both(app::all(), app::asked())) }",
+    });
+    // Each asks for something that moves the data of the archive, or for nothing new.
+    for ([_]S{
+        "x",
+        "both(1, x)",
+        "both(2, x)",
+        "both(STEP, x)",
+        "both(*NEAR, x)",
+        "both(unsafe { let [_, w, _, _, _] = WRITTEN; w }, *NEAR)",
+        "both(TOCK, 1)",
+        "any(One(x))",
+        "both(4, any(One(x)))",
+        "x",
+    }, 0..) |text, n| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "{s}pub fn a(x:i32)->i32 {{{s}}}", .{ items, text }),
+        });
+        errdefer debug.print("step {d} {s}\n", .{ n, text });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("{s}\n{s}{s}\n", .{ again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqualStrings(switch (n) {
+            0 => "nobody kept the last program",
+            6 => "a thread-local is new",
+            else => "followed",
+        }, again.walked orelse "followed");
     }
 }
 

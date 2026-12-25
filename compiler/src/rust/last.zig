@@ -6,7 +6,9 @@
 //! again asks the program for and says to its callers (`Kept.asks`), what the tables and functions that the program
 //! makes for itself see of closures (`Kept.says`), and which caller locations are one record, for an edit moves the
 //! lines below it. A function that asks for something else gets that as in a new program, but for all that the last one
-//! has: `grown.zig`. Whatever else is not the same, is a reason to walk the program as if it was new.
+//! has: `grown.zig`. That is also the way where a definition is new, gone (`definitions.zig`) or says something else to
+//! others, if nothing of that reaches what the program made for itself (`Kept.parts_hold`). Whatever else is not the
+//! same, is a reason to walk the program as if it was new.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const ids = @import("ids.zig");
@@ -18,8 +20,7 @@ const Kept = @import("kept.zig").Kept;
 const Text = @import("names/text.zig").Text;
 const Locations = @import("mono/locations.zig").Locations;
 const IdMap = @import("map.zig").Map;
-const Part = @import("types/reads.zig").Part;
-const parts = @import("facts.zig").parts;
+const definitions = @import("definitions.zig");
 const A = std.mem.Allocator;
 const Def = ids.Def;
 const ArrayList = std.ArrayList;
@@ -47,9 +48,7 @@ pub const Program = struct {
     /// The files that `moved` is about, which have other numbers. Zeros for one that is written after the program.
     files: [2]Key,
     shape: Key,
-    /// By position of a definition: `Facts.names`, and the digest of its body.
-    names: []const u128,
-    bodies: []const u128,
+    definitions: definitions.Definitions,
     /// By function, the name of the kept instance, or zero for one that is in `rest`.
     called: []const u128,
     /// By function, its row in the first file, or `no_row`.
@@ -112,6 +111,16 @@ pub const Program = struct {
     /// One that something in `rest` or in the tables is made for. `says` is `Kept.says`, or null for one that suspends.
     pub const Closure = struct { def: Def, says: ?Key };
     pub const Apart = struct { function: u32, asks: Key, known: Known };
+
+    comptime {
+        const moved = [_]S{ "owners", "spans", "threads", "sites", "closures" };
+        for (@typeInfo(Program).@"struct".field_names, @typeInfo(Program).@"struct".field_types) |name, F| {
+            const known = for (moved) |x| {
+                if (mem.eql(u8, x, name)) break true;
+            } else false;
+            if (definitions.holds(F) != known) @compileError("`Moved` has to find the definitions in `" ++ name ++ "`");
+        }
+    }
 };
 
 /// The numbers that a function's needs and data have in the program.
@@ -179,8 +188,6 @@ pub fn capture(k: *Kept, a: A, p: *const mono.Product, rewritten: [2]bool) !?Pro
         to.* = .{ .attrs = f.attrs, .heap = f.system_heap };
         if (name == 0) try rest.append(a, f.*);
     }
-    const bodies = try a.alloc(u128, facts.names.len);
-    for (bodies, 0..) |*to, i| to.* = facts.digests[i * parts + @backingInt(Part.body)];
     const places = try placesOf(k, a, linked.sites);
     var data: Data = undefined;
     inline for (comptime meta.fieldNames(Data)) |name| @field(data, name) = @field(p.module, name);
@@ -217,8 +224,7 @@ pub fn capture(k: *Kept, a: A, p: *const mono.Product, rewritten: [2]bool) !?Pro
         .root = id,
         .files = undefined,
         .shape = try k.shape(),
-        .names = facts.names,
-        .bodies = bodies,
+        .definitions = try .of(a, k.backing, facts),
         .called = called,
         .rows = &.{},
         .attrs = attrs,
@@ -460,18 +466,26 @@ pub fn follow(k: *Kept, l: *const Program, queue: *mono.Queue, workers: ?*work.W
         }
     }
     const facts = &k.reuse.facts;
-    if (!mem.eql(u128, l.names, facts.names) or !mem.eql(u8, &l.shape, &try k.shape())) {
-        return "more than the bodies of functions changed";
+    const now = try definitions.Now.of(queue.scratch, k.backing, &l.definitions, facts) orelse
+        return "the program has other crates";
+    const declared = now.at != null or !mem.eql(u8, &l.shape, &try k.shape());
+    if (declared) {
+        if (!k.parts_hold) return "what the program made for itself can be another one now";
+        if (l.definitions.rooted != try definitions.rootedIn(k.backing, facts)) {
+            return "a definition that nobody asks for changed";
+        }
     }
+    const moved: definitions.Moved = try .of(queue.a, &now, l);
     var f: Follow = .{
         .k = k,
-        .l = l,
+        .l = moved.program,
         .queue = queue,
         .pool = pool,
         .a = queue.a,
-        .edited = try .initEmpty(queue.scratch, facts.names.len),
+        .edited = try now.edited(queue.scratch),
+        .declared = declared,
+        .moved = moved,
     };
-    for (l.bodies, 0..) |digest, i| if (digest != facts.digests[i * parts + @backingInt(Part.body)]) f.edited.set(i);
     return f.run();
 }
 
@@ -481,8 +495,11 @@ pub const Follow = struct {
     queue: *mono.Queue,
     pool: *work.WorkPool,
     a: A,
-    /// By position, the definitions whose body is another one.
+    /// By position, the definitions that are new or are no longer what they were.
     edited: std.DynamicBitSetUnmanaged,
+    /// More changed than the bodies of functions.
+    declared: bool,
+    moved: definitions.Moved,
     /// By function: a row that holds in the first file, a place in `Program.rest`, or in `again`.
     from: []From = &.{},
     /// Functions that are made again, or are in the second file.
@@ -496,12 +513,14 @@ pub const Follow = struct {
     pub const From = packed struct(u32) { at: u30, kind: enum(u2) { first, rest, again, gone } };
     const Other = struct {
         function: u32,
-        asks: Key,
-        known: Known,
+        asks: Key = @splat(0),
+        known: Known = .{ .needs = &.{}, .data = &.{} },
         summary: ?record.Summary = null,
         made: ?record.Ahead.Made = null,
         key: T = undefined,
         numbers: []const u32 = &.{},
+        /// It is of something that is gone, so nobody can ask for it.
+        lost: bool = false,
     };
     pub const Patch = struct { offset: u32, line: u32, column: u32 };
 
@@ -513,6 +532,7 @@ pub const Follow = struct {
 
     fn run(f: *Follow) !?S {
         var timer = @import("../accel/platform.zig").Timer.start();
+        if (!f.starts()) return "the program starts with another function";
         if (try f.choose()) |why| return why;
         timer.lap("last choose");
         if (try f.remember()) |why| return why;
@@ -521,7 +541,8 @@ pub const Follow = struct {
         const others = try f.remake(&ahead);
         if (others == .refused) return others.refused;
         timer.lap("last remake");
-        if (others == .same and try f.locate(true) == null) {
+        // A declaration can limit what a function does, and only a function that is made again is asked for that.
+        if (others == .same and !f.declared and try f.locate(true) == null) {
             timer.lap("last locate");
             for (f.others.items) |*x| try f.link(x);
             const why = try f.finish(f.l) orelse {
@@ -542,9 +563,35 @@ pub const Follow = struct {
             f.forget();
             return why;
         }
-        if (!p.valued) f.k.next = p.*;
+        // What the files say of the parts stays about the last program that one can go on from.
+        const read = if (f.queue.own) |own| own.close() else null;
+        f.queue.own = null;
+        if (!p.valued) {
+            f.k.next = p.*;
+            f.k.parts = read;
+        }
         timer.lap("last finish");
         return null;
+    }
+
+    fn starts(f: *const Follow) bool {
+        const owners = f.l.owners;
+        const q = f.queue;
+        if (q.jobs.items.len != 0) {
+            for (q.jobs.items, 0..) |job, i| {
+                if (i >= owners.len or owners[i] != q.ts.get(job.key).fn_def.def) return false;
+            }
+            return true;
+        }
+        const root = q.root.?;
+        const main = if (root.harness != Def.none)
+            root.harness
+        else
+            (@import("items/entry.zig").find(q.q, root) catch null) orelse return false;
+        // What starts the program comes before it.
+        return for (owners[0..@min(owners.len, 2)]) |d| {
+            if (d == main) break true;
+        } else false;
     }
 
     /// Says where each function comes from.
@@ -571,7 +618,7 @@ pub const Follow = struct {
                 continue;
             }
             to.* = .{ .at = @intCast(f.others.items.len), .kind = .again };
-            try f.others.append(f.queue.scratch, .{ .function = @intCast(i), .asks = undefined, .known = undefined });
+            try f.others.append(f.queue.scratch, .{ .function = @intCast(i) });
         }
         try f.find();
         var made: usize = 0;
@@ -616,13 +663,17 @@ pub const Follow = struct {
                 }
             }
         }
-        const keys = try f.queue.scratch.alloc(T, f.others.items.len);
-        for (keys, f.others.items) |*to, *x| to.* = x.key;
-        try ahead.these(keys);
+        var keys: ArrayList(T) = try .initCapacity(f.queue.scratch, f.others.items.len);
+        for (f.others.items) |*x| if (!x.lost) keys.appendAssumeCapacity(x.key);
+        try ahead.these(keys.items);
         var symbols: std.StringHashMapUnmanaged(u32) = .empty;
         for (f.l.module.extern_syms.items, 0..) |name, i| try symbols.put(f.queue.scratch, name, @intCast(i));
         var same = true;
         for (f.others.items) |*x| {
+            if (x.lost) {
+                same = false;
+                continue;
+            }
             const made = ahead.made.get(x.key) orelse
                 return .{ .refused = "an edited function has a fault, or is the program's to make" };
             if (made.from == null) return .{ .refused = "nobody keeps an edited function" };
@@ -656,10 +707,14 @@ pub const Follow = struct {
                     .{ .file = 0, .row = row }
                 else
                     return "a function of the last program is in no file";
-            const old = try k.old(&k.sides[0], newest) orelse
-                return "a function of the last program names something that is gone";
+            const old = try k.old(&k.sides[0], newest) orelse {
+                x.lost = true;
+                continue;
+            };
             x.key = old.key;
-            x.summary = old.record.result.code.?.summary;
+            // Where its body named what is gone, it asks for something else now.
+            const record_then = old.record orelse continue;
+            x.summary = record_then.result.code.?.summary;
             if (apart.get(x.function)) |known| {
                 x.asks = known.asks;
                 x.known = known.known;
@@ -668,10 +723,10 @@ pub const Follow = struct {
             // When the last program was kept, it was in the first file.
             const row = f.l.rows[x.function];
             if (row == no_row) return "a function of the last program is in no file";
-            const first = try k.old(&k.sides[0], .{ .file = 0, .row = @intCast(row) }) orelse
-                return "a function of the last program names something that is gone";
-            const code = &first.record.result.code.?;
-            x.asks = try k.asks(first.key, first.record) orelse return "a file has what it cannot have";
+            const first = try k.old(&k.sides[0], .{ .file = 0, .row = @intCast(row) });
+            const then = (if (first) |it| it.record else null) orelse continue;
+            const code = &then.result.code.?;
+            x.asks = try k.asks(first.?.key, then) orelse return "a file has what it cannot have";
             x.known = try .of(f.a, code, try f.numbersOf(x.function, code));
         }
         return null;
@@ -707,13 +762,19 @@ pub const Follow = struct {
         for (changed, l.files_of_sites) |*to, x| to.* = now.get(x.name) != x.state;
         var there: Records = .{ .f = f };
         var nodes: Nodes = .{ .k = k, .a = scratch };
+        // The files of those that edited functions had.
+        var files: IdMap(u32, u128) = .empty;
         for (l.sites) |*x| {
             if (changed[x.file]) {
+                const file = l.files_of_sites[x.file].name;
                 const site: Site = switch (x.node) {
                     .unknown => return "a caller location stands in no function that is known",
                     .declared => @import("mono/dispatch.zig").definitionSite(f.queue.q, x.item),
                     // What it asks for now is in `others`.
-                    .of => |n| if (f.isEdited(x.item)) continue else blk: {
+                    .of => |n| if (f.isEdited(x.item)) {
+                        try files.put(scratch, x.offset, file);
+                        continue;
+                    } else blk: {
                         const place = (try nodes.of(x.item))[n];
                         break :blk .{
                             .crate = x.item.crate,
@@ -724,7 +785,7 @@ pub const Follow = struct {
                         };
                     },
                 };
-                if (try there.add(site, x.called, x.offset)) |why| return why;
+                if (try there.add(site, x.called, x.offset, file)) |why| return why;
             }
         }
         if (!same) return null;
@@ -733,7 +794,7 @@ pub const Follow = struct {
                 if (need == .site) {
                     if (need.site.site.crate < k.reuse.facts.crates) continue;
                     if (n == unknown) return "a caller location that nobody names";
-                    if (try there.add(need.site.site, need.site.called, n)) |why| return why;
+                    if (try there.add(need.site.site, need.site.called, n, files.get(n))) |why| return why;
                 }
             }
         }
@@ -754,7 +815,8 @@ pub const Follow = struct {
 
         const Place = struct { file: u128, line: u32, column: u32 };
 
-        fn add(r: *Records, site: Site, called: bool, offset: u32) !?S {
+        /// `file`: the one that the record names. An edit can move its line there, and no other file has its text.
+        fn add(r: *Records, site: Site, called: bool, offset: u32, file: ?u128) !?S {
             const f = r.f;
             const at = try Locations.in(f.k.db.crates.unkept[site.crate], site, called);
             const where = at.text.noted(at.byte);
@@ -763,6 +825,7 @@ pub const Follow = struct {
                 .line = where.line,
                 .column = where.column,
             };
+            if (file) |name| if (name != place.file) return "a caller location is in another file";
             const there = try r.by_place.getOrPut(f.queue.scratch, place);
             if (there.found_existing and there.value_ptr.* != offset) return "two caller locations are one now";
             there.value_ptr.* = offset;
@@ -787,6 +850,7 @@ pub const Follow = struct {
     fn link(f: *Follow, x: *Other) !void {
         const k = f.k;
         const code = &x.made.?.record.result.code.?;
+        std.debug.assert(!x.lost);
         var it = if (x.made.?.from.? == .held) code.function else try record.link(f.a, code, x.numbers);
         if (x.made.?.from.? == .held) _ = record.number(&it, code.sites, x.numbers);
         std.debug.assert(f.from[x.function].kind == .again and f.from[x.function].at == f.again.items.len);
@@ -800,6 +864,7 @@ pub const Follow = struct {
         const k = f.k;
         const a = f.a;
         const out = f.queue.out;
+        if (f.moved.left(p)) return nameless;
         out.module = .{ .word = out.module.word };
         const map = if (p.map) |*m| m else null;
         if (map) |m| {
