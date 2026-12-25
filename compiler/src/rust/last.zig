@@ -296,7 +296,6 @@ pub fn standingIn(
     left: ?Kept.Left,
     next: ?*const Program,
 ) !?mono.Standing {
-    const linked = p.linked orelse return null;
     const new = if (left) |x| x.rows else null;
     const about, const numbers = if (new != null) .{ left.?.about, k.numbers } else .{ k.rows_id, k.heads[0][1] };
     for ([_]Key{ numbers, k.root }) |x| if (mem.allEqual(u8, &x, 0)) return null;
@@ -313,6 +312,7 @@ pub fn standingIn(
         }
         return .{ .file = file, .rows = rows, .numbers = k.standing.numbers };
     }
+    const linked = p.linked orelse return null;
     const rows = try a.alloc(u32, p.module.functions.items.len);
     @memset(rows, no_row);
     for (k.used.items, 0..) |*x, i| {

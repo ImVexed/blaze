@@ -1495,21 +1495,23 @@ test "rust.reuse a build that follows the last program can write all instances a
     });
     var values: [40]usize = @splat(0);
     var first: Rig.Said = .{ .text = "" };
+    const Files = enum { new, same, more };
     // How many functions are edited, and what one of them calls.
-    for ([_]struct { usize, S, bool }{
-        .{ 0, "x", true },
-        .{ 1, "x", false },
-        .{ 12, "x", true },
-        .{ 1, "x", false },
-        .{ 12, "spare(x)", true },
-        .{ 2, "spare(x)", false },
-        .{ 12, "x", true },
-        .{ 1, "far(x)", false },
-        .{ 12, "spare(x)", true },
-        .{ 1, "spare(x)", false },
+    for ([_]struct { usize, S, Files }{
+        .{ 0, "x", .new },
+        .{ 1, "x", .same },
+        .{ 12, "x", .more },
+        .{ 1, "x", .same },
+        .{ 12, "spare(x)", .more },
+        .{ 2, "spare(x)", .same },
+        // Most rows would be empty.
+        .{ 12, "x", .new },
+        .{ 1, "far(x)", .same },
+        .{ 12, "spare(x)", .more },
+        .{ 1, "spare(x)", .same },
     }, 0..) |step, n| {
         errdefer debug.print("step {d}\n", .{n});
-        const edits, const called, const renewed = step;
+        const edits, const called, const written = step;
         for (values[0..edits]) |*x| x.* = n;
         var lib: Io.Writer.Allocating = .init(a);
         const w = &lib.writer;
@@ -1525,14 +1527,11 @@ test "rust.reuse a build that follows the last program can write all instances a
         const again = try rig.run(a, true, true);
         try t.expectEqualSlices(u8, whole.code, again.code);
         try t.expectEqualStrings(whole.data, again.data);
-        try t.expectEqual(renewed, again.renewed);
-        if (n == 0) {
-            first = again;
-            continue;
-        }
-        try t.expectEqualStrings("followed", again.walked orelse "followed");
-        try t.expectEqualSlices(u8, &first.about, &again.about);
-        if (renewed) try t.expect(again.standing >= first.standing);
+        try t.expectEqual(written != .same, again.renewed);
+        if (n != 0) try t.expectEqualStrings("followed", again.walked orelse "followed");
+        try t.expectEqual(written == .new, !std.mem.eql(u8, &first.about, &again.about));
+        if (written != .same) try t.expect(again.standing >= first.standing);
+        if (written == .new) first = again;
     }
 }
 
