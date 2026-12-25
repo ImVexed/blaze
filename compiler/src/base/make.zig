@@ -1,9 +1,11 @@
-//! `make`, as GNU's manual says it, one job at a time so that every run does the same things in the same order. What it
-//! has no answer for (archive members, `.ONESHELL`, plugins) is refused by name.
+//! `make`, as GNU's manual says it. Without `-j` it runs one recipe at a time, so that every run does the same things
+//! in the same order. With `-j`, recipes that do not need each other run beside each other. What it has no answer for
+//! (archive members, `.ONESHELL`, plugins) is refused by name.
 const std = @import("std");
 const tool = @import("tool.zig");
 const glob = @import("glob.zig");
 const sh = @import("sh.zig");
+const limits = @import("limits.zig");
 const c = std.c;
 const S = tool.S;
 const A = tool.A;
@@ -37,8 +39,10 @@ const File = struct {
     assigns: ArrayList(Assign) = .empty,
     /// The rules of `::`.
     double: ArrayList(Double) = .empty,
-    state: enum { new, busy, same, made } = .new,
+    state: enum { new, busy, running, same, made, failed } = .new,
 };
+/// A recipe that a process of its own runs, and when `target` was made before.
+const Job = struct { pid: c.pid_t, file: *File, target: S, old: ?i128 };
 const Double = struct { needs: []const S, first: []const S, recipe: ?Recipe };
 const Pattern = struct { targets: []const S, needs: []const S, first: []const S, recipe: Recipe, given: bool = false };
 const Found = struct { needs: []const S, first: []const S, recipe: Recipe, stem: S };
@@ -68,6 +72,9 @@ const Make = struct {
     file: S = "",
     deep: usize = 0,
     ran: bool = false,
+    /// How many recipes may run beside each other.
+    jobs: u32 = 1,
+    running: ArrayList(Job) = .empty,
 
     fn fail(m: *Make, comptime how: S, args: anytype) Error {
         m.t.out.flush() catch {};
@@ -530,6 +537,7 @@ const Make = struct {
         try env.put(m.a, "MAKELEVEL", try fmt.allocPrint(m.a, "{d}", .{level + 1}));
         var flags: ArrayList(u8) = .empty;
         try flags.appendSlice(m.a, m.shape);
+        if (m.jobs > 1) try flags.appendSlice(m.a, try fmt.allocPrint(m.a, " -j{d}", .{m.jobs}));
         if (m.given.len != 0) try flags.appendSlice(m.a, " --");
         for (m.given) |v| {
             try flags.append(m.a, ' ');
@@ -1136,7 +1144,40 @@ const Make = struct {
     }
 
     /// Whether the target is newer now than what was made before it.
+    /// Whether this changed it.
     fn update(m: *Make, name: S, by: S) Error!bool {
+        try m.ready(name, by);
+        return m.settled(name);
+    }
+
+    /// Waits for its recipe, if that runs.
+    fn settled(m: *Make, name: S) Error!bool {
+        const f = try m.entry(name);
+        while (f.state == .running) m.reap();
+        return if (f.state == .failed) error.Failed else f.state == .made;
+    }
+
+    /// Takes the result of the next recipe that ends.
+    fn reap(m: *Make) void {
+        var status: c_int = 0;
+        const pid = c.waitpid(-1, &status, 0);
+        if (pid < 0 and tool.errno() == .INTR) return;
+        for (m.running.items, 0..) |job, i| {
+            if (pid < 0 or job.pid == pid) {
+                _ = m.running.swapRemove(i);
+                job.file.state = if (pid < 0 or status != 0) .failed else m.changed(job.file, job.target, job.old);
+                return;
+            }
+        }
+    }
+
+    fn changed(m: *Make, f: *File, target: S, old: ?i128) @FieldType(File, "state") {
+        const now = if (f.phony) null else m.time(target);
+        return if (now == null or old == null or now.? != old.?) .made else .same;
+    }
+
+    /// Makes what it needs. Its own recipe can still run after this.
+    fn ready(m: *Make, name: S, by: S) Error!void {
         const f = try m.entry(name);
         switch (f.state) {
             .new => {},
@@ -1145,10 +1186,10 @@ const Make = struct {
                     2,
                     try fmt.allocPrint(m.a, "make: Circular {s} <- {s} dependency dropped.\n", .{ by, name }),
                 ) catch {};
-                return false;
+                return;
             },
-            .same => return false,
-            .made => return true,
+            .running, .same, .made => return,
+            .failed => return error.Failed,
         }
         f.state = .busy;
         errdefer f.state = .new;
@@ -1166,11 +1207,13 @@ const Make = struct {
         }
         try m.scopes.append(m.a, &scope);
         defer _ = m.scopes.pop();
-        var made = false;
         if (f.double.items.len != 0) {
+            var made = false;
             for (f.double.items) |d| {
-                made = try m.remake(name, f, d.needs, d.first, d.recipe, "", d.needs.len == 0) or made;
+                try m.remake(name, f, d.needs, d.first, d.recipe, "", d.needs.len == 0);
+                made = made or f.state == .made;
             }
+            f.state = if (made) .made else .same;
         } else {
             var recipe = f.recipe;
             var needs = f.needs.items;
@@ -1191,10 +1234,8 @@ const Make = struct {
                 else
                     m.fail("No rule to make target '{s}', needed by '{s}'", .{ name, by });
             }
-            made = try m.remake(name, f, needs, first, recipe, stem_, false);
+            try m.remake(name, f, needs, first, recipe, stem_, false);
         }
-        f.state = if (made) .made else .same;
-        return made;
     }
 
     fn remake(
@@ -1206,9 +1247,10 @@ const Make = struct {
         recipe: ?Recipe,
         stem_: S,
         always: bool,
-    ) Error!bool {
+    ) Error!void {
         const a = m.a;
-        for (first) |n| _ = try m.update(n, name);
+        for (first) |n| try m.ready(n, name);
+        for (first) |n| _ = try m.settled(n);
         const where = if (f.phony) name else try m.place(name);
         const old = if (f.phony) null else m.time(where);
         var stale = old == null or always or m.always;
@@ -1216,8 +1258,9 @@ const Make = struct {
         var unique: ArrayList(S) = .empty;
         var newer: ArrayList(S) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (needs) |n| try m.ready(n, name);
         for (needs) |n| {
-            const made = try m.update(n, name);
+            const made = try m.settled(n);
             const at = try m.place(n);
             try all.append(a, at);
             const again = (try seen.getOrPut(a, at)).found_existing;
@@ -1228,8 +1271,12 @@ const Make = struct {
                 stale = true;
             }
         }
-        if (!stale) return false;
-        const r = recipe orelse return old == null or newer.items.len != 0;
+        f.state = .same;
+        if (!stale) return;
+        const r = recipe orelse {
+            if (old == null or newer.items.len != 0) f.state = .made;
+            return;
+        };
         var scope: Scope = .empty;
         const target = if (old != null) where else name;
         const texts = [_]struct { S, S }{
@@ -1244,6 +1291,46 @@ const Make = struct {
         for (texts) |x| try scope.put(a, x[0], .{ .text = x[1], .simple = true, .origin = .automatic });
         try m.scopes.append(a, &scope);
         defer _ = m.scopes.pop();
+        if (m.jobs > 1 and f.double.items.len == 0 and m.apart(r)) {
+            while (m.running.items.len >= m.jobs) m.reap();
+            try m.running.append(a, .{ .pid = try m.fork(name, r), .file = f, .target = target, .old = old });
+            f.state = .running;
+            m.ran = true;
+            return;
+        }
+        // It can start as many processes as all others together.
+        while (m.running.items.len != 0) m.reap();
+        try m.follow(name, r);
+        f.state = m.changed(f, target, old);
+    }
+
+    /// Whether a process of its own can run it: it changes nothing that later recipes read here, and starts no `make`,
+    /// whose jobs would come on top of the others.
+    fn apart(m: *Make, r: Recipe) bool {
+        if (m.dry) return false;
+        for (r.lines) |line| {
+            for ([_]S{ "eval", "call", "MAKE", "make" }) |word| if (mem.find(u8, line, word) != null) return false;
+        }
+        return true;
+    }
+
+    fn fork(m: *Make, name: S, r: Recipe) Error!c.pid_t {
+        try m.t.out.flush();
+        const pid = c.fork();
+        if (pid < 0) return m.t.unsupported("so many processes at once", .{});
+        if (pid != 0) return pid;
+        m.jobs = 1;
+        const code: u8 = if (m.follow(name, r)) |_| 0 else |err| switch (err) {
+            error.Unsupported => @import("refuse.zig").now(m.t.why),
+            else => 2,
+        };
+        m.t.out.flush() catch c._exit(1);
+        c._exit(code);
+    }
+
+    /// Runs the lines of a recipe one after the other.
+    fn follow(m: *Make, name: S, r: Recipe) Error!void {
+        const a = m.a;
         m.line = r.line;
         for (r.lines) |raw| {
             // An expansion of several lines is that many commands.
@@ -1283,8 +1370,6 @@ const Make = struct {
                 if (!skip) return error.Failed;
             }
         }
-        const now = if (f.phony) null else m.time(target);
-        return now == null or old == null or now.? != old.?;
     }
 };
 
@@ -1330,6 +1415,11 @@ const Options = struct {
     dirs: ArrayList(S) = .empty,
     shape: ArrayList(u8) = .empty,
     said: bool = false,
+    jobs: u32 = 1,
+
+    fn atOnce(o: *Options, text: S) void {
+        o.jobs = @min(limits.jobs, if (text.len == 0) limits.jobs else @max(1, fmt.parseInt(u32, text, 10) catch 1));
+    }
 
     fn take(o: *Options, t: *tool.Tool, args: []const S, inherited: bool) Error!void {
         const a = t.a;
@@ -1358,12 +1448,15 @@ const Options = struct {
                 } else {
                     if (eql(w, "--") or
                         starts(u8, w, "--jobserver") or
-                        starts(u8, w, "--jobs") or
                         eql(w, "--no-print-directory") or
                         eql(w, "--print-directory") or
                         starts(u8, w, "--output-sync") or
                         starts(u8, w, "--warn"))
                     {
+                        continue;
+                    }
+                    if (eql(w, "--jobs") or starts(u8, w, "--jobs=")) {
+                        o.atOnce(w[@min(w.len, "--jobs=".len)..]);
                         continue;
                     }
                     if (starts(u8, w, "--directory=")) {
@@ -1380,10 +1473,21 @@ const Options = struct {
                 's', 'k', 'n', 'i', 'r', 'R', 'B', 'e' => |x| if (mem.findScalar(u8, o.shape.items, x) == null)
                     try o.shape.append(a, x),
                 'w' => {},
-                'j', 'l' => {
-                    // One job at a time, whatever is asked for.
-                    if (n + 1 == w.len and i + 1 < args.len and ascii.isDigit(args[i + 1][0])) i += 1;
+                'j', 'l' => |x| {
+                    var number: S = "";
+                    if (n + 1 == w.len and
+                        i + 1 < args.len and
+                        args[i + 1].len != 0 and
+                        ascii.isDigit(args[i + 1][0]))
+                    {
+                        i += 1;
+                        number = args[i];
+                    }
+                    const from = n + 1;
                     while (n + 1 < w.len and (ascii.isDigit(w[n + 1]) or w[n + 1] == '.')) n += 1;
+                    if (n + 1 != from) number = w[from .. n + 1];
+                    // The load of the machine is no matter of the script.
+                    if (x == 'j') o.atOnce(number);
                 },
                 'f', 'C', 'I', 'O' => |x| {
                     const v = if (n + 1 < w.len) w[n + 1 ..] else blk: {
@@ -1445,7 +1549,9 @@ fn go(t: *tool.Tool) Error!u8 {
     }
     // The first time what the files need may make a file that they include.
     for (0..4) |turn| {
-        var m: Make = .{ .t = t, .a = a, .given = o.given.items, .shape = o.shape.items };
+        var m: Make = .{ .t = t, .a = a, .given = o.given.items, .shape = o.shape.items, .jobs = o.jobs };
+        // Nobody else waits for what still runs after a failure.
+        defer while (m.running.items.len != 0) m.reap();
         for (o.shape.items) |x| switch (x) {
             's' => m.silent = true,
             'k' => m.keep = true,

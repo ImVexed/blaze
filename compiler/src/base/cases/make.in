@@ -93,3 +93,16 @@ make -f two.mk 2>/dev/null; echo $?; make -f two.mk A=7 one; echo $?; printf 'a:
 printf 'T=$(B$(V))\nB0=false\nB1=true\nV=1\ninclude made.mk\nall:\n\t@$(T) && echo $(X) from words\nmade.mk:\n\t@echo X=again > $@\n' | make -f - 2>/dev/null; echo $?
 printf 'a b: ; @echo $@\n' | make -f - b
 printf 'all:\n\t@echo "[$(MAKELEVEL)] $$MAKELEVEL"; test $(MAKELEVEL) = 2 || $(MAKE) -s -f level all\n' > level; make -s -f level all
+cat > beside.mk <<'EOF'
+# Each waits until the other one has started.
+all: one two
+	@echo $^ $(words $?)
+one two:
+	@echo > $@.here; for i in 1 2 3 4 5 6 7 8 9; do test -e $(filter-out $@,one two).here && break; sleep 1; done
+	@test -e $(filter-out $@,one two).here && echo > $@
+again:
+	@rm -f one* two*; $(MAKE) -s -f beside.mk
+EOF
+make -j2 -f beside.mk; echo $?; make -j 2 -f beside.mk; make -s -j2 -f beside.mk again; echo $?
+printf 'all: fails slow\n\t@echo never\nfails:\n\t@false\nslow:\n\t@sleep 1; echo slow\n' | make -j2 -f - 2>/dev/null; echo $?
+printf 'all: x.a x.b x.c x.d x.e x.f\n\t@cat $^\nx.%%: ; @echo $* > $@\n' | make -j3 -f -
