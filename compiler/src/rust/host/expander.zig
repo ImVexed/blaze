@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const host = @import("mod.zig");
 const images = @import("images.zig");
 const macros = @import("macros.zig");
+const os_fast = @import("../../fast/os_fast.zig");
 const cache = @import("cache.zig");
 const batch = @import("batch.zig");
 const expansion = @import("expansion.zig");
@@ -622,9 +623,7 @@ const Run = struct {
         switch (answer) {
             .positions => return error.MacroAskedAgain,
             .refused, .panicked => |why| if (!w.wide) {
-                more.wide = true;
-                more.why = why;
-                try r.pending.append(r.a, more);
+                try r.widen(&more, why);
                 return false;
             },
             .expanded => {},
@@ -640,9 +639,7 @@ const Run = struct {
                 // Its complaint can be about a file it was not given, and the
                 // directory it was given is not the one of the package.
                 if (!w.wide and (message != null or std.mem.find(u8, e.frame, "compile_error") != null or std.mem.find(u8, e.frame, (try r.grant(false)).source) != null)) {
-                    more.wide = true;
-                    more.why = message orelse "";
-                    try r.pending.append(r.a, more);
+                    try r.widen(&more, message orelse "");
                     return false;
                 }
                 if (message) |text| {
@@ -656,6 +653,18 @@ const Run = struct {
             },
         }
         return true;
+    }
+
+    /// Asks again with all files of the package.
+    fn widen(r: *Run, w: *Work, why: S) !void {
+        w.wide = true;
+        w.why = why;
+        if (os_fast.why()) {
+            const macro = r.calls[w.call].macro;
+            const home = r.c.home(macro);
+            std.debug.print("`{s}` of `{s}` gets every file of {s}: {s}\n", .{ home.text(home.row(macro).name), home.options.name, r.caller.units[r.caller.index].package.dir, if (why.len == 0) "its answer can depend on one" else why });
+        }
+        try r.pending.append(r.a, w.*);
     }
 
     fn tokens(r: *Run, w: *const Work, e: batch.Expansion) !Tokens {

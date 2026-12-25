@@ -137,10 +137,11 @@ pub const Settled = struct {
     /// Whether the check with this key found nothing, and none of its files changed since, or only sources. `corpus` has the outputs of
     /// the library's scripts, and `reader` reads the sources of the package.
     pub fn holds(s: *Settled, a: A, corpus: S, reader: files.Reader, team: Team) !Held {
-        const bytes = try publication.read(s.io, Io.Dir.cwd(), try s.path(a), a, .@"1") orelse return .no;
-        if (bytes.len < @sizeOf(Head)) return .no;
+        const bytes = try publication.read(s.io, Io.Dir.cwd(), try s.path(a), a, .@"1") orelse return no("there is no record", "");
+        if (bytes.len < @sizeOf(Head)) return no("the record is damaged", "");
         const head = std.mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
-        if (!std.mem.eql(u8, &head.key, &s.key) or !std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return .no;
+        if (!std.mem.eql(u8, &head.key, &s.key)) return no("the record is of another compiler, plan or program", "");
+        if (!std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return no("the record is damaged", "");
         if (head.unchecked_lints > 1) return error.CorruptCheckRecord;
         s.unchecked_lints = head.unchecked_lints == 1;
         const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
@@ -152,7 +153,7 @@ pub const Settled = struct {
         if (head.uses > bytes.len - @sizeOf(Head)) return error.CorruptCheckRecord;
         var at: usize = @sizeOf(Head) + @as(usize, @intCast(head.uses));
         const uses = std.json.parseFromSliceLeaky(Uses, a, bytes[@sizeOf(Head)..at], .{}) catch return error.CorruptCheckRecord;
-        if (!try uses.current(a, s.io, corpus)) return .no;
+        if (!try uses.current(a, s.io, corpus)) return no("the outputs of the library's scripts changed", "");
         for (0..count) |_| {
             const end = std.mem.findScalarPos(u8, bytes, at, 0) orelse return error.CorruptCheckRecord;
             if (bytes.len - end - 1 < @sizeOf(Row)) return error.CorruptCheckRecord;
@@ -172,9 +173,9 @@ pub const Settled = struct {
         var again = false;
         for (rows, looks) |row, x| if (x.changed) {
             again = true;
-            if (!row.row.kind.editable()) return .no;
+            if (!row.row.kind.editable()) return no("changed", row.file);
         };
-        for (trees.keys(), trees.values()) |dir, is| if (!try s.same(a, dir, is)) return .no;
+        for (trees.keys(), trees.values()) |dir, is| if (!try s.same(a, dir, is)) return no("has another file, and a macro could read it", dir);
         if (!again) {
             var made: std.ArrayList(S) = .empty;
             var started: std.ArrayList(S) = .empty;
@@ -214,6 +215,12 @@ pub const Settled = struct {
         return .yes;
     }
 
+    /// Says with `BLAZE_WHY` what stands against a record.
+    fn no(why: S, file: S) Held {
+        if (@import("../fast/os_fast.zig").why()) std.debug.print("not settled: {s}{s}{s}\n", .{ file, if (file.len == 0) "" else " ", why });
+        return .no;
+    }
+
     fn same(s: *const Settled, a: A, dir: S, is: [32]u8) !bool {
         // Whoever builds it says why it cannot be read.
         const now = host.ofGrant(a, s.io, dir, s.hashes) catch |err| return if (err == error.OutOfMemory) err else false;
@@ -250,7 +257,10 @@ pub const Settled = struct {
     /// Only for a check that found and skipped nothing. With `built`, the programs of a build, the tokens of a file stand
     /// for nothing: a program has the lines of its panics.
     pub fn keep(s: *const Settled, a: A, uses: Uses, w: *const files.Witness, crates: []const *const Crate, built: ?Programs) !void {
-        if (w.unsure) return;
+        if (w.unsure) {
+            _ = no("a file changed while it was read", "");
+            return;
+        }
         const shapes = if (built == null) try plain(a, crates) else std.StringHashMapUnmanaged(Source).empty;
         var out: std.ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});

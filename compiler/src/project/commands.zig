@@ -41,6 +41,7 @@ const graph = @import("../rust/package/mod.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
+const explains = @import("../fast/os_fast.zig").why;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -1913,6 +1914,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try p.image.?.writeLibrary(a, io, out, p.product.loads.?.functions, &mono.loaded.given, name);
         times.write += now() - start;
         try modules.append(a, out);
+    }
+    if (explains()) {
+        if (from != .built) std.debug.print("no record: the build was not asked to leave one\n", .{});
+        if (l.report.status() != 0) std.debug.print("no record: a condition is open\n", .{});
     }
     // An open condition is told at each build, so this one is not remembered as done.
     if (status == 0 and l.report.status() == 0 and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = try o.named(a, made.items, output), .started = started.items, .modules = try o.named(a, modules.items, output) }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
