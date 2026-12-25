@@ -83,6 +83,56 @@ pub fn storeXmmMem(b: anytype, a: Allocator, src: u4, base: enc.Reg, d: i32, sin
     try xmmMem(b, a, single, 0x11, src, base, d);
 }
 
+fn xmmIndexed(
+    b: anytype,
+    a: Allocator,
+    single: bool,
+    op: u8,
+    x: u4,
+    base: enc.Reg,
+    index: enc.Reg,
+    scale: enc.Scale,
+    d: i32,
+) !void {
+    try b.append(a, if (single) 0xf3 else 0xf2);
+    const i: u4 = @backingInt(index);
+    const m: u4 = @backingInt(base);
+    const rex: u8 = 0x40 | (@as(u8, x >> 3) << 2) | (@as(u8, i >> 3) << 1) | (m >> 3);
+    if (rex != 0x40) try b.append(a, rex);
+    // RBP and R13 as the base always have a displacement.
+    const mode: u8 = if (d == 0 and m & 7 != 5) 0 else if (std.math.cast(i8, d) != null) 1 else 2;
+    const sib = (@as(u8, @backingInt(scale)) << 6) | (@as(u8, i & 7) << 3) | (m & 7);
+    try b.appendSlice(a, &.{ 0x0f, op, (mode << 6) | (@as(u8, x & 7) << 3) | 4, sib });
+    if (mode == 1) try b.append(a, @bitCast(@as(i8, @intCast(d))));
+    if (mode == 2) try b.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(i32, d)));
+}
+
+pub fn loadXmmIndexed(
+    b: anytype,
+    a: Allocator,
+    dst: u4,
+    base: enc.Reg,
+    index: enc.Reg,
+    scale: enc.Scale,
+    d: i32,
+    single: bool,
+) !void {
+    try xmmIndexed(b, a, single, 0x10, dst, base, index, scale, d);
+}
+
+pub fn storeXmmIndexed(
+    b: anytype,
+    a: Allocator,
+    src: u4,
+    base: enc.Reg,
+    index: enc.Reg,
+    scale: enc.Scale,
+    d: i32,
+    single: bool,
+) !void {
+    try xmmIndexed(b, a, single, 0x11, src, base, index, scale, d);
+}
+
 fn fpOp(b: anytype, a: Allocator, single: bool, opcode: u8, dst: u4, src: u4) !void {
     try b.append(a, if (single) 0xf3 else 0xf2);
     try sseRex(b, a, false, dst, src);
