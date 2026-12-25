@@ -36,6 +36,11 @@ fn readsFirst(op: ssa.Op) bool {
         .add,
         .sub,
         .mul,
+        .umulh,
+        .smulh,
+        .udiv,
+        .sdiv,
+        .urem,
         .bit_and,
         .bit_or,
         .bit_xor,
@@ -45,6 +50,13 @@ fn readsFirst(op: ssa.Op) bool {
         .ror,
         .ror32,
         .copy,
+        .reinterpret,
+        .gep,
+        .select,
+        .load8,
+        .load16,
+        .load32,
+        .load64,
         .call,
         .call_indirect,
         => true,
@@ -331,4 +343,23 @@ test "a parameter is alive from the start, also where its instruction stands in 
     }
     // Else the product could take its register.
     try t.expect(meet(alive.of(late), alive.of(made)));
+}
+
+test "a loaded word may go where its address was, if nothing reads that later" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |later| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "next", &.{.ptr}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const w = try b.load64(p, 8);
+        try b.ret(if (later) try b.add(w, try b.reinterpret(p, .u64)) else w);
+        const f = try b.finish();
+        const alive = try Alive.init(a, &f);
+        const from = mem.findScalar(ssa.Op, f.insts.items(.op), .param).?;
+        const word = mem.findScalar(ssa.Op, f.insts.items(.op), .load64).?;
+        try t.expectEqual(later, meet(alive.of(from), alive.of(word)));
+    }
 }
