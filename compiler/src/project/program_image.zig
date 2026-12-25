@@ -738,6 +738,7 @@ test "rust.reuse a build follows the last program where only bodies were edited"
     const bounds = "#[link_section=\"" ++ (if (mac) "__DATA," else "") ++ "mine\"] #[used] pub static M:i32=3; extern \"C\" { #[link_name=\"" ++ (if (mac) "\\x01section$start$__DATA$" else "__start_") ++ "mine\"] static START:i32; }";
     const other = "more than the bodies of functions changed";
     const gone = "a function of the last program names something that is gone";
+    const older = "the instances are of another program";
     const closed = "the program has a table or a shim of a closure that is another one now";
     // Why the build did not follow the last program, or null. `grown`: an edited function asks for something else than it
     // did. What differs from the usual text is in the row.
@@ -838,9 +839,9 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, *P)", .rest = line } },
         // One that is in the program although nobody asks for it. The last program that is kept is an older one then.
         .{ .lib = .{ .a = "\nboth(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = other },
-        .{ .lib = .{ .a = "both(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = other },
+        .{ .lib = .{ .a = "both(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = older },
         // The same definitions in another order.
-        .{ .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(3, N)" }, .walked = older },
         .{ .other = .{ "pub static STEP:i32=3; pub static FAR:[i32;2]=[4,5];", "pub static FAR:[i32;2]=[4,5]; pub static STEP:i32=3;" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
         // A pointer to a function that wants to know its caller gives the place where the function is declared.
         .{ .lib = .{ .a = "both(3, N)", .b = "let f: fn()->i32 = late; f()", .rest = late }, .walked = other },
@@ -916,6 +917,7 @@ test "rust.reuse a build follows the last program whatever the order of the edit
     const r = random.random();
     var picked: [4][3]S = @splat(.{ "1", "x", "1" });
     var grown: usize = 0;
+    var forgotten: usize = 0;
     for (0..60) |n| {
         // Some builds have several edits, and some undo one.
         const before = picked;
@@ -932,10 +934,16 @@ test "rust.reuse a build follows the last program whatever the order of the edit
         try t.expect(!whole.faults and !again.faults);
         try t.expectEqualSlices(u8, whole.code, again.code);
         try t.expectEqualStrings(whole.data, again.data);
-        if (n != 0) try t.expectEqualStrings("followed", again.walked orelse "followed");
+        // The files have what the last program has. What an earlier one had can come back in a vtable, which has no key for it.
+        if (again.walked) |why| if (n != 0) {
+            try t.expectEqualStrings("a function that nobody asked for is in no file", why);
+            forgotten += 1;
+        };
+        // Each function that a build made is in the files of the next one.
+        try t.expectEqual(0, again.lost);
         grown += @intFromBool(again.grown);
     }
-    try t.expect(grown > 20);
+    try t.expect(grown > 20 and forgotten < 3);
 }
 
 test "rust.reuse a check says the same when the names of the dependencies cannot be written" {

@@ -35,17 +35,15 @@ pub fn of(f: *Follow, ahead: *record.Ahead) !Result {
     if (try f.locate(false)) |why| return .{ .refused = why };
     const main = f.queue;
     const k = f.k;
-    const reads = main.q.reads;
+    const depth = if (main.q.reads) |r| r.depth() else undefined;
     const mark = main.q.mark();
     var g: Grown = .{ .f = f, .a = f.a, .scratch = main.scratch, .l = f.l, .notes = f.l.notes.notes, .q = undefined, .past = undefined };
-    // The files have no names for what the main thread asks, and need none: all that definitions say is the same.
-    main.q.reads = null;
-    defer main.q.reads = reads;
     defer main.attach();
     defer ahead.queue = main;
     const made = g.make(ahead) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         main.q.forget(mark);
+        if (main.q.reads) |r| r.abandon(depth);
         k.used.clearRetainingCapacity();
         k.summaries.clearRetainingCapacity();
         return .{ .refused = g.why orelse g.past.why orelse @errorName(err) };

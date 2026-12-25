@@ -191,6 +191,19 @@ pub const Reads = struct {
         };
         return .{ .kind = .node, .index = id };
     }
+    pub const Depth = struct { open: usize, lost: u32 };
+    pub fn depth(r: *const Reads) Depth {
+        return .{ .open = r.open_frames.items.len, .lost = r.lost_frames };
+    }
+    /// Closes the frames that were opened since `was`, whose questions get no answer. What `here` gave of one is as good as
+    /// refused.
+    pub fn abandon(r: *Reads, was: Depth) void {
+        r.lost_frames = was.lost;
+        while (r.open_frames.items.len > was.open) {
+            r.touch(.faulty);
+            _ = r.close();
+        }
+    }
     fn endLost(r: *Reads) bool {
         if (r.lost_frames == 0) return false;
         r.lost_frames -= 1;
@@ -385,6 +398,27 @@ test "rust.reads a frame holds each read once, and one that was named early is f
     try t.expectEqual(step, now[1]);
     try t.expectEqualSlices(Ref, &.{ one, .{ .kind = .step, .index = 11 } }, r.of(now[0].index));
     try t.expect(!r.broken);
+}
+
+test "rust.reads what was named of a frame that is abandoned counts as refused" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var r: Reads = .{ .a = arena.allocator(), .offsets = &.{ 0, 10 }, .below = 10, .width = 4 };
+    const d: Def = .{ .crate = 1, .index = 2 };
+    r.open();
+    r.fact(d, .shell);
+    const was = r.depth();
+    r.open();
+    r.open();
+    r.step(d, 3);
+    const early = r.here();
+    r.abandon(was);
+    try t.expectEqual(1, r.open_frames.items.len);
+    try t.expect(std.mem.findScalar(Ref, r.of(early.index), .faulty) != null);
+    r.fact(d, .body);
+    try t.expectEqual(2, r.of(r.close().index).len);
+    r.finish();
 }
 
 test "rust.reads without memory every frame still closes and nothing may be kept" {

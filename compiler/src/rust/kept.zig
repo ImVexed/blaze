@@ -104,8 +104,9 @@ pub const Kept = struct {
     /// Those that this build used.
     used: std.ArrayList(Used) = .empty,
     summaries: record.Summaries = .empty,
-    /// Instances that could not be kept when the last file was written.
+    /// Instances that could not be kept when the last file was written, and the sum of their names.
     lost: u32 = 0,
+    losing: u128 = 0,
     /// The final unit covers the program outside individual instance records.
     /// Its receipt also depends on every instance unit in the same graph.
     program: ?reads.Ref = null,
@@ -132,11 +133,13 @@ pub const Kept = struct {
     pub const Files = [2][]align(16) u8;
     /// `used`: the bytes of a set of those rows of the first file that the program has, in the second.
     const Head = extern struct {
-        magic: u64 = 0x34736e69_6f625a42,
+        magic: u64 = 0x35736e69_6f625a42,
         graph: u64,
         used: u64 = 0,
         lost: u32,
         program: u32 = 0,
+        /// The sum of the names of the lost ones.
+        losing: u128 = 0,
         /// Of what this file says, with the first one where it is the second.
         id: reuse.Key = @splat(0),
         /// The first one that `used` is about.
@@ -312,6 +315,7 @@ pub const Kept = struct {
     fn read(k: *Kept, n: u1, part: Part, r: *const reuse.Reuse) !void {
         if (r.old.units.len == 0) return;
         k.lost = part.head.lost;
+        k.losing = part.head.losing;
         var numbers: std.AutoHashMapUnmanaged(portable.Key, u11) = .empty;
         for (try k.crates(), 0..) |x, i| try numbers.put(k.a, x, @intCast(i));
         const file = portable.Record.open(k.a, part.rows, r.key, k.db.types, k.db.symbols, &numbers, k.team) catch |err| switch (err) {
@@ -607,9 +611,14 @@ pub const Kept = struct {
     /// The file that `save` writes, if the files are not as good as new ones. After the program is made.
     pub fn choice(k: *const Kept) ?u1 {
         var made: usize = 0;
-        for (k.used.items) |x| made += @intFromBool(x.from == .made);
+        var names: u128 = 0;
+        for (k.used.items) |x| if (x.from == .made) {
+            made += 1;
+            names +%= x.name;
+        };
         const n: u1 = @intFromBool(k.files[0] != null and made <= k.lost + k.held / 8);
-        return if (n == 1 and made <= k.lost and (k.program == null or k.proof != null)) null else n;
+        // Those that no file can have are made again by each build.
+        return if (n == 1 and made == k.lost and names == k.losing and (k.program == null or k.proof != null)) null else n;
     }
 
     /// `file`, whose `id` this is, is to have `parts`. If it is the first, the second has nothing that it lacks, and `rows`
@@ -685,7 +694,10 @@ pub const Kept = struct {
         w.rows.shrinkRetainingCapacity(to);
         try w.row(0, .names, &.{ std.mem.sliceAsBytes(w.own_names.items), std.mem.sliceAsBytes(w.own_positions.items) });
         var head: Head = .{ .graph = graph.len, .used = used.len, .lost = 0, .program = @intFromBool(program and keep[count]), .beside = if (n == 1) k.id else @splat(0), .numbers = k.numbers };
-        for (keep[0..count]) |yes| head.lost += @intFromBool(!yes);
+        for (keep[0..count], list[0..count]) |yes, x| if (!yes) {
+            head.lost += 1;
+            head.losing +%= x.name;
+        };
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         for ([_]S{ &head.beside, used, graph }) |part| h.update(part);
         h.final(&head.id);
