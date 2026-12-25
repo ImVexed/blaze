@@ -9,6 +9,9 @@ const builtin = @import("builtin");
 const footprint = @import("../rust/mono/footprint.zig");
 const Goal = @import("../codegen/native.zig").Goal;
 const publication = @import("../store/publication.zig");
+const test_graph = @import("test_graph.zig");
+const general = @import("../fast/general.zig").general;
+const Team = @import("../fast/team.zig").Team;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -81,29 +84,38 @@ pub fn explainProgram(a: A, io: Io, program: S, w: *Io.Writer) !void {
         try w.print("tests that start {s} run every time because {s}\n", .{ std.fs.path.basename(program), why });
 }
 
-/// After a build wrote `program`.
-pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test, cases: ?[]const @import("../rust/names/crate.zig").Case) !void {
+/// After a build wrote `program`. With `reach` the next filter needs no build.
+pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test, cases: ?[]const @import("../rust/names/crate.zig").Case, reach: ?*const footprint.Graph) !void {
     const old = try read(a, io, program);
+    const is = try stamp(io, program);
+    if (cases) |all| if (all.len != tests.len) return error.MissingTestFootprint;
+    const ignored = try a.alloc(?bool, tests.len);
+    @memset(ignored, null);
+    if (cases) |all| for (ignored, all, tests) |*to, case, t| {
+        if (!std.mem.eql(u8, case.path, t.path)) return error.MissingTestFootprint;
+        to.* = case.ignored;
+    };
+    if (reach) |g| try test_graph.save(a, io, program, is, g);
+    try write(a, io, program, .{ .program = is, .tests = try rowsOf(a, old, tests, ignored), .passed = old.passed });
+}
+
+/// `old` knows which tests stalled.
+fn rowsOf(a: A, old: Record, tests: []const footprint.Test, ignored: []const ?bool) ![]Record.Row {
     var stalled: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
     for (old.tests) |t| if (t.watchdog) try stalled.put(a, t.key, {});
     var before: std.StringHashMapUnmanaged(Record.Row) = .empty;
     for (old.tests) |t| if (t.watchdog) try before.put(a, t.path, t);
     const rows = try a.alloc(Record.Row, tests.len);
-    if (cases) |all| if (all.len != tests.len) return error.MissingTestFootprint;
-    for (rows, tests, 0..) |*to, t, i| {
-        to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group, .streams = t.streams, .unread = t.unread };
+    for (rows, tests, ignored) |*to, t, is| {
+        to.* = .{ .path = t.path, .ignored = is, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group, .streams = t.streams, .unread = t.unread };
         // The next one who reads it still has to know that it stalled.
         if (t.unread) if (before.get(t.path)) |row| {
             to.key = row.key;
             to.watchdog = true;
         };
-        if (cases) |all| {
-            if (!std.mem.eql(u8, all[i].path, t.path)) return error.MissingTestFootprint;
-            to.ignored = all[i].ignored;
-        }
         if (t.fixed and stalled.contains(to.key)) to.stalled();
     }
-    try write(a, io, program, .{ .program = try stamp(io, program), .tests = rows, .passed = old.passed });
+    return rows;
 }
 
 /// The words after `--`, if a test does the same with them as without. Others may give two tests one thread or show what they print.
@@ -152,12 +164,39 @@ pub const Plan = struct {
     }
 };
 
+/// Whether one that is to run was not read.
+pub fn lacks(tests: anytype, select: ?Filter) bool {
+    for (tests) |t| if (t.unread and (select == null or select.?.takes(t.path))) return true;
+    return false;
+}
+
+/// The tests of `program`, those of `select` read, or null where only a build can say it.
+pub fn described(a: A, io: Io, program: S, select: ?Filter, team: Team) !?[]const footprint.Test {
+    var timer = @import("../accel/platform.zig").Timer.start();
+    defer timer.report("tests from their graph");
+    var arena: std.heap.ArenaAllocator = .init(general);
+    defer arena.deinit();
+    const g = try test_graph.load(arena.allocator(), io, program, try stamp(io, program)) orelse return null;
+    const filter = select orelse return try g.describe(a, general, team, null);
+    const runs = try arena.allocator().alloc(bool, g.tests.len);
+    for (runs, g.tests) |*to, case| to.* = filter.takes(g.say(case.path));
+    return try g.describe(a, general, team, runs);
+}
+
 /// A cached harness needs its footprint even when every test runs. `select`: the tests that are to run, or null for all.
-pub fn ready(a: A, io: Io, programs: []const S, select: ?Filter) !bool {
+/// Reads those that no earlier filter took. False where the programs have to be built again.
+pub fn ready(a: A, io: Io, programs: []const S, select: ?Filter, team: Team) !bool {
     for (programs) |program| {
-        const r = try read(a, io, program);
+        var r = try read(a, io, program);
         if (!std.meta.eql(r.program, try stamp(io, program))) return false;
-        for (r.tests) |t| if (t.ignored == null or t.unread and (select == null or select.?.takes(t.path))) return false;
+        const ignored = try a.alloc(?bool, r.tests.len);
+        for (ignored, r.tests) |*to, t| to.* = t.ignored orelse return false;
+        if (!lacks(r.tests, select)) continue;
+        const tests = try described(a, io, program, select, team) orelse return false;
+        if (tests.len != r.tests.len) return false;
+        for (tests, r.tests) |t, row| if (!std.mem.eql(u8, t.path, row.path)) return false;
+        r.tests = try rowsOf(a, r, tests, ignored);
+        try write(a, io, program, r);
     }
     return true;
 }
@@ -440,7 +479,7 @@ test "rust.check test inventory keeps selection, ignored and cached tests and de
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const files = [_]S{ try std.fs.path.join(a, &.{ dir, "empty" }), try std.fs.path.join(a, &.{ dir, "integration" }) };
     for (files) |file| try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = "a" });
-    try note(a, t.io, files[0], &.{}, &.{});
+    try note(a, t.io, files[0], &.{}, &.{}, null);
     try note(a, t.io, files[1], &.{
         .{ .path = "old", .key = @splat(1), .outside = null },
         .{ .path = "pending", .key = @splat(2), .outside = null },
@@ -449,7 +488,7 @@ test "rust.check test inventory keeps selection, ignored and cached tests and de
         .{ .path = "old", .how = "", .ignored = false },
         .{ .path = "pending", .how = "", .ignored = true },
         .{ .path = "fresh", .how = "", .ignored = false },
-    });
+    }, null);
     var listing: Io.Writer.Allocating = .init(a);
     const alone = try Inventory.open(a, t.io, &files, &.{}, &listing.writer, true);
     try alone.finish(0, true);
@@ -578,7 +617,7 @@ test "rust.reuse a test program has a plan of what to leave out, but on Windows 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "program", .data = "x" });
     const file = try tmp.dir.realPathFileAlloc(t.io, "program", a);
     const tests = &[_]footprint.Test{.{ .path = "one", .key = @splat(1), .outside = null }};
-    try note(a, t.io, file, tests, null);
+    try note(a, t.io, file, tests, null, null);
     const env: std.process.Environ.Map = .init(a);
     const all = builtin.os.tag == .windows or try std.Thread.getCpuCount() == 1;
     const first = try plan(a, t.io, file, &.{}, &env, false, ".", .build);
@@ -588,7 +627,7 @@ test "rust.reuse a test program has a plan of what to leave out, but on Windows 
     record.passed = &.{.{ .key = initial.salted(record.tests[0].key), .inputs = &.{} }};
     try write(a, t.io, file, record);
     for ([_]Goal{ .speed, .size, .build }) |goal| {
-        try note(a, t.io, file, tests, null);
+        try note(a, t.io, file, tests, null, null);
         const next = (try plan(a, t.io, file, &.{}, &env, false, ".", goal)).?;
         try t.expectEqual(@intFromBool(goal == .build), next.left);
     }

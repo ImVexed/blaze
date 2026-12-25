@@ -48,7 +48,7 @@ pub fn child(a: A, src: S, out: *Product) !mono.footprint.Test {
     var db = try s.queries(1);
     try mono.fromDatabase(a, &db, root, null, out, null);
     var q = db.worker(a, 0);
-    const tests = try mono.footprint.of(a, &q, root, &out.module, out.owners, out.spans, out.threads, out.begins, null);
+    const tests = try mono.footprint.of(a, &q, root, .{ .module = &out.module, .owners = out.owners, .spans = out.spans, .threads = out.threads, .begins = out.begins });
     return tests[0];
 }
 

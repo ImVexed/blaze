@@ -178,6 +178,8 @@ pub const Witness = struct {
     lock: Io.Mutex = .init,
     /// By the path that was asked for. Null where nothing was.
     files: std.StringArrayHashMapUnmanaged(?Identity) = .empty,
+    /// Directories of packages that a macro could read all of, by what was in them. See `host/cache.zig`.
+    trees: std.StringArrayHashMapUnmanaged([32]u8) = .empty,
     /// Something was refused for a reason that a later look cannot confirm.
     unsure: bool = false,
 
@@ -214,6 +216,30 @@ pub const Witness = struct {
     /// For a file that something else is going to read.
     pub fn note(w: *Witness, file: S) !void {
         return w.put(file, try look(w.io, file));
+    }
+
+    /// The same for one that is only looked for, where one that cannot be read counts as none.
+    pub fn sought(w: *Witness, file: S) !void {
+        w.note(file) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            w.unsure = true;
+        };
+    }
+
+    /// `is` is what the package in `dir` was before a macro could read it.
+    pub fn tree(w: *Witness, dir: S, is: [32]u8) !void {
+        const slot = try w.trees.getOrPut(w.a, dir);
+        if (!slot.found_existing) slot.value_ptr.* = is else if (!std.mem.eql(u8, slot.value_ptr, &is)) w.unsure = true;
+    }
+
+    /// What the macros of a plan could read, after its crates are built.
+    pub fn macros(w: *Witness, plan: *const Front.Plan) !void {
+        const all = plan.macros orelse return;
+        for (plan.units, plan.needed, 0..) |*u, needed, i| if (needed) {
+            const read = all.read(i);
+            if (read.changed) w.unsure = true;
+            if (read.package) |is| try w.tree(u.package.dir, is);
+        };
     }
 
     fn holds(io: Io, file: S, is: ?Identity) bool {

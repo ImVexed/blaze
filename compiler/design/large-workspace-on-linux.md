@@ -18,20 +18,16 @@ This is the state of the branch `lead/v1-linux` on 23 December 2026. It started 
 | Nested statics are counted, not the calls that lead to one | A static behind 128 calls stopped the program with ConstantDepth. |
 | Native code above 64 MiB is kept | It was dropped without a word, so each build of a large program generated all of its code again. |
 | Instances above 1 GiB are read | They were written and then refused with StreamTooLong, so the second build of a very large program failed. |
+| A finished build has a record also with `-o`, with C archives and with macros that read their package | Without one, an unchanged build read, checked and linked everything again. |
+| What the tests reach is kept beside their program | Another filter built the whole program again. |
 
-The last three have been tried only on small programs: a static behind 140 calls builds and runs, and the tests of the topics `any number of calls`, `native pack`, `instances`, `splice`, `capture` and `duplicate` pass. The whole test suite was not run on this branch.
+The rows on nested statics, native code and instances have been tried only on small programs: a static behind 140 calls builds and runs, and the tests of the topics `any number of calls`, `native pack`, `instances`, `splice`, `capture` and `duplicate` pass. The whole test suite was not run on this branch.
 
 ## What still fails
 
-- **`atexit`.** On glibc it lies only in `libc_nonshared.a`, which Blaze does not link. A program that calls it, for example through a C library, ends at its start with `undefined symbol: atexit`.
 - **A literal that does not fit** (`fn f() -> u8 { 256 }`) is accepted. In rustc it is an error of the `overflowing_literals` lint.
-- **One selected test pays for all.** `mono/footprint.zig` walks the calls of every test, also when the filter selects one.
-- **An unchanged test is linked again** when the program links C archives. It does not take the short way in `checkedProgram` of `project/commands.zig`.
 
 ## How to resume
 
 1. Build with Zig 0.17.1 in `compiler/`: `zig build install host-tools -Doptimize=fast -Dcpu=x86_64_v3`. This takes about 30 minutes on one core. Without `-Dcpu` the program runs only on processors like the one that built it.
-2. In a container set `BLAZE_SANDBOX=container`. `BLAZE_TIMES=1` prints the phases. `BLAZE_WHY=1` prints unproven debts and, for an edit that was not spliced, the line of the rule that refused it.
-3. Link `libc_nonshared.a` on glibc, or define `atexit` over `__cxa_atexit`.
-4. Compute footprints only for the tests that the filter selects.
-5. Let `blaze test` use the kept image of the program when nothing changed.
+2. In a container set `BLAZE_SANDBOX=container`. `BLAZE_TIMES=1` prints the phases. `BLAZE_WHY=1` prints unproven debts, why an unchanged build was made again and, for an edit that was not spliced, the line of the rule that refused it.

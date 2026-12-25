@@ -1,9 +1,12 @@
 //! What build scripts ask a program to link: the archives that they made, and the system's libraries.
 const std = @import("std");
+const builtin = @import("builtin");
 const names = @import("../rust/names/crate.zig");
 const links = @import("../rust/mono/linked.zig");
 const Archive = @import("../rust/mono/mod.zig").Archive;
-const Import = @import("../ir/ssa/mod.zig").Import;
+const ssa = @import("../ir/ssa/mod.zig");
+const Import = ssa.Import;
+const Witness = @import("files.zig").Witness;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
@@ -47,22 +50,32 @@ pub const Found = struct {
     needed: *std.ArrayList(Needed),
     /// Every `rustc-link-search` of the scripts, where `#[link]` names are looked for too.
     dirs: []const S,
+
+    /// Names all that a program gets from here, but for `dirs`.
+    pub fn digest(f: Found) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        ssa.digest.add(&h, .{ f.archives, f.libraries.keys(), f.needed.items });
+        return h.finalResult();
+    }
 };
 pub const Needed = @import("../codegen/common.zig").Needed;
 
 /// Those of `root` and of all that it depends on, each before what it depends on. `missing` is set where a script
-/// asks for a library that is not there.
-pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missing: *?Missing) !Found {
-    var walk: Walk = .{ .a = a, .io = io, .target = target, .libraries = try a.create(std.StringArrayHashMapUnmanaged(void)), .needed = try a.create(std.ArrayList(Needed)) };
+/// asks for a library that is not there. `witness` hears of each file that this follows from, also of those that are not
+/// there.
+pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missing: *?Missing, witness: ?*Witness) !Found {
+    var walk: Walk = .{ .a = a, .io = io, .witness = witness, .target = target, .libraries = try a.create(std.StringArrayHashMapUnmanaged(void)), .needed = try a.create(std.ArrayList(Needed)) };
     walk.libraries.* = .empty;
     walk.needed.* = .empty;
     try walk.visit(root, missing);
+    // The libraries of macOS are in no file. They change with its version.
+    if (builtin.os.tag == .macos and walk.libraries.count() != 0) if (witness) |w| try w.sought("/System/Library/CoreServices/SystemVersion.plist");
     return .{ .archives = walk.found.items, .libraries = walk.libraries, .crates = walk.seen.keys(), .needed = walk.needed, .dirs = walk.dirs.items };
 }
 
 /// The first import whose library is found nowhere. Where the program is for this Linux, a bare `#[link]` name is looked
 /// for as a script's is, and joins `found.needed`.
-pub fn unresolved(a: A, io: Io, module: *const @import("../ir/ssa/mod.zig").Module, found: Found, target: links.Target) !?Import {
+pub fn unresolved(a: A, io: Io, module: *const ssa.Module, found: Found, target: links.Target, witness: ?*Witness) !?Import {
     each: for (module.extern_syms.items, 0..) |symbol, i| {
         const import = try Import.parse(symbol);
         if (import.found()) continue;
@@ -70,13 +83,22 @@ pub fn unresolved(a: A, io: Io, module: *const @import("../ir/ssa/mod.zig").Modu
         for (module.definitions.items) |d| if (d.sym == i) continue :each;
         const name = import.library.?;
         for (found.needed.items) |n| if (std.mem.eql(u8, n.name, name)) continue :each;
-        if (sonames.here(target)) if (try sonames.find(a, io, name, false, found.dirs)) |soname| {
+        if (sonames.here(target)) if (try sonames.find(a, io, name, false, found.dirs, witness)) |soname| {
             try found.needed.append(a, .{ .name = name, .soname = soname });
             continue;
         };
         return import;
     }
     return null;
+}
+
+/// Whether `unresolved` would add `added` once more.
+pub fn stillThere(a: A, io: Io, added: []const Needed, found: Found, witness: ?*Witness) !bool {
+    for (added) |x| {
+        const now = try sonames.find(a, io, x.name, false, found.dirs, witness) orelse return false;
+        if (!std.mem.eql(u8, now, x.soname)) return false;
+    }
+    return true;
 }
 const sonames = @import("sonames.zig");
 test {
@@ -94,6 +116,7 @@ fn archiveNames(a: A, target: links.Target, name: S) ![]const S {
 const Walk = struct {
     a: A,
     io: Io,
+    witness: ?*Witness,
     seen: std.AutoArrayHashMapUnmanaged(*const names.Crate, void) = .empty,
     paths: std.StringHashMapUnmanaged(void) = .empty,
     found: std.ArrayList(Archive) = .empty,
@@ -111,6 +134,7 @@ const Walk = struct {
             if (wanted.kind == .any or wanted.kind == .static) for (c.unkeyed.link_dirs) |dir| for (files) |file| {
                 const path = try std.fs.path.join(w.a, &.{ place(dir) orelse continue, file });
                 if ((try w.paths.getOrPut(w.a, path)).found_existing) continue :each;
+                if (w.witness) |x| try x.sought(path);
                 const bytes = Io.Dir.cwd().readFileAlloc(w.io, path, w.a, .limited(1 << 30)) catch |err| switch (err) {
                     error.FileNotFound, error.NotDir => {
                         _ = w.paths.remove(path);
@@ -128,7 +152,7 @@ const Walk = struct {
                     continue;
                 }
                 // The loader of Linux opens a library by the name that its file gives itself.
-                if (sonames.here(w.target)) if (try sonames.find(w.a, w.io, wanted.name, wanted.verbatim, w.dirs.items)) |soname| {
+                if (sonames.here(w.target)) if (try sonames.find(w.a, w.io, wanted.name, wanted.verbatim, w.dirs.items, w.witness)) |soname| {
                     try w.needed.append(w.a, .{ .name = wanted.name, .soname = soname });
                     continue;
                 };
@@ -187,6 +211,46 @@ test "project.archives lines that ask for a library" {
     try t.expectEqualStrings("/a=b", place("/a=b").?);
     try t.expectEqualStrings("/a", place("native=/a").?);
     try t.expectEqual(null, place("dependency=/a"));
+}
+
+test "project.archives a witness hears of each place where an archive could have been" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{ "one", "two" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "two/libx.a", .data = "old" });
+    const source = struct {
+        fn read(_: A, _: S) anyerror!S {
+            return "";
+        }
+    };
+    var symbols: names.Symbols = undefined;
+    try symbols.init(a);
+    defer symbols.deinit();
+    const c = try names.build(a, .{ .symbols = &symbols, .id = @fromBackingInt(0), .name = "x", .file = "x.rs", .read = source.read, .edition = .rust2021, .links = &.{"static=x"}, .link_dirs = &.{ try std.fs.path.join(a, &.{ root, "one" }), try std.fs.path.join(a, &.{ root, "two" }) } });
+    var before: ?[32]u8 = null;
+    for ([_]struct { S, S }{ .{ "two/libx.a", "new" }, .{ "one/libx.a", "old" }, .{ "one/libx.a", "new" } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var witness: Witness = .{ .a = a, .io = t.io };
+        var missing: ?Missing = null;
+        const found = try find(a, t.io, &c, .sysv, &missing, &witness);
+        try t.expect(missing == null and !witness.unsure);
+        try t.expectEqual(1, found.archives.len);
+        if (before) |is| try t.expect(!std.mem.eql(u8, &is, &found.digest()));
+        before = found.digest();
+        const looks = try a.alloc(Witness.Known, witness.files.count());
+        for (looks, witness.files.keys(), witness.files.values()) |*x, file, is| x.* = .{ .file = file, .is = is };
+        try Witness.compare(a, t.io, looks, .{});
+        for (looks) |x| try t.expect(!x.changed);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = case[1] });
+        try tmp.dir.rename("new", tmp.dir, case[0], t.io);
+        try Witness.compare(a, t.io, looks, .{});
+        for (looks) |x| try t.expectEqual(std.mem.endsWith(u8, x.file, case[0]), x.changed);
+    }
 }
 
 test "project.archives a bare name is found in the libraries that a program loads" {
