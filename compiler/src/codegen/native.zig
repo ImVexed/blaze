@@ -100,6 +100,7 @@ const Cache = struct { session: *Session, hits: *usize, inventory: ?*Inventory }
 
 const x86 = @import("x86_64.zig");
 const LastProgram = @import("x86_64/kept.zig").Session;
+const Recipes = @import("x86_64/recipes.zig").Recipes;
 
 /// A build for x86-64. The functions keep the numbers and places that the front end gave until the linker places them,
 /// so what does not change from one build to the next stays the same here too.
@@ -139,23 +140,31 @@ fn buildX86(a: A, target: executable.Target, input: *const ssa.Module, cache: ?C
         }
     }
     var view = try prepareBuild(scratch, team, input, target.vectors());
+    var made: ?Recipes = null;
+    defer if (made) |x| x.deinit();
+    if (last != null) {
+        timer.lap("native optimize");
+        made = try .of(scratch, team, input, view.functions.items, null);
+        timer.lap("native recipes");
+    }
     const stays = try opt.reached.stays(scratch, team, &view, .all, null);
     const moves = if (stays) |x| x.moves else null;
     timer.lap("native optimize");
-    var store: ?saved.Store = if (cache) |c|
-        try .open(scratch, c.session.io, c.session.home, c.session.options, target, cpu, &view)
-    else
-        null;
-    if (cache) |c| store.?.inventory = c.inventory;
+    // Where the whole program is kept, its code needs no second place.
+    var store: ?saved.Store = if (cache != null and last == null) blk: {
+        const c = cache.?;
+        break :blk try .open(scratch, c.session.io, c.session.home, c.session.options, target, cpu, &view);
+    } else null;
+    if (store) |*s| s.inventory = cache.?.inventory;
     timer.lap("native open");
     const out = try x86.compileWith(a, &view, mode, if (store) |*s| s else null, .{
         .moves = if (moves) |*x| x else null,
         .cpu = cpu,
         // The code of a function is its own, so that an edit moves no register in its callers.
         .full_abi = true,
-        .keep = if (last) |*s| .{ .of = s, .original = input } else null,
+        .keep = if (last) |*s| .{ .of = s, .original = input, .recipes = made.? } else null,
     });
-    if (cache) |c| c.hits.* = store.?.pack.hits;
+    if (store) |s| cache.?.hits.* = s.pack.hits;
     return out;
 }
 

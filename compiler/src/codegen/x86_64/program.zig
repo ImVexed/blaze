@@ -14,6 +14,7 @@ const Callees = common.Callees;
 const Both = ssa.numbers.Both;
 const gone = ssa.Numbers.gone;
 const Bodies = @import("../bodies.zig").Bodies;
+const recipes = @import("recipes.zig");
 const module = @import("module.zig");
 const FunctionCode = module.FunctionCode;
 const A = std.mem.Allocator;
@@ -230,6 +231,147 @@ pub const Program = struct {
         return p;
     }
 
+    /// The code of `old`, which stays there, for the functions of another module. `from` is by function: one of `old`
+    /// with the same code, or `none`. Then `named` says what the code names here, in the order of the one there. Null if
+    /// the two do not belong together.
+    pub fn adopt(
+        a: A,
+        team: Team,
+        old: *const Program,
+        original: Original,
+        numbers: ?*const Both,
+        from: []const u32,
+        named: []const recipes.Named,
+    ) Error!?Program {
+        const all = if (numbers) |x| x.now.functions.len else from.len;
+        var p: Program = .{
+            .numbers = numbers,
+            .group = try a.alloc(u32, all),
+            .calls = try a.alloc(u32, all),
+            .code = .{ .base = old.code.base },
+            .landings = .{ .base = old.landings.base },
+            .frames = .{ .base = old.frames.base },
+        };
+        for ([_][]u32{ p.group, p.calls }) |list| @memset(list, none);
+        // Functions that share their code there can name different things here.
+        const Same = struct { group: u32, names: u64 };
+        var groups: std.AutoHashMapUnmanaged(Same, u32) = .empty;
+        defer groups.deinit(general);
+        var first: ArrayList(u32) = .empty;
+        defer first.deinit(general);
+        for (from, named, 0..) |j, x, i| {
+            if (j == none or old.group[j] == none) continue;
+            const names: []const Ref = x.all[x.callees..];
+            const slot = try groups.getOrPut(general, .{
+                .group = old.group[j],
+                .names = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(names)),
+            });
+            const shared = slot.found_existing and shared: {
+                const other = named[first.items[slot.value_ptr.*]];
+                break :shared std.mem.eql(u64, @ptrCast(names), @ptrCast(other.all[other.callees..]));
+            };
+            if (!shared) {
+                slot.value_ptr.* = @intCast(first.items.len);
+                try first.append(general, @intCast(i));
+            }
+            p.group[p.at(i)] = slot.value_ptr.*;
+        }
+        const own = try p.groups.own.addManyAsSlice(a, first.items.len);
+        var work: Adopt = .{
+            .p = &p,
+            .old = old,
+            .original = original,
+            .from = from,
+            .named = named,
+            .first = first.items,
+            .groups = own,
+        };
+        inline for (.{ "names", "refs" }) |name| {
+            var list: Gather(Ref) = try .init(a, team, own.len);
+            defer list.deinit();
+            try list.run(&work, @field(Adopt, name));
+            try list.join(a, &@field(p, name).own);
+            for (own, 0..) |*g, i| {
+                const range = &@field(g, name);
+                range.* = .{ .from = try number(list.start(i) + range.from), .to = try number(list.start(i) + range.to) };
+            }
+        }
+        if (work.strange.load(.monotonic)) return null;
+        var called: Gather(u32) = try .init(a, team, from.len);
+        defer called.deinit();
+        try called.run(&work, Adopt.called);
+        try called.join(a, &p.called.own);
+        for (0..from.len) |i| {
+            const to = &p.calls[p.at(i)];
+            if (to.* != none) to.* = try number(called.start(i) + to.*);
+        }
+        return p;
+    }
+
+    /// The same program in lists of its own that have nothing else.
+    pub fn alone(p: *const Program, a: A, team: Team) Error!Program {
+        var out: Program = .{ .numbers = p.numbers, .group = try a.dupe(u32, p.group), .calls = try a.dupe(u32, p.calls) };
+        const groups = try a.alloc(u32, p.groups.len());
+        const frames = try a.alloc(u32, p.frames.len());
+        for ([_][]u32{ groups, frames }) |list| @memset(list, none);
+        var from: ArrayList(u32) = .empty;
+        var lens: struct { code: usize = 0, refs: usize = 0, names: usize = 0, landings: usize = 0 } = .{};
+        for (out.group, out.calls) |*group, calls| {
+            if (calls == none) group.* = none;
+            if (group.* == none) continue;
+            const slot = &groups[group.*];
+            if (slot.* == none) {
+                slot.* = @intCast(from.items.len);
+                try from.append(a, group.*);
+                var g = p.groups.from(group.*)[0];
+                inline for (comptime std.meta.fieldNames(@TypeOf(lens))) |name| {
+                    const range = &@field(g, name);
+                    const at_ = &@field(lens, name);
+                    const start = try number(at_.*);
+                    at_.* += range.to - range.from;
+                    range.* = .{ .from = start, .to = try number(at_.*) };
+                }
+                if (g.unwinding != none) {
+                    const frame = &frames[g.unwinding];
+                    if (frame.* == none) {
+                        frame.* = @intCast(out.frames.own.items.len);
+                        try out.frames.own.append(a, p.frames.from(g.unwinding)[0]);
+                    }
+                    g.unwinding = frame.*;
+                }
+                try out.groups.own.append(a, g);
+            }
+            group.* = slot.*;
+        }
+        inline for (comptime std.meta.fieldNames(@TypeOf(lens))) |name| {
+            try @field(out, name).own.resize(a, @field(lens, name));
+        }
+        const Job = struct {
+            p: *const Program,
+            out: *const Program,
+            from: []const u32,
+
+            fn copy(job: *const @This(), _: usize, i: usize) void {
+                const old = job.p.groups.from(job.from[i])[0];
+                const new = job.out.groups.own.items[i];
+                inline for (comptime std.meta.fieldNames(@TypeOf(lens))) |name| {
+                    const range = @field(new, name);
+                    @memcpy(
+                        @field(job.out, name).own.items[range.from..range.to],
+                        @field(job.p, name).of(@field(old, name)),
+                    );
+                }
+            }
+        };
+        team.each(from.items.len, &Job{ .p = p, .out = &out, .from = from.items }, Job.copy);
+        for (out.calls) |*calls| if (calls.* != none) {
+            const list = p.called.from(calls.*);
+            const inlined = list[0];
+            calls.* = (try out.called.add(a, list[0 .. inlined + 2 + list[inlined + 1]])).from;
+        };
+        return out;
+    }
+
     /// Where each group lies in the lists, and what is no list in it. Those of compiled C stay empty.
     fn lay(
         p: *Program,
@@ -338,21 +480,24 @@ fn reference(from: module.Relocation, machine: bool) Ref {
     return .{ .at = at, .kind = kind, .value = value };
 }
 
+/// The constant, global, import or thread-local that an instruction names.
+pub fn data(op: ssa.Op, lhs: u32) ?Ref {
+    return .{ .value = lhs, .kind = switch (opt.reached.named(op) orelse return null) {
+        .constant => .constant,
+        .global => .global,
+        .import => .import,
+        .thread => .thread,
+    } };
+}
+
 /// Adds all that the instructions name besides callees, most of it once.
-fn nameAll(out: *ArrayList(Ref), f: *const ssa.Function, numbers: ?*const Both) A.Error!void {
+pub fn nameAll(out: *ArrayList(Ref), f: *const ssa.Function, numbers: ?*const Both) A.Error!void {
     const from = out.items.len;
     for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.aux)) |op, lhs, aux| {
         const new: Ref = if (op == .fn_ptr)
             .{ .kind = .function, .value = aux }
-        else if (opt.reached.named(op)) |what|
-            .{ .value = lhs, .kind = switch (what) {
-                .constant => .constant,
-                .global => .global,
-                .import => .import,
-                .thread => .thread,
-            } }
         else
-            continue;
+            data(op, lhs) orelse continue;
         const old = out.items[from..];
         if (std.mem.findScalar(u64, @ptrCast(old[old.len -| 16..]), @bitCast(new)) == null) {
             try out.append(general, new);
@@ -405,6 +550,60 @@ const Work = struct {
     }
 };
 
+/// Fills the lists of a program that has its code from another one.
+const Adopt = struct {
+    p: *const Program,
+    old: *const Program,
+    original: Original,
+    from: []const u32,
+    named: []const recipes.Named,
+    /// By group, one of its functions.
+    first: []const u32,
+    groups: []Group,
+    strange: std.atomic.Value(bool) = .init(false),
+
+    fn names(w: *Adopt, _: *Lane, out: *ArrayList(Ref), i: usize) A.Error!void {
+        const id = w.first[i];
+        const x = w.named[id];
+        const g = &w.groups[i];
+        // All but the references is the same.
+        g.* = w.old.groupOf(w.from[id]).?.*;
+        g.names = .{ .from = @intCast(out.items.len) };
+        for (x.all[x.callees..]) |ref| try out.append(general, ref.lasting(w.p.numbers));
+        g.names.to = @intCast(out.items.len);
+    }
+
+    fn refs(w: *Adopt, _: *Lane, out: *ArrayList(Ref), i: usize) A.Error!void {
+        const g = &w.groups[i];
+        const old = w.old.groupOf(w.from[w.first[i]]).?;
+        const before = w.old.names.of(old.names);
+        const after = w.p.names.of(g.names);
+        g.refs = .{ .from = @intCast(out.items.len) };
+        if (before.len != after.len) return w.strange.store(true, .monotonic);
+        for (w.old.refs.of(old.refs)) |ref| {
+            var new = ref;
+            if (ref.kind != .call) {
+                new = for (before, after) |x, y| {
+                    if (x.kind == ref.kind and x.value == ref.value) break y;
+                } else return w.strange.store(true, .monotonic);
+                new.at = ref.at;
+            }
+            try out.append(general, new);
+        }
+        g.refs.to = @intCast(out.items.len);
+    }
+
+    fn called(w: *Adopt, lane: *Lane, out: *ArrayList(u32), i: usize) A.Error!void {
+        const at = w.p.at(i);
+        if (w.p.group[at] == none) return;
+        w.p.calls[at] = @intCast(out.items.len);
+        const x = w.named[i];
+        lane.callees.clear();
+        for (x.all[0..x.callees]) |callee| try lane.callees.add(general, callee.value);
+        try lane.listsOf(out, w.original, w.p, @intCast(i));
+    }
+};
+
 pub const Lane = struct {
     callees: Callees align(128) = .{},
     read: Callees = .{},
@@ -424,6 +623,11 @@ pub const Lane = struct {
         i: u32,
     ) A.Error!void {
         try lane.callees.read(general, f);
+        return lane.listsOf(out, original, p, i);
+    }
+
+    /// The same for one whose code calls `lane.callees`.
+    fn listsOf(lane: *Lane, out: *ArrayList(u32), original: ?Original, p: *const Program, i: u32) A.Error!void {
         const start = out.items.len;
         try out.append(general, 0);
         if (original) |o| {

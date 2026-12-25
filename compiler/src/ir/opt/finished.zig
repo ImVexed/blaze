@@ -181,7 +181,7 @@ fn fits(f: *const F, site: usize, callee: *const F) bool {
 }
 
 /// The small functions, and which of them call each other in a circle. Such calls stay.
-const Circles = struct {
+pub const Circles = struct {
     /// By function, its circle, which is `none` for one that is not small. Most have one member.
     of_: []const u32,
     /// All functions, callees before their callers except in a circle, and those that no caller takes in last. Up to
@@ -217,7 +217,7 @@ const Circles = struct {
     const Frame = struct { id: u32, next: u32 = 0 };
 
     /// `a` is an arena for all threads.
-    fn of(a: A, team: Team, all: []const F) !Circles {
+    pub fn of(a: A, team: Team, all: []const F) !Circles {
         var read: Read = .{ .a = a, .all = all, .calls = try a.alloc(?[]const u32, all.len) };
         team.each(all.len, &read, Read.one);
         if (read.failed.load(.monotonic)) return error.OutOfMemory;

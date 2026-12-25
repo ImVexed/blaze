@@ -456,12 +456,13 @@ pub const With = struct {
     /// Where its data lies now, if the functions still say where it lay before.
     moves: ?*const Moves = null,
     /// Keeps the program for the next build.
-    keep: ?struct { of: *LastProgram, original: *const ssa.Module } = null,
+    keep: ?struct { of: *LastProgram, original: *const ssa.Module, recipes: Recipes } = null,
     cpu: CpuFeatures = .{},
     /// Every callee loses all that its convention lets it.
     full_abi: bool = false,
 };
 const LastProgram = @import("kept.zig").Session;
+const Recipes = @import("recipes.zig").Recipes;
 
 pub fn compile(
     a: Allocator,
@@ -565,7 +566,7 @@ fn generate(
     if (store) |s| try s.capture(m, bodies, results);
 
     var out = if (with.keep) |k|
-        try k.of.build(arena, team, m, k.original, bodies, results)
+        try k.of.build(arena, team, m, k.original, bodies, results, k.recipes)
     else
         try Program.of(arena, team, m, null, bodies, results, null);
     for (bodies.first, results) |i, *result| {

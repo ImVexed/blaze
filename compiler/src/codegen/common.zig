@@ -104,9 +104,13 @@ pub const Callees = struct {
 
     /// Those of `f` in place of what is here.
     pub fn read(c: *Callees, a: Allocator, f: *const Function) Allocator.Error!void {
+        c.clear();
+        try c.more(a, f);
+    }
+
+    pub fn clear(c: *Callees) void {
         c.list.clearRetainingCapacity();
         c.places.clearRetainingCapacity();
-        try c.more(a, f);
     }
 
     /// Those of `f` behind what is here.
@@ -114,7 +118,7 @@ pub const Callees = struct {
         for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) try c.add(a, id);
     }
 
-    fn add(c: *Callees, a: Allocator, id: FnId) !void {
+    pub fn add(c: *Callees, a: Allocator, id: FnId) !void {
         if (c.place(id) != null) return;
         const n: u32 = @intCast(c.list.items.len);
         try c.list.append(a, id);

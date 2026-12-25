@@ -45,6 +45,11 @@ const Function = struct {
         return f;
     }
 
+    /// A word of the constant with the same number. Those that are tables have three.
+    fn word(f: Function, i: usize, data: Data) u32 {
+        return data.constants[i] + if (i % 4 == 0) 8 * (f.n % 3) else 0;
+    }
+
     fn make(f: Function, a: A, i: usize, data: Data) !ssa.Function {
         if (f.body == .machine) {
             const code = try a.create(ssa.Machine);
@@ -72,7 +77,7 @@ const Function = struct {
             .long => for (0..3 + 90 * (f.n % 2)) |k| {
                 v = try b.bitXor(try b.mul(v, try b.load64(p, 8 * @as(u32, @intCast(k)))), n);
             },
-            .expression => v = try b.bitXor(try b.mul(v, n), try b.load64(p, 16)),
+            .expression => v = try b.bitXor(try b.mul(v, n), try b.load64(try b.strPtr(f.word(i, data), 8), 0)),
             .loop => {
                 const head = try b.createBlock();
                 const body = try b.createBlock();
@@ -91,7 +96,7 @@ const Function = struct {
             },
             .calls, .guarded => {
                 for (f.to[0 .. 1 + f.n % f.to.len]) |id| v = try b.call(data.functions[id], .u64, &.{ p, v });
-                if (f.names.contains(.constant)) v = try b.add(v, try b.load64(try b.strPtr(data.constants[i], 8), 0));
+                if (f.names.contains(.constant)) v = try b.add(v, try b.load64(try b.strPtr(f.word(i, data), 8), 0));
                 if (f.names.contains(.global)) v = try b.add(v, try b.load64(try b.globalAddr(data.globals[i]), 0));
                 if (f.names.contains(.thread)) {
                     v = try b.add(v, try b.load64(try b.threadAddr(data.threads[f.to[1] % data.threads.len]), 0));
@@ -395,7 +400,7 @@ const Trial = struct {
         a: A,
         m: *const ssa.Module,
         now: Options,
-    ) !?struct { image: native.executable.Image, kept: usize } {
+    ) !?struct { image: native.executable.Image, kept: usize, made: usize } {
         var s = (try Session.init(
             a,
             t.io,
@@ -418,6 +423,7 @@ const Trial = struct {
         );
         return .{
             .kept = made.kept,
+            .made = made.made,
             .image = if (x.target == .x86_64_windows) .{ .x86_64_windows = code } else .{ .x86_64_linux = code },
         };
     }
@@ -446,6 +452,8 @@ test "x86 a build that follows the last program gives the program of a build tha
             var arena: heap.ArenaAllocator = .init(t.allocator);
             defer arena.deinit();
             const a = arena.allocator();
+            // Another front end gives other rows, and the build after it goes on from what that one left.
+            if (step % 11 == 10) rows.known.clearRetainingCapacity();
             if (step != 0) {
                 for (0..if (step % 13 == 12) 120 else 1 + r.uintLessThan(usize, 3)) |_| {
                     source.edit(r);
@@ -456,6 +464,7 @@ test "x86 a build that follows the last program gives the program of a build tha
             const trial: Trial = .{
                 .home = home,
                 .target = if (kind == .windows) .x86_64_windows else .x86_64_linux,
+                .file = @splat(@intCast(step / 11)),
                 .team = if (step % 2 == 0) .{} else .{ .pool = pool },
             };
             const now = try trial.options(a, &source, &rows);
@@ -561,7 +570,135 @@ test "x86 an edit that says that a function does not return is seen through its 
     }
 }
 
-test "x86 a build follows no file that is damaged, of another front end or of another target" {
+test "x86 a build finds no code that something it names would change" {
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const most = @import("../../ir/opt.zig").max_calls;
+    // None is so short that it takes the place of a call.
+    var functions: [most + 3]Function = @splat(.{
+        .body = .long,
+        .n = 1,
+        .to = @splat(1),
+        .hint = false,
+        .cold = false,
+        .names = .{},
+    });
+    // The first one has a landing pad for the second.
+    functions[0].body = .guarded;
+    const source: Source = try .of(a, &functions, .linux);
+    const home = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    var file: [32]u8 = @splat(0);
+    for (std.enums.values(enum { function, library })) |kind| {
+        var before: []const u8 = "";
+        for ([_]bool{ false, true, false }) |changed| {
+            var m = try source.module(a);
+            var b = try ssa.SsaBuilder.init(a, "", &signature, .u64);
+            b.switchToBlock(try b.createBlock());
+            const p = try b.param(0);
+            var v = try b.param(1);
+            switch (kind) {
+                // One call too many for a body that takes the place of a call, but for those that do not return.
+                .function => for (2..functions.len) |id| {
+                    v = try b.call(@intCast(id), .u64, &.{ p, v });
+                },
+                .library => v = try b.callIndirect(try b.externAddr(0), .u64, &.{ p, v }),
+            }
+            try b.ret(v);
+            const second = try b.finish();
+            m.functions.items[1] = second;
+            m.functions.items[1].attrs.inlining = .always;
+            switch (kind) {
+                .function => m.functions.items[2].attrs.noreturn_ = changed,
+                // This one cannot unwind.
+                .library => m.extern_syms.items[0] = try a.dupe(u8, if (changed) "malloc" else "other"),
+            }
+            // Nothing that the front end says is from the build before.
+            file[0] += 1;
+            const trial: Trial = .{ .home = home, .target = .x86_64_linux, .file = file };
+            var rows: Rows = .{};
+            defer rows.known.deinit(t.allocator);
+            const now: Options = .{ .name = "program", .origin = .{ .file = file, .rows = try rows.of(a, &m) } };
+            const image = try native.emit(a, trial.target, &m, .build);
+            const code = image.x86_64_linux.bytes.items;
+            try t.expect(!mem.eql(u8, before, code));
+            before = code;
+            const fresh = try image.link(a, 0, "program");
+            var hits: usize = 0;
+            const made = if (file[0] == 1)
+                try native.build(a, t.io, home, trial.target, &m, &hits, now)
+            else
+                (try trial.follow(a, &m, now)).?.image;
+            try t.expectEqualSlices(u8, fresh, try made.link(a, 0, "program"));
+        }
+    }
+}
+
+test "x86 a build finds the code of functions that got other numbers, also in another program" {
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var storage: heap.ArenaAllocator = .init(t.allocator);
+    defer storage.deinit();
+    const pool = try WorkPool.init(t.allocator, t.io, 3);
+    defer pool.deinit();
+    const seed = try ssa.testing.random.number("BLAZE_SEED") orelse 0;
+    var found: usize = 0;
+    var kept: usize = 0;
+    for (std.enums.values(Source.Kind), 0..) |kind, k| {
+        errdefer debug.print("seed {d}, {t}\n", .{ seed, kind });
+        var random: Random.DefaultPrng = .init(5 *% seed +% k);
+        const r = random.random();
+        var source: Source = try .init(storage.allocator(), r, 300, kind);
+        // These are named from elsewhere, so their own code names places inside a table.
+        for ([_]usize{ 0, 4 }) |id| source.functions.items[id].body = .expression;
+        const home = try dir.dir.realPathFileAlloc(t.io, ".", storage.allocator());
+        for (0..40) |step| {
+            errdefer debug.print("step {d}\n", .{step});
+            var arena: heap.ArenaAllocator = .init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            for (0..r.uintLessThan(usize, 4)) |_| {
+                source.edit(r);
+                try source.move(r);
+            }
+            if (step % 9 == 0) for (&source.order) |*list| r.shuffle(u32, list.items);
+            const m = try source.module(a);
+            const trial: Trial = .{
+                .home = home,
+                .target = if (kind == .windows) .x86_64_windows else .x86_64_linux,
+                .team = if (step % 2 == 0) .{} else .{ .pool = pool },
+            };
+            // Nothing that the front end says is from the build before.
+            var rows: Rows = .{};
+            defer rows.known.deinit(t.allocator);
+            var now: Options = .{
+                .name = if (step % 5 == 4) "another" else "program",
+                .origin = .{ .file = @splat(@intCast(step)), .rows = try rows.of(a, &m) },
+            };
+            const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
+            if (try trial.follow(a, &m, now)) |x| {
+                found += 1;
+                kept += x.kept;
+                try t.expectEqualSlices(u8, fresh, try x.image.link(a, 0, "program"));
+            } else {
+                var hits: usize = 0;
+                const all = try native.build(a, t.io, home, trial.target, &m, &hits, now);
+                try t.expectEqualSlices(u8, fresh, try all.link(a, 0, "program"));
+            }
+            // Whatever this build made can be found too.
+            now.origin.?.file[1] = 1;
+            const again = (try trial.follow(a, &m, now)).?;
+            try t.expectEqual(0, again.made);
+            try t.expectEqualSlices(u8, fresh, try again.image.link(a, 0, "program"));
+        }
+    }
+    errdefer debug.print("seed {d}: {d} builds found code, of {d} functions\n", .{ seed, found, kept });
+    try t.expect(found > 100 and kept > 20 * found);
+}
+
+test "x86 a build follows no file that is damaged or of another target" {
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
     var arena: heap.ArenaAllocator = .init(t.allocator);
@@ -570,7 +707,7 @@ test "x86 a build follows no file that is damaged, of another front end or of an
     var random: Random.DefaultPrng = .init(0);
     var source: Source = try .init(a, random.random(), 200, .windows);
     for (source.functions.items[0..2]) |*f| f.body = .loop;
-    var trial: Trial = .{ .home = try dir.dir.realPathFileAlloc(t.io, ".", a), .target = .x86_64_linux };
+    const trial: Trial = .{ .home = try dir.dir.realPathFileAlloc(t.io, ".", a), .target = .x86_64_linux };
     var rows: Rows = .{};
     defer rows.known.deinit(t.allocator);
     var hits: usize = 0;
@@ -586,16 +723,18 @@ test "x86 a build follows no file that is damaged, of another front end or of an
     const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
 
     const s = (try Session.init(a, t.io, trial.home, now, @tagName(trial.target), trial.target.features(), false)).?;
-    var files: [2][]const u8 = undefined;
+    var files: [3][]const u8 = undefined;
     for (s.paths, &files) |path, *file| file.* = try dir.dir.readFileAlloc(t.io, path, a, .unlimited);
     var refused: usize = 0;
-    for (0..2) |n| {
+    for (0..3) |n| {
+        // Another front end asks for the third file.
+        now.origin.?.file = @splat(if (n == 2) 2 else 1);
         for (0..120) |k| {
             const bad = try a.dupe(u8, files[n]);
             const at = if (k < 40) k * 8 else random.random().uintLessThan(usize, bad.len);
             bad[at] ^= @as(u8, 1) << random.random().int(u3);
+            for (s.paths, files) |path, file| try dir.dir.writeFile(t.io, .{ .sub_path = path, .data = file });
             try dir.dir.writeFile(t.io, .{ .sub_path = s.paths[n], .data = if (k % 10 == 9) bad[0..at] else bad });
-            try dir.dir.writeFile(t.io, .{ .sub_path = s.paths[1 - n], .data = files[1 - n] });
             errdefer debug.print("byte {d} of {d} in file {d}\n", .{ at, bad.len, n });
             if (try trial.follow(a, &m, now)) |x| {
                 try t.expectEqual(1, n);
@@ -604,18 +743,16 @@ test "x86 a build follows no file that is damaged, of another front end or of an
         }
     }
     // Without the second file the first one is still good.
-    try t.expectEqual(120, refused);
+    try t.expectEqual(240, refused);
 
-    for (s.paths, files) |path, file| try dir.dir.writeFile(t.io, .{ .sub_path = path, .data = file });
-    var others: [2]Trial = @splat(trial);
-    others[0].file = @splat(2);
-    others[1].target = .x86_64_windows;
-    for (others) |other| {
-        now.origin.?.file = other.file;
-        try t.expectEqual(null, try other.follow(a, &m, now));
+    for ([_]u8{ 2, 1 }) |file| {
+        for (s.paths, files) |path, data| try dir.dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+        now.origin.?.file = @splat(file);
+        try t.expectEqualSlices(u8, fresh, try (try trial.follow(a, &m, now)).?.image.link(a, 0, "program"));
     }
-    now.origin.?.file = trial.file;
-    try t.expectEqualSlices(u8, fresh, try (try trial.follow(a, &m, now)).?.image.link(a, 0, "program"));
+    var other = trial;
+    other.target = .x86_64_windows;
+    try t.expectEqual(null, try other.follow(a, &m, now));
 }
 
 test "x86 a build does not follow an edit after which a call does not fit its callee" {
