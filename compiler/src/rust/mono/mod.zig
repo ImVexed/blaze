@@ -302,8 +302,8 @@ const Linked = struct {
     numbers: []const Number,
     /// By site of its code.
     sites: []const u32 = &.{},
-    /// The memory of the code is this program's.
-    own: bool = false,
+    /// Where the code is of nobody else, so that the program can use it where it lies.
+    own: enum { no, made, held } = .no,
     /// It had other numbers there.
     moved: bool = false,
     /// Somebody keeps it by its name.
@@ -1933,7 +1933,11 @@ pub const Queue = struct {
         const linked = try self.resolved(job, known);
         if (self.out.kept) |k| if (from) |x| try k.use(k.of, @intCast(i), job.key, known, x, if (linked) |l| l.sites else &.{});
         const own = linked orelse return false;
-        own.own = if (from) |x| x == .held else false;
+        if (from) |x| own.own = switch (x) {
+            // A lane before those is of another program.
+            .made => |m| if (m.lane < self.out.kept.?.first_lane) .no else .made,
+            .held => .held,
+        } else if (ahead != null and self.out.kept == null and tys.layerOf(job.key) == self.ts.global.own) own.own = .made;
         own.kept = from != null and own.code != null;
         try self.placed(job.depth + 1);
         self.workOf(i).linked = own;
@@ -2191,11 +2195,12 @@ pub const Queue = struct {
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
             if (p.queue.workOf(i).linked) |l| {
-                if (!l.own) return;
+                if (l.own == .no) return;
                 const f = &p.queue.out.module.functions.items[i];
                 f.* = l.code.?.function;
+                const other = record.number(f, l.code.?.sites, l.sites);
                 // Nobody else has this one, and the queue reads it after all are done.
-                @constCast(l).moved = record.number(f, l.code.?.sites, l.sites);
+                if (l.own == .held) @constCast(l).moved = other;
                 return;
             }
             p.queue.out.module.functions.items[i] = p.queue.lower(i, p.arenas[worker.worker_id].allocator()) catch |err| {
@@ -2444,7 +2449,7 @@ pub const Queue = struct {
                 if (mine.failure) |err| return err;
                 if (mine.linked) |l| {
                     // The rest only needs its operands patched in the final copy.
-                    if (!l.own) func.* = try record.link(self.a, l.code.?, l.sites);
+                    if (l.own == .no) func.* = try record.link(self.a, l.code.?, l.sites);
                 } else try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {

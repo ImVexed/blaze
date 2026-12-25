@@ -83,8 +83,9 @@ const Built = struct {
         for (product.module.functions.items) |*f| for (files) |file| {
             there += @intFromBool(f.insts.len != 0 and @intFromPtr(f.insts.bytes) -% @intFromPtr(file.ptr) < file.len);
         };
-        // Nobody copies the body of one that is taken.
+        // Nobody copies the body of one that is taken, or that this build made.
         try t.expectEqual(taken, there);
+        for (kept.used.items) |x| if (x.from == .made) try t.expect(inPlace(&product, &x));
         std.mem.sort(S, names.keys(), {}, struct {
             fn before(_: void, x: S, y: S) bool {
                 return std.mem.lessThan(u8, x, y);
@@ -99,6 +100,9 @@ const Built = struct {
             left.instances[x.file] = try aligned(a, x.parts);
         }
         return .{ .code = try a.dupe(u8, code), .made = try std.mem.join(a, " ", names.keys()), .taken = taken, .left = left, .held = held, .lost = kept.lost };
+    }
+    fn inPlace(product: *const mono.Product, x: *const Kept.Used) bool {
+        return product.module.functions.items[x.function].insts.bytes == x.record.result.code.?.function.insts.bytes;
     }
     fn aligned(a: A, parts: []const S) ![]align(16) const u8 {
         var n: usize = 0;
@@ -415,7 +419,11 @@ test "rust.mono native two programs share a new instance and save its original r
         try mono.fromDatabase(a, &db, c, pool, &product, null);
         k.watch(product.owners);
         try t.expect(k.used.items.len > 0);
-        for (k.used.items) |x| try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
+        for (k.used.items) |x| {
+            try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
+            // The next program has other numbers.
+            try t.expectEqual(i == 0, Built.inPlace(&product, &x));
+        }
         past.known = try k.known();
         past.lanes = try k.finish(a);
         if (i == 1) last.instances[0] = try Built.aligned(a, (try k.save(a, a)).?.parts);
