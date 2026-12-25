@@ -260,7 +260,7 @@ test "rust.names a crate that is read again has the numbers of the old one and s
     ;
     const Case = struct { from: []const u8, to: []const u8 };
     for ([_]Case{
-        .{ .from = "", .to = "" },
+        .{ .from = "K: u8", .to = "K: u8" },
         .{ .from = "pub a: u8, ", .to = "pub a: u8, pub(in crate::low) more: u8, " },
         .{ .from = "fn f(&self);", .to = "fn g(&self) {} fn f(&self);" },
         .{
@@ -298,7 +298,7 @@ test "rust.names a crate that is read again has the numbers of the old one and s
         Source.text = before;
         const old = try crate.build(a, options);
         Source.text = try mem.replaceOwned(u8, a, before, case.from, case.to);
-        if (case.from.len == 0) Source.text = before;
+        const edited = !mem.eql(u8, Source.text, before);
         const new = try crate.build(a, options);
         options.like = &old;
         const again = try crate.build(a, options);
@@ -306,7 +306,7 @@ test "rust.names a crate that is read again has the numbers of the old one and s
         const n: Numbers = try .of(a, &old, &new);
         const same: Numbering = .{ .n = n, .crate = 3, .a = a };
         try t.expectEqual(n.len, again.rows.len);
-        if (case.from.len == 0) for (n.to, 0..) |to, i| try t.expectEqual(i, to);
+        if (!edited) for (n.to, 0..) |to, i| try t.expectEqual(i, to);
         var taken: AutoHashMapUnmanaged(u32, void) = .empty;
         for (n.to, 0..) |to, i| {
             try t.expect(!(try taken.getOrPut(a, to)).found_existing);
@@ -357,6 +357,6 @@ test "rust.names a crate that is read again has the numbers of the old one and s
             }
         }
         // Not a word of the test holds for a crate that has other definitions and the numbers of its walk.
-        if (case.from.len != 0) try t.expect(n.len > old.rows.len or n.to.len < old.rows.len);
+        if (edited) try t.expect(n.len > old.rows.len or n.to.len < old.rows.len);
     }
 }
