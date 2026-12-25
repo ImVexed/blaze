@@ -10,6 +10,7 @@ const ssa = @import("../ir/ssa/mod.zig");
 const elf = std.elf;
 const glibc = @import("glibc.zig");
 const system_libraries = @import("../fast/system_libraries.zig");
+const Team = @import("../fast/team.zig").Team;
 
 pub const DataPointer = @import("common.zig").DataPointer;
 const Tables = @import("unwind_tables.zig").Tables;
@@ -45,6 +46,7 @@ pub const LinkInput = struct {
     unwind: Tables = .{},
     /// Loaded before the C library's, as a linker orders `-lNAME` before `-lc`. An import `name!symbol` needs its row.
     needed: []const Needed = &.{},
+    team: Team = .{},
 };
 pub const Needed = @import("common.zig").Needed;
 /// A name in the symbol table for a part of the code.
@@ -493,6 +495,32 @@ fn frameIndex(out: []u8, tables: *const Tables, at: u64, image: u64) void {
     std.debug.assert(row == out.len);
 }
 
+const Span = struct { at: usize, bytes: []const u8 };
+
+/// Writes `spans`, which are in order, and zeros between them. The first write to a page costs more than the copy, so
+/// every thread fills pages of its own.
+fn fill(team: Team, out: []u8, spans: []const Span) void {
+    const part = 1 << 20;
+    const Work = struct {
+        out: []u8,
+        spans: []const Span,
+        fn one(w: *const @This(), _: usize, i: usize) void {
+            const end = @min(w.out.len, (i + 1) * part);
+            var at = i * part;
+            for (w.spans) |s| {
+                const from = @max(at, s.at);
+                const to = @min(end, s.at + s.bytes.len);
+                if (from >= to) continue;
+                @memset(w.out[at..from], 0);
+                @memcpy(w.out[from..to], s.bytes[from - s.at ..][0 .. to - from]);
+                at = to;
+            }
+            @memset(w.out[at..end], 0);
+        }
+    };
+    team.few(std.math.divCeil(usize, out.len, part) catch unreachable, &Work{ .out = out, .spans = spans }, Work.one);
+}
+
 pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const facts = machine.facts();
     const linked = input.extern_syms.len != 0;
@@ -682,7 +710,13 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
 
     const b = try a.alloc(u8, table + 64 * @as(usize, count));
     errdefer a.free(b);
-    @memset(b, 0);
+    const text = b[l.at(.text)..][0 .. input.code.len + input.rodata.len];
+    fill(input.team, b, &.{
+        .{ .at = l.at(.text), .bytes = input.code },
+        .{ .at = l.at(.text) + input.code.len, .bytes = input.rodata },
+        .{ .at = l.at(.tdata), .bytes = if (tls) |t| input.globals[globals.len..][0..t.template] else "" },
+        .{ .at = l.at(.data), .bytes = globals[0..filled] },
+    });
     start.at = l.address(.start);
     start.main = l.address(.text) + input.entry_offset;
     start.template = l.address(.tdata);
@@ -767,11 +801,6 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     };
 
     @memcpy(b[l.at(.start)..][0..code.len], code.bytes[0..code.len]);
-    const text = b[l.at(.text)..][0 .. input.code.len + input.rodata.len];
-    @memcpy(text[0..input.code.len], input.code);
-    @memcpy(text[input.code.len..], input.rodata);
-    @memcpy(b[l.at(.data)..][0..filled], globals[0..filled]);
-    if (tls) |t| @memcpy(b[l.at(.tdata)..][0..t.template], input.globals[globals.len..]);
     var text_at: usize = 1;
     for (input.functions, 1..) |f, i| {
         const STT_FUNC = 2;
@@ -910,7 +939,10 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                 if (end <= starts[i]) continue;
                 functions.appendAssumeCapacity(.{ .name = name, .at = starts[i], .len = std.math.cast(u32, end - starts[i]) orelse return error.ImageTooLarge });
             }
+            const lease = try ssa.jobs.lease(bytes.len >> 20, 0);
+            defer if (lease) |x| x.release();
             return emitLinkedElf(a, machine, .{
+                .team = .{ .pool = if (lease) |x| x.pool else null },
                 .functions = functions.items,
                 .fields = if (machine == .x86_64) c.fields.items else &.{},
                 .failed_field = if (machine == .x86_64) c.failed_field else null,
