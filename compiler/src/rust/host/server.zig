@@ -126,6 +126,9 @@ pub const Server = struct {
     tracked_env: Map(void) = .empty,
     tracked_paths: Map(void) = .empty,
     refused: S = "",
+    /// Whether the macro was told where something stands, or the text between two tokens. How its tokens follow each other
+    /// is not that: it stays when the file around them changes.
+    told: bool = false,
     // A consumed handle stays dead. Nested groups keep the underlying
     // stream index and get fresh handles whenever exposed to the client.
     handles: std.ArrayList(?u32) = .empty,
@@ -268,6 +271,12 @@ pub const Server = struct {
         const count = s.sent();
         if (n == 0 or n > count + s.derived.items.len) return error.UnknownBridgeSpan;
         return if (n <= count) .{ .place = span, .end = span, .context = span } else s.derived.items[n - 1 - count];
+    }
+
+    /// Whether the text between the ends of `span` has a part in the answer, and not only the tokens there.
+    fn between(s: *Server, span: b.Span) !void {
+        const o = try s.origin(span);
+        if (o.place != o.end) s.told = true;
     }
 
     fn location(s: *const Server, span: b.Span) !Location {
@@ -522,6 +531,11 @@ pub const Server = struct {
                 const span = try r.handle(b.Span);
                 const loc = try s.location(span);
                 switch (op) {
+                    .span_debug, .span_byte_range, .span_line, .span_column => s.told = true,
+                    .span_source_text => try s.between(span),
+                    else => {},
+                }
+                switch (op) {
                     .span_parent => {
                         try w.flag(loc.parent == null);
                         if (loc.parent) |id| try w.handle(id);
@@ -589,12 +603,14 @@ pub const Server = struct {
                 s.refused = @tagName(op);
                 const span = try r.handle(b.Span);
                 const loc = try s.location(span);
+                try s.between(span);
                 try w.handle(try s.within(span, loc.end - loc.start, loc.end - loc.start));
             },
             .span_subspan => {
                 s.refused = @tagName(op);
                 const span = try r.handle(b.Span);
                 const loc = try s.location(span);
+                try s.between(span);
                 const length = loc.end - loc.start;
                 // Past the last number there is no span either.
                 const first = switch (try bound(&r)) {
@@ -750,4 +766,44 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     _ = try s.dispatch("\x00" ++ count ++ "v\x01", &bytes);
     _ = try s.dispatch("\x01" ++ count ++ "x", &bytes);
     try t.expect(s.tracked_env.contains("v") and s.tracked_paths.contains("x"));
+}
+
+test "rust.host a macro is told where something stands only by the answers that show it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var places: [2]Location = undefined;
+    for (&places, 0..) |*loc, i| loc.* = .{ .file = "f", .local = null, .start = 10 * i, .end = 10 * i + 5, .line = 1, .column = 10 * i + 1, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(i + 1))), .context = 0 };
+    const one = "\x01\x00\x00\x00";
+    // Both tokens, joined.
+    const both = "\x03\x00\x00\x00";
+    const all = "\x02\x02";
+    for ([_]struct { Op, S, bool }{
+        .{ .span_join, one ++ "\x02\x00\x00\x00", false },
+        .{ .span_resolved_at, one ++ both, false },
+        .{ .span_parent, both, false },
+        .{ .span_source, both, false },
+        .{ .span_file, both, false },
+        .{ .span_local_file, both, false },
+        // How long a token is follows from the token.
+        .{ .span_start, one, false },
+        .{ .span_end, one, false },
+        .{ .span_subspan, one ++ all, false },
+        .{ .span_source_text, one, false },
+        .{ .span_end, both, true },
+        .{ .span_subspan, both ++ all, true },
+        .{ .span_source_text, both, true },
+        .{ .span_line, one, true },
+        .{ .span_column, one, true },
+        .{ .span_byte_range, one, true },
+        .{ .span_debug, one, true },
+    }) |case| {
+        errdefer std.debug.print("{t}\n", .{case[0]});
+        var s = Server{ .a = a, .lists = a, .spans = &places, .regions = &.{.{ .file = "f", .start = 0, .text = "words, words   " }} };
+        _ = try s.derive(.{ .place = @fromBackingInt(1), .end = @fromBackingInt(2), .context = @fromBackingInt(1) });
+        var bytes: [128]u8 = undefined;
+        try t.expectEqual(0, (try s.dispatch(try std.mem.concat(a, u8, &.{ &.{@backingInt(case[0])}, case[1] }), &bytes))[0]);
+        try t.expectEqual(case[2], s.told);
+    }
 }

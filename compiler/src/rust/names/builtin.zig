@@ -469,8 +469,8 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
             const file_arg = try string(c.work, v, start, path, false);
             break :blk try run(a, name, try tt.index(c.work, c.symbols, file_arg, p.buffer), 0, 1, options);
         } else try run(a, name, v, start, end, options);
-        try c.raw.append(c.a, if (key == .include) included.file else try c.a.dupe(u8, included.file));
-        if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
+        // Its tokens are all that anybody sees of a source, and each byte of what is no source.
+        if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source)) else try c.raw.append(c.a, try c.a.dupe(u8, included.file));
         return result;
     }
     if (key == .concat) return string(c.work, v, start, try input.join(c, scope, p, v, start, end, 0), false);

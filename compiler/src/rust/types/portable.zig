@@ -192,6 +192,11 @@ pub const Writer = struct {
         return .{ .by = w, .a = a };
     }
 
+    /// The next row starts at a multiple of `n`, which divides 8.
+    pub fn alignTo(w: *Writer, n: usize) !void {
+        try w.bodies.appendNTimes(w.a, 0, std.mem.alignForward(usize, w.bodies.items.len, n) - w.bodies.items.len);
+    }
+
     /// Keeps the answer that `parts` hold. The first of them is read once, and the others by each instance.
     pub fn row(w: *Writer, item: u32, topic: Topic, parts: []const []const u8) !void {
         if (w.failed) |err| return err;

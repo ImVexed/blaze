@@ -33,8 +33,14 @@ pub const Locations = struct {
         // The site is a separate request above. Replay locates it again in the current source.
         const home = queue.q.db.crates.unkept[site.crate];
         const found = try position(queue, site, called);
-        const where = found.text.place(found.byte);
+        const where = found.text.noted(found.byte);
         try queue.pool.locate(site, try self.record(queue, home.options.printed, found.text.file, where.line, where.column));
+    }
+
+    /// `at` for a constant, whose value can follow from the line.
+    pub fn read(self: *Locations, queue: anytype, site: constants.Site) !void {
+        (try position(queue, site, true)).text.asked();
+        try self.at(queue, site, true);
     }
 
     fn position(queue: anytype, site: constants.Site, called: bool) !input.Position {

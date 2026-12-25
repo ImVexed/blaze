@@ -268,6 +268,8 @@ const Linked = struct {
     numbers: []const Number,
     /// By site of its code.
     sites: []const u32 = &.{},
+    /// The memory of the code is this program's.
+    own: bool = false,
 
     const Number = struct { number: u32 = 0, foreign: bool = false };
 };
@@ -423,9 +425,9 @@ const Pages = struct {
 
 pub const Queue = struct {
     const keeps: reads.Keeps = .{
-        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "validity" },
-        // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
-        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
+        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "globals", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "routines", "solve_cache", "type_names", "validity" },
+        // Who asks what type an identity is of, or where a line is, touches `faulty`.
+        .unkept = &.{ "assembled", "foreign", "jobs", "locations", "mades", "sections", "type_ids", "unwinding" },
         // `known` decodes what is in `called`.
         .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "nested", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
@@ -645,8 +647,6 @@ pub const Queue = struct {
 
     pub fn typeId(self: *Queue, original: T) !u128 {
         const t = try fold.eraseFree(self.ts, original);
-        // The digest includes names and the order of impls, which nothing records.
-        if (self.q.reads) |r| r.touch(.faulty);
         const id = try types.digest.of(self.scratch, self.a, self.ts, self.q, &self.type_names, t);
         const entry = try self.type_ids.getOrPut(self.a, id);
         if (entry.found_existing and entry.value_ptr.* != t) return error.GapCrateIdentity;
@@ -725,7 +725,7 @@ pub const Queue = struct {
             const p: *Program = @ptrCast(@alignCast(context));
             // A line is no part of what `facts.zig` compares.
             if (p.queue.q.reads) |r| r.touch(.faulty);
-            try p.queue.locations.at(p.queue, site, true);
+            try p.queue.locations.read(p.queue, site);
             return p.queue.pool.locations.get(site).?;
         }
 
@@ -1535,7 +1535,7 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.{ .routine = routine });
         const asks = self.mute();
         defer self.asks = asks;
-        if (self.routines.contains(routine)) return;
+        if (self.routines.contains(routine)) return self.globals.read(self.q);
         const name = @tagName(routine);
         errdefer self.outside = true;
         if (try self.dispatch.routine(self, name)) |def| {
@@ -1808,14 +1808,25 @@ pub const Queue = struct {
         const job = self.jobs.items[i];
         if (job.made != .source) return false;
         const ahead = if (self.ahead) |h| h.made.get(job.key) else null;
-        if (ahead) |known| if (self.out.kept) |k| if (known.from) |from| try k.use(k.of, job.key, known.record, from);
+        const from = if (ahead) |x| x.from else null;
         const known = if (ahead) |x| x.record else try (if (self.shared[tys.layerOf(job.key)]) |*s| s else return false).find(self, job.key);
-        if (known.result == .private) return false;
+        const linked = try self.resolved(job, known);
+        if (self.out.kept) |k| if (from) |x| try k.use(k.of, job.key, known, x, if (linked) |l| l.sites else &.{});
+        const own = linked orelse return false;
+        own.own = if (from) |x| x == .held else false;
+        try self.placed(job.depth + 1);
+        self.workOf(i).linked = own;
+        return true;
+    }
+
+    /// Gives this program all that `known` needs. Null where the program makes the instance.
+    fn resolved(self: *Queue, job: Job, known: *const record.Record) !?*Linked {
+        if (known.result == .private) return null;
         // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
         const limit = recursion.of(self.q);
-        if (limit != recursion.default and known.deepest >= recursion.goals(@min(limit, recursion.default))) return false;
+        if (limit != recursion.default and known.deepest >= recursion.goals(@min(limit, recursion.default))) return null;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
-        for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return false;
+        for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return null;
         const linked = try self.a.create(Linked);
         switch (known.result) {
             .private => unreachable,
@@ -1833,9 +1844,7 @@ pub const Queue = struct {
                 if (made.*) |*c| linked.sites = try self.sites(c, numbers);
             },
         }
-        try self.placed(job.depth + 1);
-        self.workOf(i).linked = linked;
-        return true;
+        return linked;
     }
 
     /// The instance of a key that has one. `self.ids.get(try f(self))` would copy the map's header before `f` runs, and
@@ -2056,8 +2065,12 @@ pub const Queue = struct {
         prices: []u64 = &.{},
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
-            // A stored body only needs its operands patched in the final copy.
-            if (p.queue.workOf(i).linked != null) return;
+            if (p.queue.workOf(i).linked) |l| {
+                if (!l.own) return;
+                const f = &p.queue.out.module.functions.items[i];
+                f.* = l.code.?.function;
+                return record.number(f, l.code.?.sites, l.sites);
+            }
             p.queue.out.module.functions.items[i] = p.queue.lower(i, p.arenas[worker.worker_id].allocator()) catch |err| {
                 p.queue.workOf(i).failure = err;
                 return;
@@ -2275,7 +2288,8 @@ pub const Queue = struct {
                 self.out.at = self.ts.get(job.key).fn_def.def;
                 if (mine.failure) |err| return err;
                 if (mine.linked) |l| {
-                    func.* = try record.link(self.a, l.code.?, l.sites);
+                    // The rest only needs its operands patched in the final copy.
+                    if (!l.own) func.* = try record.link(self.a, l.code.?, l.sites);
                 } else try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {

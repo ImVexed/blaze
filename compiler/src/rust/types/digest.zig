@@ -4,6 +4,7 @@ const std = @import("std");
 const dense = @import("../../store/dense.zig");
 const ty = @import("ty.zig");
 const ids = @import("../ids.zig");
+const reads = @import("reads.zig");
 const IdMap = @import("../map.zig").Map;
 const Term = ty.Term;
 const Def = ids.Def;
@@ -23,6 +24,8 @@ pub const Names = struct {
     /// By crate number.
     crates: []const Crate = &.{},
     defs: IdMap(Def, u128) = .empty,
+    /// Of `defs`.
+    origins: reads.Origins(Def) = .{},
     /// Of a definition with earlier siblings of its kind and name, such as an impl or a closure: how many.
     repeats: IdMap(Def, u32) = .empty,
     /// Parents whose children `repeats` covers.
@@ -274,12 +277,21 @@ fn Session(comptime Q: type) type {
         const Self = @This();
 
         pub fn definition(s: Self, d: Def) Error!u128 {
-            if (s.names.defs.get(d)) |known| return known;
+            const r = reads.from(s.q);
+            if (s.names.defs.get(d)) |known| {
+                s.names.origins.met(r, d);
+                return known;
+            }
+            // `Reuse.world` has what names a crate.
             const parent = s.q.parent(d) orelse {
                 const c = s.names.crates[d.crate];
                 return if (c.shared) error.GapCrateIdentity else c.id;
             };
+            if (r) |x| x.open();
+            defer s.names.origins.close(r, d);
             const above = try s.definition(parent);
+            // `Facts` too tells those of one kind and name apart by their order, but an impl by its header.
+            if (s.q.kind(d) == .impl) s.q.read(parent, .children);
             if (!s.names.counted.contains(parent)) try s.count(parent);
             var h: Strong = .{};
             h.wide(above);
@@ -295,7 +307,7 @@ fn Session(comptime Q: type) type {
             const Key = struct { kind: u32, name: ids.Symbol };
             var found: IdMap(Key, u32) = .empty;
             defer found.deinit(s.a);
-            for (s.q.children(parent)) |child| {
+            for (s.q.db.crates.numbered(parent)) |child| {
                 const entry = try found.getOrPutValue(s.a, .{ .kind = @backingInt(s.q.kind(child)), .name = s.q.name(child) }, 0);
                 if (entry.value_ptr.* != 0) try s.names.repeats.put(s.keep, child, entry.value_ptr.*);
                 entry.value_ptr.* += 1;

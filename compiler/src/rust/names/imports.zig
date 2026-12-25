@@ -10,6 +10,7 @@ const Ns = defs.Namespace;
 const Vis = defs.Visibility;
 const A = std.mem.Allocator;
 const Map = @import("../map.zig").Map;
+const no = @import("splice.zig").no;
 const List = std.ArrayList;
 const spaces = [_]Ns{ .types, .values, .macros };
 const none = std.math.maxInt(u32);
@@ -365,13 +366,13 @@ pub const Table = struct {
         try todo.append(t.a, .{ .scope = first.scope, .vis = binding.vis });
         while (todo.pop()) |x| {
             const key: Key = .{ .scope = x.scope, .ns = first.ns, .name = first.name };
-            if (t.winner(key) != null) return error.NotSpliced;
+            if (t.winner(key) != null) return no("a new function has the name of something else in its module");
             const around = t.query(x.scope, first.ns, &.{first.name}, .scope);
-            if (around.problem != null) return error.NotSpliced;
-            if (around.binding) |b| if (b.def != binding.def) return error.NotSpliced;
+            if (around.problem != null) return no("a new function has a name that is not clear in its module");
+            if (around.binding) |b| if (b.def != binding.def) return no("a new function has the name of something that its module sees");
             const s = &t.settled.?;
             try s.add(t.a, key, .{ .def = binding.def, .vis = x.vis });
-            const m = t.modules.getPtr(x.scope) orelse return error.NotSpliced;
+            const m = t.modules.getPtr(x.scope) orelse return no("a new function stands in a module without names");
             const keys = try t.a.alloc(Key, m.keys.items.len + 1);
             @memcpy(keys[0 .. keys.len - 1], m.keys.items);
             keys[keys.len - 1] = key;

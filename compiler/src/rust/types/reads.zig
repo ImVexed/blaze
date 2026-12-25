@@ -59,6 +59,12 @@ pub fn Crates(comptime Names: type) type {
             return c.unkept[d.crate].column(d, @field(std.meta.FieldEnum(defs.Row), @tagName(field)));
         }
 
+        /// What lies in `d`, to count those of one kind and name before another. That is part of what `Facts` calls it,
+        /// but for an impl: who counts impls has read `.children`.
+        pub inline fn numbered(c: Self, d: Def) []const Def {
+            return c.unkept[d.crate].children(d);
+        }
+
         /// The caller has asked for a bucket containing both impls, in source order.
         pub inline fn bucketOrder(c: Self, d: Def, other: Def) bool {
             return c.unkept[d.crate].follows(d, other);

@@ -194,7 +194,9 @@ pub fn serve(a: A, lists: A, registry: []const Registration, packet: S, refused:
         if (refused) |last| _ = last(&none, 0);
         flag.* = out.items.len;
         try out.append(a, 0);
-        switch (try client.expand(&s, reg.entry, scratch, globals, args)) {
+        const result = try client.expand(&s, reg.entry, scratch, globals, args);
+        try out.append(a, @intFromBool(s.told));
+        switch (result) {
             .stream => |id| if (response(&s, scratch, id)) |frame| {
                 const diagnostics = try @import("diagnostics.zig").encode(mem, s.diagnostics.items);
                 try out.append(a, @backingInt(Status.expanded));
@@ -249,12 +251,15 @@ pub const Reading = struct {
         bytes: S,
         /// The macro may remember this call. See statics.zig.
         changed: bool,
+        /// See `Server.told`.
+        told: bool,
     };
 
     pub fn next(self: *Reading, a: A, request: Request) !One {
         const r = &self.bytes;
         const start = r.rest;
         const changed = try r.flag();
+        const told = try r.flag();
         const status = try r.number(u8);
         if (status >= std.meta.fieldNames(Status).len) return error.InvalidBridgeTag;
         const answer: Answer = switch (@as(Status, @fromBackingInt(status))) {
@@ -275,7 +280,7 @@ pub const Reading = struct {
             .refused => .{ .refused = try r.text() },
             .positions => if (request.spans.len != 0) return error.InvalidBridgeTag else .positions,
         };
-        return .{ .answer = answer, .bytes = start[0 .. start.len - r.rest.len], .changed = changed };
+        return .{ .answer = answer, .bytes = start[0 .. start.len - r.rest.len], .changed = changed, .told = told };
     }
 
     pub fn end(self: *const Reading) !void {
@@ -302,9 +307,9 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     var bytes: [128]u8 = undefined;
     // Handle 3 exists only through the derived span.
     const frame = try b.encode(&bytes, &.{.{ .ident = .{ .symbol = "a", .prefix = .normal, .span = @fromBackingInt(3) } }});
-    try out.appendSlice(a, &.{ 0, @backingInt(Status.panicked) });
+    try out.appendSlice(a, &.{ 0, 0, @backingInt(Status.panicked) });
     try blob(&out, a, "no");
-    try out.appendSlice(a, &.{ 1, @backingInt(Status.expanded) });
+    try out.appendSlice(a, &.{ 1, 1, @backingInt(Status.expanded) });
     try blob(&out, a, frame);
     try field(&out, a, u32, 1);
     try field(&out, a, u32, 2);
@@ -313,9 +318,9 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     try field(&out, a, u32, 0);
     try field(&out, a, u32, 7);
     try blob(&out, a, try @import("diagnostics.zig").encode(a, &.{}));
-    try out.append(a, 0);
+    try out.appendSlice(a, &.{ 0, 0 });
     try refuse(&out, a, "span_join", error.UnsupportedBridgeMethod);
-    try out.appendSlice(a, &.{ 0, @backingInt(Status.positions) });
+    try out.appendSlice(a, &.{ 0, 0, @backingInt(Status.positions) });
     const request = Request{ .index = 0, .globals = .{ one, two, one }, .spans = &.{}, .unplaced = 2, .input = "" };
     const requests: [4]Request = @splat(request);
     const got = try answers(a, out.items, &requests);
@@ -323,5 +328,7 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     try t.expectEqualDeep(api.Derived{ .place = two, .end = two, .context = one, .cut = 7 }, got[1].expanded.derived[0]);
     try t.expectEqualStrings("UnsupportedBridgeMethod span_join", got[2].refused);
     try t.expect(got[3] == .positions);
+    var reading: Reading = .{ .bytes = .{ .rest = out.items } };
+    for ([_]bool{ false, true, false, false }) |told| try t.expectEqual(told, (try reading.next(a, request)).told);
     for (0..out.items.len) |n| if (answers(a, out.items[0..n], &requests)) |_| return error.AcceptedTornAnswer else |_| {};
 }

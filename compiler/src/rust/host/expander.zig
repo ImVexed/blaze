@@ -29,6 +29,7 @@ const ids = @import("../ids.zig");
 const Crate = @import("../names/crate.zig").Crate;
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
+const Text = @import("../names/text.zig").Text;
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Transcript = @import("records.zig").Transcript;
 const Location = host.server.Location;
@@ -265,6 +266,8 @@ const Work = struct {
     args: ?S,
     places: []const Location = &.{},
     regions: []const host.server.Region = &.{},
+    /// The files of `places`.
+    texts: []const *const Text = &.{},
     wide: bool = false,
     /// Why it wants the files of the package.
     why: S = "",
@@ -374,7 +377,7 @@ const Run = struct {
     fn identify(r: *Run, w: *const Work, tools: ?S) !Digest {
         const g = try r.grant(w.wide);
         var h = Hash.init(.{});
-        if (tools) |by| for ([_]S{ "expansion-v3", by, macros.program, &w.home.id, std.fs.path.basename(w.home.program) }) |part| cache.add(&h, part);
+        if (tools) |by| for ([_]S{ "expansion-v4", by, macros.program, &w.home.id, std.fs.path.basename(w.home.program) }) |part| cache.add(&h, part);
         for ([_]S{ dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
         for (r.env) |v| {
             cache.add(&h, v.name);
@@ -505,6 +508,7 @@ const Run = struct {
                 try r.runMissing(works[i..], ran[i..], memory, lost);
             };
             const one = answer orelse continue;
+            if (one.told) for (w.texts) |x| x.asked();
             try r.answered(w, one.bytes);
             // One that is asked again was never here for the macro.
             if (!try r.settle(w, one.answer) or !one.changed) continue;
@@ -708,6 +712,7 @@ const Run = struct {
         const at = r.calls[w.call].at;
         const call = try r.c.find(at, null) orelse return error.MacroCallWithoutPlace;
         const list = try r.a.alloc(Location, w.origins.len);
+        var texts: std.ArrayList(*const Text) = .empty;
         const Part = struct { file: S, bytes: S, start: u64, end: u64 };
         const parts = try r.a.alloc(Part, list.len);
         const number = r.numbered(at);
@@ -721,7 +726,8 @@ const Run = struct {
                 };
             }
             end = @min(end, spot.text.len);
-            const stands = spot.text.place(spot.offset);
+            const stands = spot.text.noted(spot.offset);
+            if (std.mem.findScalar(*const Text, texts.items, spot.text) == null) try texts.append(r.a, spot.text);
             const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
             loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = stands.line, .column = stands.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
             part.* = .{ .file = spot.file, .bytes = spot.text.bytes orelse return error.MacroSourceNotHeld, .start = spot.offset, .end = end };
@@ -747,6 +753,7 @@ const Run = struct {
         }
         w.places = list;
         w.regions = regions.items;
+        w.texts = texts.items;
     }
 };
 

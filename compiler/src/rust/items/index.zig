@@ -48,6 +48,9 @@ pub const Key = extern struct {
     pub fn failed(sym: ids.Symbol) Key {
         return .{ .owner = Def.none.raw(), .tag = 258, .payload = 0, .name = sym };
     }
+
+    /// All that code finds by its symbol alone. No row of the index has it: see `Facts.providers`.
+    pub const providers: Key = .{ .owner = Def.none.raw(), .tag = 259, .payload = 0 };
 };
 
 const Range = struct { start: u32, len: u32 };

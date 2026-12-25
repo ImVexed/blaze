@@ -77,7 +77,7 @@ pub const At = struct {
 pub const Own = struct {
     /// What differs from the image that the crates are from. They hold the old bodies too, so no key can stand for them.
     edit: ?reuse.Edit = null,
-    /// Of a check that had no image.
+    /// What the check left. After an edit of the image it has no graph for a next one.
     past: ?reuse.Past = null,
     /// The program, and all that decides about an answer and is not in its own crates.
     place: ?Place = null,
@@ -90,7 +90,13 @@ pub const Own = struct {
 pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth, pause: ?check.Pause, also: ?reuse.Also) !check.Report {
     if (own) |o| if (o.edit) |edit| {
         std.debug.assert(also == null);
-        return check.edited(a, backing, db, roots, team, edit, depth);
+        // Only who makes code takes answers of the check for its own.
+        const place = if (depth == .graph) at else null;
+        if (place) |x| {
+            o.place = (try Bodies.open(a, io, x, db, plan, try keysBelow(a, plan, plan_keys, x, team, @intCast(db.base.?.crates.unkept.len)), false)).place;
+            o.past = .{ .key = o.place.?.key };
+        }
+        return check.edited(a, backing, db, roots, team, edit, depth, if (place != null) &o.past.? else null);
     };
     const place = at orelse {
         const found = try check.program(a, backing, db, roots, team, null, depth, pause);
@@ -251,16 +257,23 @@ fn verdictKey(domain: []const u8, key: Key) Key {
 /// By unit: its crate and all below it. No compiler is named, so each store adds the digest of its own writer.
 /// `plan_keys` are `plan.keys`, `at.base` names the library.
 pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at: At, team: Team) ![]const Key {
+    return keysBelow(a, plan, plan_keys, at, team, std.math.maxInt(u32));
+}
+
+/// Those of crates from the number `end` on say nothing of what is in them.
+fn keysBelow(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at: At, team: Team, end: u32) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
     const Hashing = struct {
         built: []const ?*const Crate,
         contents: []const ?Key,
         out: []Key,
+        end: u32,
         fn one(s: @This(), _: usize, i: usize) void {
-            if (s.built[i]) |c| s.out[i] = (if (i < s.contents.len) s.contents[i] else null) orelse content(c);
+            const c = s.built[i] orelse return;
+            s.out[i] = if (@backingInt(c.options.id) >= s.end) @splat(0) else (if (i < s.contents.len) s.contents[i] else null) orelse content(c);
         }
     };
-    team.each(out.len, Hashing{ .built = plan.built, .contents = at.contents, .out = out }, Hashing.one);
+    team.each(out.len, Hashing{ .built = plan.built, .contents = at.contents, .out = out, .end = end }, Hashing.one);
     for (plan.units, plan.built, out, 0..) |unit, built, *key, i| {
         var h = Blake3.init(.{});
         h.update("crate 3");

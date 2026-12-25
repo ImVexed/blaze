@@ -44,6 +44,22 @@ pub fn read(io: Io, dir: Io.Dir, path: []const u8, a: std.mem.Allocator, comptim
     return bytes;
 }
 
+pub const Mapping = []align(std.heap.page_size_min) u8;
+/// The same as memory that `unmap` gives back. What this process writes there stays with it, and pages that it only reads
+/// are those that the system has of the file. A file that `write` replaces is still there.
+pub fn map(io: Io, dir: Io.Dir, path: []const u8) Io.Cancelable!?Mapping {
+    if (windows) return read(io, dir, path, std.heap.page_allocator, .fromByteUnits(std.heap.page_size_min));
+    const file = dir.openFile(io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else null;
+    defer file.close(io);
+    const stat = file.stat(io) catch |err| return if (err == error.Canceled) error.Canceled else null;
+    const size = std.math.cast(usize, stat.size) orelse return null;
+    if (stat.kind != .file or size == 0) return null;
+    return std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch null;
+}
+pub fn unmap(memory: Mapping) void {
+    if (windows) std.heap.page_allocator.free(memory) else std.posix.munmap(memory);
+}
+
 pub fn write(io: Io, dir: Io.Dir, path: []const u8, parts: []const []const u8, options: Options) !void {
     var tmp = try stage(io, dir, path, parts, options);
     defer tmp.deinit(io);
@@ -106,6 +122,24 @@ pub const fail_io = @import("fail_io.zig");
 
 test "store failed immutable publication never exposes a partial executable" {
     try fail_io.check(linkExecutable);
+}
+
+test "store what a process writes into a mapped file stays with it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try t.expectEqual(null, try map(t.io, tmp.dir, "file"));
+    try write(t.io, tmp.dir, "file", &.{""}, .{});
+    try t.expectEqual(null, try map(t.io, tmp.dir, "file"));
+    try write(t.io, tmp.dir, "file", &.{ "ab", "cd" }, .{});
+    const first = (try map(t.io, tmp.dir, "file")).?;
+    defer unmap(first);
+    const second = (try map(t.io, tmp.dir, "file")).?;
+    defer unmap(second);
+    first[1] = 'x';
+    try write(t.io, tmp.dir, "file", &.{"other"}, .{});
+    try t.expectEqualStrings("axcd", first);
+    try t.expectEqualStrings("abcd", second);
 }
 
 test "store a kept file has no largest size, and one that cannot be read is none" {

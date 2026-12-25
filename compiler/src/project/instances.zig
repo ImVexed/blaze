@@ -1,6 +1,6 @@
 //! Where the instances of a program's own crates lie between two builds: see `rust/kept.zig`. One file for each
-//! program, among a fixed number that programs share, so they need no cleaning. One that finds another's starts from
-//! nothing.
+//! program, and one for what was made since, among a fixed number that programs share, so they need no cleaning. One that
+//! finds another's starts from nothing.
 const std = @import("std");
 const session = @import("../rust/session.zig");
 const reuse = @import("../rust/reuse.zig");
@@ -23,6 +23,8 @@ pub const Shelf = struct {
     /// Of the check, then of the programs before: who made an answer says what it was made from.
     past: ?reuse.Past = null,
     shared: Kept.Shared = .{},
+    /// Gets the files whose memory the programs use, for whoever knows when nobody asks these any more.
+    maps: *std.ArrayList(publication.Mapping),
 
     const slots = 1 << 8;
 
@@ -34,7 +36,7 @@ pub const Shelf = struct {
         // Who is the last reader of a body frees it, so its instances are made one by one.
         if (db.passing) |p| if (p.until == .readers) return null;
         var h = Blake3.init(.{});
-        h.update("instances 1");
+        h.update("instances 2");
         h.update(&from.name);
         h.update(std.mem.asBytes(&@as(u64, root.options.name.len)));
         h.update(root.options.name);
@@ -49,13 +51,22 @@ pub const Shelf = struct {
         h.update(&from.key);
         var key: verdicts.Key = undefined;
         h.final(&key);
-        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/instances-1/{x:0>2}", .{ s.home, name[0] });
+        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/instances-2/{x:0>2}", .{ s.home, name[0] });
         comptime std.debug.assert(slots == 1 << 8);
-        const bytes: []align(16) const u8 = try publication.read(s.io, Io.Dir.cwd(), path, a, .@"16") orelse &.{};
+        try s.maps.ensureUnusedCapacity(a, 2);
+        var files: Kept.Files = @splat(&.{});
+        for (&files, 0..) |*to, i| if (try publication.map(s.io, Io.Dir.cwd(), try fileOf(a, path, @intCast(i)))) |memory| {
+            s.maps.appendAssumeCapacity(memory);
+            to.* = memory;
+        };
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
-        const kept = try Kept.open(a, backing, db, &s.past.?, key, bytes, team);
+        const kept = try Kept.open(a, backing, db, &s.past.?, key, files, team);
         s.shared.join(kept, .{ .target = product.target, .panic = try root.options.panics(), .code = true, .obligations = db.obligations });
         return .{ .shelf = s, .path = path, .kept = kept };
+    }
+
+    fn fileOf(a: A, path: []const u8, n: u1) ![]const u8 {
+        return if (n == 0) path else std.mem.concat(a, u8, &.{ path, "-since" });
     }
 
     /// After the program is linked, or was refused.
@@ -66,7 +77,8 @@ pub const Shelf = struct {
         s.past.?.facts = p.kept.reuse.facts;
         s.past.?.lanes = try p.kept.finish(a);
         if (!whole) return;
-        const parts = try p.kept.save(a) orelse return;
-        try publication.write(s.io, Io.Dir.cwd(), p.path, parts, .{ .kind = .private, .make_path = true });
+        const left = try p.kept.save(a) orelse return;
+        try publication.write(s.io, Io.Dir.cwd(), try fileOf(a, p.path, left.file), left.parts, .{ .kind = .private, .make_path = true });
+        if (left.file == 0) Io.Dir.cwd().deleteFile(s.io, try fileOf(a, p.path, 1)) catch |err| if (err != error.FileNotFound) return err;
     }
 };

@@ -719,9 +719,10 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     return either(a, backing, db, roots, team, past, null, depth, pause);
 }
 
-/// The same report for a program that found nothing wrong before an edit of bodies.
-pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit, depth: Depth) !Report {
-    return either(a, backing, db, roots, team, null, edit, depth, null);
+/// The same report for a program that found nothing wrong before an edit of bodies. `past` gets the facts of the edited
+/// program and what this read, for answers that are made from the check's.
+pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit, depth: Depth, past: ?*reuse.Past) !Report {
+    return either(a, backing, db, roots, team, past, edit, depth, null);
 }
 
 /// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not compare
@@ -786,6 +787,17 @@ fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
     const fixes = try a.alloc(Fix, 1);
     fixes[0] = .{ .name = if (call) "call directly" else "use an ordinary function", .kind = .choice, .edits = edits };
     return fixes;
+}
+
+/// What each lane read, once none asks anything more.
+fn finished(a: A, lanes: []Lane) A.Error![]const *const reads.Reads {
+    const out = try a.alloc(*const reads.Reads, lanes.len);
+    for (out, lanes) |*to, *l| {
+        l.reads.finish();
+        l.q.reads = null;
+        to.* = &l.reads;
+    }
+    return out;
 }
 
 fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit, depth: Depth, pause: ?Pause) !Report {
@@ -924,7 +936,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     const indexed = db.indexed and lanes[0].q.faults.items.len == 0;
     const workers = try a.alloc(*Database.Worker, lanes.len);
     for (workers, lanes) |*w, *l| w.* = &l.q;
-    var kept: ?reuse.Reuse = if (keeping and indexed and all_open) try .start(a, backing, db, past.?, team) else null;
+    var kept: ?reuse.Reuse = if (keeping and edit == null and indexed and all_open) try .start(a, backing, db, past.?, team) else null;
     if (kept) |*k| {
         try k.verify(workers, team);
         past.?.facts = k.facts;
@@ -933,6 +945,10 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     const left: ?[3][]const Def = if (edit) |e| blk: {
         var k: reuse.Reuse = try .after(a, backing, db, e);
         var asked = try k.left(e, workers, team);
+        if (past) |p| {
+            k.facts.forget(e.gone);
+            p.facts = k.facts;
+        }
         for (&asked, [_]reads.Ask{ .answer, .rule, .body }) |*list, ask| {
             var some: std.ArrayList(Def) = .empty;
             for (list.*) |d| if (states[d.crate].open) try some.append(a, d);
@@ -978,6 +994,9 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             start = end;
         }
     }
+    if (edit != null) if (past) |p| {
+        p.lanes = try std.mem.concat(a, *const reads.Reads, &.{ &.{edit.?.reads}, try finished(a, lanes) });
+    };
     if (past) |p| if (p.also) |also| {
         const heard = try a.alloc(usize, lanes.len);
         for (heard, lanes) |*n, *l| n.* = l.q.faults.items.len;
@@ -997,12 +1016,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         for (heard, lanes) |n, *l| l.q.faults.shrinkRetainingCapacity(n);
     };
     if (kept) |*k| {
-        const all_reads = try a.alloc(*const reads.Reads, lanes.len);
-        for (all_reads, lanes) |*to, *l| {
-            l.reads.finish();
-            l.q.reads = null;
-            to.* = &l.reads;
-        }
+        const all_reads = try finished(a, lanes);
         past.?.left = try k.save(a, all_reads, workers, team);
         past.?.bodies = shared.defs;
         past.?.lanes = all_reads;

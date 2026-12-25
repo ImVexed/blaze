@@ -265,8 +265,13 @@ pub const Source = struct {
     }
 };
 
-/// Where an instance of a program's own crates comes from: a lane of this build, or a place among those of the last.
-pub const From = union(enum) { made: struct { lane: usize, ref: @import("../types/reads.zig").Ref }, held: u32 };
+/// Where an instance of a program's own crates comes from: a lane of this build, or a row of a file of the last.
+pub const From = union(enum) {
+    made: struct { lane: usize, ref: @import("../types/reads.zig").Ref },
+    held: Held,
+
+    pub const Held = packed struct(u32) { row: u31, file: u1 };
+};
 
 /// Who keeps the instances of a program's own crates from one build to the next: `rust/kept.zig`.
 pub const Keeper = struct {
@@ -284,8 +289,8 @@ pub const Keeper = struct {
     take: *const fn (*anyopaque, lane: usize, key: T) A.Error!?Found,
     /// The thread makes `key`, in the open frame.
     begin: *const fn (*anyopaque, lane: usize, key: T) void,
-    /// The program links it.
-    use: *const fn (*anyopaque, key: T, made: *const Record, from: From) A.Error!void,
+    /// The program links it. `numbers` are by the sites of its code.
+    use: *const fn (*anyopaque, key: T, made: *const Record, from: From, numbers: []const u32) A.Error!void,
 
     pub const Found = struct { record: *const Record, from: From };
 };
@@ -863,12 +868,19 @@ fn declared(queue: *Queue, key: T) !bool {
 pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
     var f = c.function;
     try mono.retain(a, &f);
-    const ops = f.insts.items(.op);
-    for (c.sites, numbers) |site, n| switch (ops[site.at]) {
-        .call, .fn_ptr => f.insts.items(.aux)[site.at] = n,
-        else => f.insts.items(.lhs)[site.at] = n,
-    };
+    number(&f, c.sites, numbers);
     return f;
+}
+pub fn number(f: *ssa.Function, sites: []const Site, numbers: []const u32) void {
+    const ops = f.insts.items(.op);
+    for (sites, numbers) |site, n| {
+        const to = switch (ops[site.at]) {
+            .call, .fn_ptr => &f.insts.items(.aux)[site.at],
+            else => &f.insts.items(.lhs)[site.at],
+        };
+        // A page of a file that nothing is written to stays the system's.
+        if (to.* != n) to.* = n;
+    }
 }
 
 /// Equal in content, whatever memory holds it.

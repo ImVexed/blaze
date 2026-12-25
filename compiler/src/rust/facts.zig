@@ -12,6 +12,8 @@ const Crate = @import("names/crate.zig").Crate;
 const Attrs = @import("names/attrs.zig").Attrs;
 const Part = @import("types/reads.zig").Part;
 const Bucket = @import("types/reads.zig").Bucket;
+const Key = @import("items/index.zig").Key;
+const symbol = @import("items/symbol.zig");
 const SelfKey = @import("types/query.zig").SelfKey;
 const Database = @import("session.zig").Database;
 const Team = @import("../fast/team.zig").Team;
@@ -230,11 +232,40 @@ pub const Facts = struct {
         return out.end();
     }
 
+    /// All of the program's own that `provides` a symbol, in the order that decides between two of them.
+    fn providers(f: *const Facts) u128 {
+        var out: Sink = .{};
+        for (f.db.crates.unkept[f.crates..]) |c| for (c.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .fn_ and kind != .static and kind != .global_asm) continue;
+            const d: Def = .{ .crate = @intCast(@backingInt(c.options.id)), .index = @intCast(i) };
+            const at = f.position(d).?;
+            // An edit took it out.
+            if (f.db.definitions[f.below + at] == Def.none or !provides(c, d)) continue;
+            out.wide(f.names[at]);
+            // The attributes, and the text of an assembly block.
+            out.wide(f.digests[at * parts + @backingInt(Part.shell)]);
+            // A declaration has the same attributes and defines nothing.
+            out.word(@intFromBool(f.digests[at * parts + @backingInt(Part.body)] != 0));
+        };
+        return out.end();
+    }
+
+    /// Nothing is called as one of `gone` was, so whoever read what one of them said finds no such name.
+    pub fn forget(f: *const Facts, gone: []const Def) void {
+        for (gone) |d| {
+            const at = f.position(d).?;
+            @constCast(f.names)[at] = 0;
+            @memset(@constCast(f.digests)[at * parts ..][0..parts], 0);
+        }
+    }
+
     /// By `bucketName`, what each bucket that has something of the program's own holds.
     pub fn buckets(f: *const Facts, a: A) A.Error!IdMap(u128, u128) {
         var out: IdMap(u128, u128) = .empty;
         const index = &f.db.index;
-        try out.ensureTotalCapacity(a, index.ranges.count());
+        try out.ensureTotalCapacity(a, index.ranges.count() + 1);
+        const all: Key = .providers;
+        out.putAssumeCapacity(f.bucketName(.{ all.owner, all.tag, all.payload, @backingInt(all.name) }), f.providers());
         var it = index.ranges.iterator();
         while (it.next()) |e| {
             var sum: Sink = .{};
@@ -247,6 +278,15 @@ pub const Facts = struct {
 };
 
 const none = std.math.maxInt(u32);
+
+/// Whether code can find what `d` defines by a symbol alone.
+pub fn provides(c: *const Crate, d: Def) bool {
+    return switch (c.column(d, .kind)) {
+        .fn_, .static => symbol.of(c, d) != null,
+        .global_asm => true,
+        else => false,
+    };
+}
 
 fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void {
     for (c.children(d)) |x| {
@@ -674,33 +714,45 @@ const Small = struct {
     threadlocal var text: []const u8 = "";
     threadlocal var functions: []const Def = &.{};
     threadlocal var gone: []const Def = &.{};
+    /// Of a file that the source includes.
+    threadlocal var included: []const u8 = "";
     /// What the build script printed.
     threadlocal var script: struct { env: []const @import("names/builtin.zig").Env = &.{}, cfg: @import("names/cfg.zig").Set = .{} } = .{};
-    fn read(_: A, _: []const u8) ![]const u8 {
-        return text;
+    fn read(_: A, file: []const u8) ![]const u8 {
+        return if (std.mem.endsWith(u8, file, "part.rs")) included else text;
     }
     /// `a` keeps all of it.
     fn facts(a: A, source: []const u8, edited: ?[]const u8) !Facts {
-        return with(a, source, edited, false);
+        return with(a, source, edited, .nothing);
     }
-    /// `macros`: it uses a crate `m` with those of `Fake`.
-    fn with(a: A, source: []const u8, edited: ?[]const u8, macros: bool) !Facts {
+    /// `macros`: it uses a crate `m` with those of `Fake`. `tests`: it is a harness on a small `test`. `included`: `source` is
+    /// the file that `text` includes, which stays.
+    fn with(a: A, source: []const u8, edited: ?[]const u8, on: enum { nothing, macros, tests, included }) !Facts {
         const Session = @import("session.zig").Session;
-        text = source;
+        if (on == .included) included = source else text = source;
         const s = try a.create(Session);
         s.* = try .init(a, &.{});
         const proc = @import("names/proc.zig");
         const fake = try a.create(proc.Fake);
         fake.* = .{ .a = a };
-        const expander: ?proc.Expander = if (macros) .{ .context = fake, .run = proc.Fake.run } else null;
-        const deps = try a.alloc(@import("names/crate.zig").Dependency, @intFromBool(macros));
+        const expander: ?proc.Expander = if (on == .macros) .{ .context = fake, .run = proc.Fake.run } else null;
+        const deps = try a.alloc(@import("names/crate.zig").Dependency, @intFromBool(on == .macros));
         for (deps) |*dep| dep.* = .{ .name = "m", .crate = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "m", .file = proc.Fake.macros, .read = proc.Fake.read, .edition = .rust2021 }) };
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(@as(u32, @intFromBool(macros))), .deps = deps, .expander = expander, .name = "small", .file = "file", .read = read, .edition = .rust2021, .again = edited != null, .env = script.env, .cfg = script.cfg });
+        const tested = @import("names/builtin/harness.zig").fixture;
+        const libraries = try a.alloc(*const @import("names/crate.zig").Crate, @intFromBool(on == .tests));
+        for (libraries) |*to| to.* = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "test", .file = "test", .read = tested.read, .edition = .rust2021 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(@as(u32, @intFromBool(on == .macros or on == .tests))), .deps = deps, .expander = expander, .name = "small", .file = "file", .read = read, .edition = .rust2021, .libraries = libraries, .harness = on == .tests, .again = edited != null, .env = script.env, .cfg = if (on == .tests) .{ .flags = &.{"test"} } else script.cfg });
         if (edited) |after| {
             const splice = @import("names/splice.zig");
             try splice.prepare(a, @constCast(c), &.empty);
             var scratch: @import("scratch.zig").Scratch = .init(a);
-            const out = try splice.into(a, &scratch, @constCast(c), &.{c}, try .of(a, &.{c}), expander, &.{.{ .buffer = @fromBackingInt(0), .src = after }});
+            var files: std.ArrayList(splice.File) = .empty;
+            for (c.sources(), 0..) |_, i| {
+                const file: splice.File = .{ .buffer = @fromBackingInt(@as(u32, @intCast(i))), .src = after };
+                const x = c.texts.get(file.buffer) orelse continue;
+                if (std.mem.endsWith(u8, x.file, "part.rs") == (on == .included)) try files.append(a, file);
+            }
+            const out = try splice.into(a, &scratch, @constCast(c), &.{c}, try .of(a, &.{c}), expander, files.items);
             functions = out.functions;
             gone = out.gone;
         }
@@ -729,6 +781,23 @@ const Small = struct {
         };
         for (new.names, new.db.definitions) |name, d| if (at.contains(name) and item(new.db.crates.unkept[0], d)) try out.print(a, " +{s}", .{try path(a, new.db, d)});
         return std.mem.trim(u8, out.items, " ");
+    }
+    /// `put` says what `new` does of every definition and of the faults of its crate `own`.
+    fn equal(a: A, new: Facts, put: Facts, own: usize) !void {
+        const t = std.testing;
+        var at: IdMap(u128, usize) = .empty;
+        for (new.names, 0..) |name, i| if (new.db.definitions[i] != Def.none) try t.expect(try at.fetchPut(a, name, i) == null);
+        for (put.names, put.db.definitions, 0..) |name, d, i| if (d != Def.none) {
+            const j = at.fetchRemove(name) orelse return error.UnknownName;
+            try t.expectEqualSlices(u128, new.digests[j.value * parts ..][0..parts], put.digests[i * parts ..][0..parts]);
+        };
+        try t.expectEqual(0, at.count());
+        const faults = .{ new.db.crates.unkept[own].faults(), put.db.crates.unkept[own].faults() };
+        try t.expectEqual(faults[0].len, faults[1].len);
+        for (faults[0], faults[1]) |x, y| {
+            try t.expectEqual(x.code, y.code);
+            try t.expectEqualStrings(x.text, y.text);
+        }
     }
     fn path(a: A, db: *Database, d: Def) ![]const u8 {
         const c = db.crates.unkept[d.crate];
@@ -867,24 +936,102 @@ test "rust.facts an edited body with calls of procedural macros says the same as
         try t.expectEqual(1, std.mem.count(u8, base, case[0]));
         const after = try std.mem.replaceOwned(u8, a, base, case[0], case[1]);
         if (!case[2]) {
-            try t.expectError(error.NotSpliced, Small.with(a, base, after, true));
+            try t.expectError(error.NotSpliced, Small.with(a, base, after, .macros));
             continue;
         }
-        const new = try Small.with(a, after, null, true);
-        const put = try Small.with(a, base, after, true);
-        var at: IdMap(u128, usize) = .empty;
-        for (new.names, 0..) |name, i| if (new.db.definitions[i] != Def.none) try t.expect(try at.fetchPut(a, name, i) == null);
-        for (put.names, put.db.definitions, 0..) |name, d, i| if (d != Def.none) {
-            const j = at.fetchRemove(name) orelse return error.UnknownName;
-            try t.expectEqualSlices(u128, new.digests[j.value * parts ..][0..parts], put.digests[i * parts ..][0..parts]);
-        };
-        try t.expectEqual(0, at.count());
-        const faults = .{ new.db.crates.unkept[1].faults(), put.db.crates.unkept[1].faults() };
-        try t.expectEqual(faults[0].len, faults[1].len);
-        for (faults[0], faults[1]) |x, y| {
-            try t.expectEqual(x.code, y.code);
-            try t.expectEqualStrings(x.text, y.text);
+        const new = try Small.with(a, after, null, .macros);
+        const put = try Small.with(a, base, after, .macros);
+        try Small.equal(a, new, put, 1);
+    }
+}
+
+test "rust.facts an edit of a file that others include says the same as one that is read again" {
+    const t = std.testing;
+    const base =
+        \\/// Said.
+        \\fn one(a: u8) -> u8 { let b = a; b }
+        \\fn two() -> u8 {
+        \\    /// Told.
+        \\    fn in_two() -> u8 { 2 }
+        \\    in_two()
+        \\}
+        \\const N: u8 = 3;
+    ;
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "let b = a; b", "let b = 1; let c = b; around(c)", true },
+        .{ "let b = a; b", "\n\n let b = a; b", true },
+        .{ "{ 2 }", "{ super::around(4) }", true },
+        .{ "    /// Told.\n", "", true },
+        .{ "Told", "Told again", true },
+        .{ "Said", "Said again", false },
+        .{ "    in_two()", "    /// New.\n    fn new() -> u8 { 5 }\n    new()", true },
+        .{ "const N", "fn three() -> u8 { one(3) }\nconst N", false },
+        .{ "= 3", "= 4", false },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, base, case[0]));
+        const after = try std.mem.replaceOwned(u8, a, base, case[0], case[1]);
+        // Once, and in two modules, one of which a macro makes.
+        for ([_][]const u8{
+            "mod one { use super::around; include!(\"part.rs\"); }",
+            "mod one { use super::around; include!(\"part.rs\"); } macro_rules! both { () => { mod two { use super::around; include!(\"part.rs\"); } } } both!();",
+        }) |of| {
+            Small.text = try std.mem.concat(a, u8, &.{
+                \\#![no_core]
+                \\#[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {} #[rustc_builtin_macro(include)] macro_rules! include { () => {} }
+                \\fn around(x: u8) -> u8 { x }
+                \\
+                ,
+                of,
+            });
+            if (!case[2]) {
+                try t.expectError(error.NotSpliced, Small.with(a, base, after, .included));
+                continue;
+            }
+            const new = try Small.with(a, after, null, .included);
+            try t.expectEqual(0, new.db.crates.unkept[0].faults().len);
+            try Small.equal(a, new, try Small.with(a, base, after, .included), 0);
         }
+    }
+}
+
+test "rust.facts the harness names where the tests of an edited file are now" {
+    const t = std.testing;
+    const base =
+        \\#![no_core]
+        \\#[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {} #[rustc_builtin_macro(test)] macro test($t:item) {}
+        \\fn help() -> u8 { 1 }
+        \\#[test] fn z() { let x = 1; } #[test] fn b() {} fn last() {
+        \\} mod m { #[crate::test] #[ignore="later"] fn a() { let y = 1; } }
+    ;
+    // The third says whether a test moves.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "{ 1 }", "{ 2 }", false },
+        .{ "{ 1 }", "{\n\n 1 }", true },
+        .{ "let x = 1", "let x = 2", false },
+        .{ "let x = 1", "let x = 11", true },
+        .{ "let y = 1", "let y =\n 11", false },
+        .{ "fn last() {\n", "fn last() { ", true },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, base, case[0]));
+        const after = try std.mem.replaceOwned(u8, a, base, case[0], case[1]);
+        const new = try Small.with(a, after, null, .tests);
+        const old = try Small.with(a, base, null, .tests);
+        const put = try Small.with(a, base, after, .tests);
+        try Small.equal(a, new, put, 1);
+        const main = put.db.crates.unkept[1].harness;
+        try t.expectEqual(case[2], std.mem.findScalar(Def, Small.functions, main) != null);
+        // Nothing else changed than what lies in the functions that the splice names.
+        const again: Facts = .{ .db = put.db, .crates = old.crates, .below = old.below, .names = old.names, .digests = try a.dupe(u128, old.digests) };
+        _ = try again.again(a, t.allocator, @constCast(again.digests), Small.functions, &.{});
+        try t.expectEqualSlices(u128, new.digests, again.digests);
     }
 }
 

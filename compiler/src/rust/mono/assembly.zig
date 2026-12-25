@@ -229,11 +229,20 @@ pub const Globals = struct {
     blocks: std.ArrayList(struct { def: ids.Def, block: Block }) = .empty,
     names: std.StringHashMapUnmanaged(Home) = .empty,
     made: std.AutoHashMapUnmanaged(Home, ssa.FnId) = .empty,
+    /// The text of one of the program's own names a constant or a function, so more than that block decides what it says.
+    names_items: bool = false,
+
+    /// Notes a question about what a symbol stands for.
+    pub fn read(self: *const Globals, q: anytype) void {
+        q.readProviders();
+        if (self.names_items) if (q.reads) |r| r.touch(.faulty);
+    }
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
         const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body.head;
         if (body.asms.len != 1) return error.InvalidAsm;
+        if (body.asms[0].operands.len != 0 and (queue.q.db.base == null or d.crate >= queue.q.db.base.?.offsets.len)) self.names_items = true;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
         for (b.o.weak.items) |name| if (!Sections.bounds(queue.q.db.crates.inReuseKey()[d.crate], name)) {
@@ -255,6 +264,7 @@ pub const Globals = struct {
     }
 
     pub fn demand(self: *Globals, queue: anytype, name: []const u8, depth: u32) anyerror!?ssa.FnId {
+        self.read(queue.q);
         const home = self.names.get(name) orelse return null;
         if (self.made.get(home)) |id| return id;
         const b = &self.blocks.items[home.block].block;

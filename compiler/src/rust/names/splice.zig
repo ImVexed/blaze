@@ -19,6 +19,7 @@ const tt = @import("tt.zig");
 const known = @import("../symbols.zig").known;
 const Attrs = @import("attrs.zig").Attrs;
 const gates = @import("gates.zig");
+const harness = @import("builtin/harness.zig");
 const Crate = @import("crate.zig").Crate;
 const Text = @import("text.zig").Text;
 const Scratch = @import("../scratch.zig").Scratch;
@@ -45,19 +46,19 @@ pub const Splice = struct {
 
     /// The definition that this one of the new body is, or null for `Crate.add` to make one.
     pub fn next(s: *Splice, c: *Crate, r: defs.Row, m: Attrs) !?Def {
-        for (m.places) |at| if (!plain(c, at)) return no(48);
+        for (m.places) |at| if (!plain(c, at)) return no("an edited body has an attribute that means more than the item under it");
         const inside = r.parent.index >= s.fresh;
         switch (r.kind) {
             .closure, .anon_const, .opaque_type, .param_impl => {},
             // A block with items has no name.
-            .module => return if (inside or r.name == .empty) null else no(53),
-            .use, .static, .const_, .macro => return if (inside) null else no(54),
-            .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .assoc_type, .assoc_const => return if (inside) null else no(55),
+            .module => return if (inside or r.name == .empty) null else no("a body declares a module"),
+            .use, .static, .const_, .macro => return if (inside) null else no("a body declares an import, a static, a constant or a macro that was not there before"),
+            .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .assoc_type, .assoc_const => return if (inside) null else no("a body declares a type or a trait that was not there before"),
             // Of two impls the later one is at fault, and a new function has no place among the others.
-            .impl => return if (inside and !s.whole) null else no(57),
-            .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => return if (s.whole or inside) null else no(58),
+            .impl => return if (inside and !s.whole) null else no("a body has an impl that was not there before"),
+            .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => return if (s.whole or inside) null else no("a function in a body was not there before"),
             // The crate has lists of these, or names them outside.
-            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return no(60),
+            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return no("a body declares a foreign item or a crate"),
         }
         // A row that is taken keeps the attributes that it had. Those behind a new one are new too, for the order.
         if (m.places.len != 0) {
@@ -158,9 +159,9 @@ const Slot = struct {
 
     /// What the place knows of `macro_rules!`: the same as the item after it, or as the end of all of them.
     fn site(s: Slot, c: *const Crate, b: ids.Buffer) !Crate.Snapshot {
-        if (s.after == .none) return c.ends.get(s.parent) orelse no(161);
+        if (s.after == .none) return c.ends.get(s.parent) orelse no("a new function stands where the end of its module is not known");
         const p: Place = .{ .buffer = b, .node = s.after };
-        return if (c.owners.get(p)) |d| c.sites.items[own(c, d).index] else c.stops.get(p) orelse no(163);
+        return if (c.owners.get(p)) |d| c.sites.items[own(c, d).index] else c.stops.get(p) orelse no("a new function stands behind an item that the record does not have");
     }
 };
 /// The item that stands where `d` does. The future of an `async fn` stands at the same place.
@@ -171,6 +172,8 @@ fn own(c: *const Crate, d: Def) Def {
 /// By their place.
 fn slots(a: A, c: *const Crate, b: ids.Buffer) ![]const Slot {
     var out: std.ArrayList(Slot) = .empty;
+    // What a macro call makes stands in the order in which calls were expanded, and `include!` is one.
+    if (c.sources()[@backingInt(b)].from != .file) return &.{};
     const t = c.ast(b);
     const root: tree.Index = @fromBackingInt(@as(u32, @intCast(std.mem.findScalar(tree.Tag, t.kept.tags, .root) orelse return &.{})));
     try between(a, c, b, t.as(.root, root).items, @intCast(std.mem.findScalar(syntax.Tag, c.view(b).tokens.tags, .eof).?), &out);
@@ -262,7 +265,7 @@ pub fn prepare(backing: A, c: *Crate, raw: *const std.StringHashMapUnmanaged(voi
         const text = e.value_ptr;
         const at = &c.sources()[@backingInt(e.key_ptr.*)];
         // Its tokens are not all that somebody saw.
-        text.fixed = at.from != .file or text.bytes == null or (text.placed orelse return error.CrateFromImage).load(.monotonic) or raw.contains(text.file);
+        text.fixed = text.bytes == null or (text.placed orelse return error.CrateFromImage).load(.monotonic) or raw.contains(text.file);
         if (text.fixed) continue;
         _ = arena.reset(.retain_capacity);
         text.docs = docs(&at.tokens, text.bytes.?, try outer(arena.allocator(), try bodies(arena.allocator(), c, e.key_ptr.*)));
@@ -280,7 +283,7 @@ pub const File = struct { buffer: ids.Buffer, src: Str };
 /// `program` are its crates, `written` is what stood in them, `macros` answers the calls of procedural macros, and `keep`
 /// lives as long as they are used.
 pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate, written: Written, macros: ?@import("proc.zig").Expander, changed: []const File) !Out {
-    if (c.lost) return no(284);
+    if (c.lost) return no("the crate lacks a file");
     const top = scratch.mark();
     defer scratch.rewind(top);
     const a = scratch.allocator();
@@ -288,26 +291,27 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     const works = try a.alloc(Work, changed.len);
     var names: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
     for (changed, works) |file, *w| {
-        const text = c.texts.getPtr(file.buffer) orelse return no(292);
-        if (text.fixed) return no(293);
+        const text = c.texts.getPtr(file.buffer) orelse return no("the file was not read as a source");
+        if (text.fixed) return no("something read the text of the file, and not only its tokens");
         const old = c.view(file.buffer);
-        const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, .unspelled);
-        const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err| return if (err == error.OutOfMemory) err else no(296);
+        // As `files.zig` reads it, or `include!`.
+        const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, if (c.sources()[@backingInt(file.buffer)].from == .file) .unspelled else .spelled);
+        const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err| return if (err == error.OutOfMemory) err else no("brackets in the file do not match");
         var now: std.ArrayList(Body) = .empty;
         const all = try bodies(a, c, file.buffer);
         const list = try outer(a, all);
         const now_text: Text = try .of(keep, text.file, file.src);
         const edits = try renumbered(a, c, file.buffer, new, now_text, list, try compare(a, old, new, file.src, list, all, try slots(a, c, file.buffer), &now));
-        if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return no(302);
+        if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return no("a comment that documents an item changed, and the crate has procedural macros of its own");
         for (edits) |x| if (x.new == null and x.of.def == Def.none) {
             const again = try @import("../syntax/parse.zig").parseFull(a, &new.tokens);
-            if (again.tree.faults().len != 0) return no(305);
+            if (again.tree.faults().len != 0) return no("the file has a syntax error");
             break;
         };
         // Where a macro remembers calls, those behind an edited one can get another answer.
-        for (edits) |x| if (x.new == null) for (c.remembers.items) |call| if (call.buffer == file.buffer and x.of.open <= call.token and call.token <= x.of.close) return no(300);
+        for (edits) |x| if (x.new == null) for (c.remembers.items) |call| if (call.buffer == file.buffer and x.of.open <= call.token and call.token <= x.of.close) return no("a macro remembers a call in an edited body");
         for (edits) |x| if (x.new) |f| {
-            if (written.has(f.name)) return no(309);
+            if (written.has(f.name)) return no("the name of a new function is written somewhere already");
             try names.put(a, f.name, {});
         };
         w.* = .{ .new = new, .edits = edits, .text = now_text };
@@ -362,7 +366,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     // An import in a crate above that takes all of a module takes a new one too, and that crate is done.
     if (names.count() != 0) for (program) |other| other.invalidateFound();
     var it = names.keyIterator();
-    while (it.next()) |name| for (program) |other| if (other != c and other.table.takes(&c.table, .values, name.*)) return no(364);
+    while (it.next()) |name| for (program) |other| if (other != c and other.table.takes(&c.table, .values, name.*)) return no("a crate takes all names of another one, and a new function has one of them");
     for (functions.items) |d| {
         var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = &added, .whole = true, .fresh = fresh };
         c.splice = &s;
@@ -380,10 +384,16 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
             start += x.to + 1 - x.from;
         }
     }
+    if (try harness.moved(keep, c)) {
+        var inside: std.ArrayList(Def) = .empty;
+        try within(a, c, c.harness, false, &inside);
+        try functions.append(keep, c.harness);
+        try nested.appendSlice(keep, inside.items);
+    }
     try c.endImports();
     var named = c.table.named.keyIterator();
     // The impls of a crate count once a path names it. One with procedural macros gives nothing but those.
-    while (named.next()) |root| if (!c.loads(root.owner()) and !c.home(root.*).procedural) return no(385);
+    while (named.next()) |root| if (!c.loads(root.owner()) and !c.home(root.*).procedural) return no("an edited body names a crate that nothing named before");
     for (added.items) |d| if (c.row(d).kind == .module) try c.scoped(d);
     try nested.appendSlice(keep, added.items);
     if (added.items.len != 0 or gone.items.len != 0) try relink(keep, a, c, added.items, gone.items);
@@ -394,9 +404,9 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     if (c.options.libraries.len != 0) try gates.checkFrom(a, c, read_before);
     // A name that is nowhere is a fault as in a new crate. What leaves the crate open says so there.
     const faults = c.issues.items[before.faults..];
-    for (faults) |f| if (f.code.state() != .wrong) return no(396);
+    for (faults) |f| if (f.code.state() != .wrong) return no("an edited body has something that is not supported");
     if (c.raw.items.len != 0 or c.lost or c.remembers.items.len != before.remembers or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
-        return no(398);
+        return no("an edited body includes a file, or has a call that a macro remembers");
     return .{ .functions = functions.items, .nested = nested.items, .added = added.items, .gone = gone.items, .around = around.items };
 }
 /// Which names stand somewhere in the crates of a program, also in what a macro gave, by their number.
@@ -418,7 +428,7 @@ pub const Written = struct {
     }
 };
 fn unread(_: A, _: Str) anyerror!Str {
-    return no(420);
+    return no("an edited body asks for a file");
 }
 
 /// Walks both files at once, over the bodies too. `now` gets those of the new file, and the new functions.
@@ -437,13 +447,13 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, all: 
             slot += 1;
             last = .{ .j = j, .next = next, .out = out.items.len, .now = now.items.len };
         }
-        if (j >= new.tokens.tags.len) return no(439);
+        if (j >= new.tokens.tags.len) return no("the file ends before an item that was in it");
         const opens = next < list.len and list[next].open == i;
         // What the bracket of a body touches is in the body, and an item does not touch the next one.
         const loose = opens or (slot < places.len and places[slot].at == i + 1);
         if (!if (loose) try alike(old, new, src, i, j) else try same(old, new, src, i, j)) {
-            if (slot == 0) return no(444);
-            const f = function(new, last.j) orelse return no(445);
+            if (slot == 0) return no("something outside of the bodies of functions changed");
+            const f = function(new, last.j) orelse return no("something outside of the bodies of functions changed");
             const at = places[slot - 1];
             out.shrinkRetainingCapacity(last.out);
             now.shrinkRetainingCapacity(last.now);
@@ -472,7 +482,7 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body, all: 
         i += 1;
         j += 1;
     }
-    if (j != new.tokens.tags.len) return no(474);
+    if (j != new.tokens.tags.len) return no("something outside of the bodies of functions changed");
     return out.items;
 }
 
@@ -527,7 +537,7 @@ fn renumbered(a: A, c: *const Crate, b: ids.Buffer, new: tt.View, text: Text, li
         }) continue;
         const of = for (list) |f| {
             if (f.open < x.token and x.token < f.close) break f;
-        } else return no(529);
+        } else return no("a line that something outside of the bodies of functions names moved");
         if ((try seen.getOrPut(a, of.open)).found_existing) continue;
         const from = j + of.open - i;
         try out.append(a, .{ .of = of, .from = from, .to = new.mate(from) });
@@ -636,15 +646,15 @@ fn parse(keep: A, a: A, c: *Crate, file: File, start: u32, end: u32, comptime wh
     const node = (switch (what) {
         .body => @import("../syntax/stmts.zig").block(&state, .plain, .none),
         .function => read(&state),
-    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else no(638);
-    if (state.pos != end + 1 or state.tree.faults().len != 0) return no(639);
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else no("an edited body has a syntax error");
+    if (state.pos != end + 1 or state.tree.faults().len != 0) return no("an edited body has a syntax error");
     buffer.tree = state.tree;
     for (first..buffer.tree.len()) |i| {
         const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
         if (buffer.tree.tag(n) != .attr) continue;
         // It would add nodes while somebody holds the tree.
         const path = buffer.tree.as(.path, buffer.tree.as(.attr, n).path);
-        if (path.segments.len == 1 and buffer.tokens.text.at(@backingInt(buffer.tree.token(buffer.tree.list(path.segments)[0]))) == known("cfg_attr")) return no(646);
+        if (path.segments.len == 1 and buffer.tokens.text.at(@backingInt(buffer.tree.token(buffer.tree.list(path.segments)[0]))) == known("cfg_attr")) return no("an edited body has a cfg_attr");
     }
     try @import("files.zig").spell(a, &buffer.tree, &buffer.tokens, c.symbols, file.src, start, first);
     return node;
@@ -657,13 +667,13 @@ fn read(p: *@import("../syntax/parse.zig").Parser) !tree.Index {
 fn add(keep: A, a: A, c: *Crate, file: File, slot: Slot, start: u32, end: u32, added: *std.ArrayList(Def)) !Def {
     c.current = try slot.site(c, file.buffer);
     const node = try parse(keep, a, c, file, start, end, .function);
-    if (c.ast(file.buffer).tag(node) != .item_fn) return no(659);
+    if (c.ast(file.buffer).tag(node) != .item_fn) return no("what is new is no function");
     var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = added, .whole = true, .fresh = c.rows.len };
     c.splice = &s;
     defer c.splice = null;
     const at = added.items.len;
     try @import("collect.zig").late(c, slot.parent, .{ .buffer = file.buffer, .node = node });
-    return if (added.items.len == at) error.NotSpliced else added.items[at];
+    return if (added.items.len == at) no("a new function is not built for this system") else added.items[at];
 }
 
 /// Parses the body whose tokens start at `start` and gives it to its function.
@@ -732,14 +742,15 @@ fn within(a: A, c: *const Crate, d: Def, inside: bool, out: *std.ArrayList(Def))
             .param_type, .param_const, .param_lifetime => if (inside) try out.append(a, x),
             .module, .use, .static, .const_, .fn_, .macro => try out.append(a, x),
             .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .assoc_fn, .assoc_const => try out.append(a, x),
-            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return no(734),
+            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return no("an edited body had a foreign item or a crate in it"),
         }
         try within(a, c, x, inside or row.kind == .module, out);
     }
 }
 
-/// Says with `BLAZE_WHY` which rule refused an edit.
-fn no(line: u32) error{NotSpliced} {
-    if (@import("../../fast/os_fast.zig").why()) std.debug.print("not spliced: splice.zig:{d}\n", .{line});
+/// Why this thread refused an edit the last time.
+pub threadlocal var refusal: Str = "";
+pub fn no(why: Str) error{NotSpliced} {
+    refusal = why;
     return error.NotSpliced;
 }

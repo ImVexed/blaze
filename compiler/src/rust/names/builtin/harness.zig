@@ -68,6 +68,7 @@ pub fn main(c: *Crate, walk: anytype) !void {
     c.tests = defined;
     const said = try c.a.alloc(@import("../crate.zig").Case, cases.items.len);
     c.cases = said;
+    c.stands = try c.a.alloc(u32, cases.items.len);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(c.work, "fn " ++ name ++ "()->__Exit{");
     for (cases.items, 0..) |case, i| {
@@ -76,11 +77,8 @@ pub fn main(c: *Crate, walk: anytype) !void {
         const ignored = try message(c, case.def, "ignore", "__None", "__Some");
         const panics = try message(c, case.def, "should_panic", if (attribute(c, case.def, "should_panic") == null) "__No" else "__Yes", "__Message");
         said[i] = .{ .path = try c.a.dupe(u8, case.path), .how = try std.fmt.allocPrint(c.a, "{} {} {s} {s}", .{ case.bench, attribute(c, case.def, "ignore") != null, ignored, panics }), .ignored = attribute(c, case.def, "ignore") != null };
-        const p = c.column(case.def, .place);
-        const token = @backingInt(c.ast(p.buffer).as(.item_fn, p.node).name);
-        const at = try c.find(p, token);
-        const from = if (at) |x| x.text.place(x.offset) else null;
-        const to = if (at) |x| x.text.place(@intCast(x.offset + x.len)) else null;
+        const at = try find(c, case.def);
+        const where = stand(at);
         const file = if (at) |x| (if (c.options.printed) |shown| try shown.file(c.work, x.file) else x.file) else "";
         try out.print(c.work, "static __t{d}:__Case=__Case{{desc:__Desc{{name:__name({s}),ignore:{},ignore_message:{s},source_file:{s},start_line:{d},start_col:{d},end_line:{d},end_col:{d},should_panic:{s},compile_fail:false,no_run:false,test_type:__Unknown}},testfn:", .{
             i,
@@ -88,10 +86,10 @@ pub fn main(c: *Crate, walk: anytype) !void {
             attribute(c, case.def, "ignore") != null,
             ignored,
             try builtin.quote(c.work, file, false),
-            if (from) |x| x.line else 0,
-            if (from) |x| x.column else 0,
-            if (to) |x| x.line else 0,
-            if (to) |x| x.column else 0,
+            where[0],
+            where[1],
+            where[2],
+            where[3],
             panics,
         });
         if (case.bench) try out.print(c.work, "__bench(|b|__check({s}(b)))}};", .{f}) else try out.print(c.work, "__test(||__check({s}()))}};", .{f});
@@ -104,11 +102,56 @@ pub fn main(c: *Crate, walk: anytype) !void {
     for (tokens.text.all, 0..) |word, i| if (tokens.tags[i] == .ident) if (known.get(word)) |d| {
         try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, d);
     };
+    const first = try c.intern(places[0]);
+    var next: usize = 0;
+    for (tokens.text.all, 0..) |word, i| if (word == first) {
+        c.stands[next] = @intCast(i);
+        next += 1;
+    };
+    std.debug.assert(next == cases.items.len);
     try walk.derived(c.table.root, root, tokens);
     // A place in the new buffer, so a `main` of the crate's own stays what it is.
     c.harness = for (c.rows.items(.place), c.rows.items(.kind), 0..) |p, kind, i| {
         if (kind == .fn_ and p.buffer == target) break try Def.init(c.options.id, @intCast(i));
     } else return error.MissingTestMain;
+}
+
+/// What the library shows of where a test is, in the order of the text above.
+const places = [_]Str{ "start_line", "start_col", "end_line", "end_col" };
+
+/// The name of a test in its file.
+fn find(c: *const Crate, d: Def) !?@import("../crate.zig").Spot {
+    const p = c.column(d, .place);
+    return c.find(p, @backingInt(c.ast(p.buffer).as(.item_fn, p.node).name));
+}
+
+/// Notes nothing with the file, because `moved` looks again.
+fn stand(at: ?@import("../crate.zig").Spot) [places.len]u32 {
+    const x = at orelse return @splat(0);
+    const from, const to = .{ x.text.noted(x.offset), x.text.noted(@intCast(x.offset + x.len)) };
+    return .{ from.line, from.column, to.line, to.column };
+}
+
+/// After `splice.zig` changed files: writes into `main` where its tests are now. Whether one of them moved.
+pub fn moved(a: std.mem.Allocator, c: *Crate) !bool {
+    if (c.stands.len == 0) return false;
+    const tokens = &c.buffers.items[@backingInt(c.column(c.harness, .place).buffer)].tokens;
+    var changed: ?[]ids.Symbol = null;
+    for (c.tests, c.stands) |d, first| for (stand(try find(c, d)), 0..) |number, i| {
+        // Its name, a colon, the number and a comma.
+        const at = first + 4 * i + 2;
+        const word = try c.intern(try std.fmt.allocPrint(a, "{d}", .{number}));
+        if (tokens.text.at(at) == word) continue;
+        if (changed == null) {
+            changed = try a.alloc(ids.Symbol, tokens.tags.len);
+            tokens.text.copy(changed.?, 0);
+        }
+        changed.?[at] = word;
+    };
+    const all = changed orelse return false;
+    tokens.text = .{ .all = all };
+    tokens.* = try tokens.keep(a);
+    return true;
 }
 
 /// What the attribute's string says, given to `with`, or `without` when it has none.
@@ -135,24 +178,26 @@ fn modulePath(c: *Crate, d: Def) !?Str {
     return out;
 }
 
+/// A small `test`, and crates on it.
+pub const fixture = struct {
+    pub fn read(_: std.mem.Allocator, file: Str) anyerror!Str {
+        if (std.mem.eql(u8, file, "test")) return
+        \\pub struct ExitCode; pub struct TestDescAndFn; pub struct TestDesc; pub struct StaticTestName(u8); pub struct StaticTestFn(u8); pub struct StaticBenchFn(u8);
+        \\pub enum TestType{Unknown} pub enum ShouldPanic{No,Yes,YesWithMessage(u8)} pub enum Opt{None,Some(u8)} pub use Opt::*;
+        \\pub fn assert_test_result(){} pub fn test_main_env_args(){}
+        ;
+        if (std.mem.eql(u8, file, "old")) return "";
+        if (std.mem.eql(u8, file, "off")) return "#![cfg(absent)] mod missing; #[test] fn a(){}";
+        return
+        \\#[rustc_builtin_macro(test)] macro test($t:item){}
+        \\fn main(){}
+        \\#[test] fn z(){}
+        \\mod m { #[crate::test] #[should_panic(expected="no")] fn a(){} #[crate::test] #[ignore="later"] fn b(){} fn f(){ #[crate::test] fn hidden(){} } }
+        ;
+    }
+};
+
 test "rust.builtin a crate built with --test has a main that names its tests in order" {
-    const fixture = struct {
-        fn read(_: std.mem.Allocator, file: Str) anyerror!Str {
-            if (std.mem.eql(u8, file, "test")) return
-            \\pub struct ExitCode; pub struct TestDescAndFn; pub struct TestDesc; pub struct StaticTestName(u8); pub struct StaticTestFn(u8); pub struct StaticBenchFn(u8);
-            \\pub enum TestType{Unknown} pub enum ShouldPanic{No,Yes,YesWithMessage(u8)} pub enum Opt{None,Some(u8)} pub use Opt::*;
-            \\pub fn assert_test_result(){} pub fn test_main_env_args(){}
-            ;
-            if (std.mem.eql(u8, file, "old")) return "";
-            if (std.mem.eql(u8, file, "off")) return "#![cfg(absent)] mod missing; #[test] fn a(){}";
-            return
-            \\#[rustc_builtin_macro(test)] macro test($t:item){}
-            \\fn main(){}
-            \\#[test] fn z(){}
-            \\mod m { #[crate::test] #[should_panic(expected="no")] fn a(){} #[crate::test] #[ignore="later"] fn b(){} fn f(){ #[crate::test] fn hidden(){} } }
-            ;
-        }
-    };
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
