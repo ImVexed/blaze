@@ -1115,12 +1115,22 @@ pub const BuildOptions = struct {
     }
 
     // Only the executable depends on the goal. Retain the existing key for ordinary builds.
-    fn identity(o: BuildOptions, a: A, target: Target) !S {
+    /// `place` is where `output` is from any directory.
+    fn identity(o: BuildOptions, a: A, target: Target, place: ?S) !S {
         const prefix: S = switch (o.goal) {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return std.fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ try o.withoutKey(a), if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
+        return std.fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}{s}{s}", .{ try o.withoutKey(a), if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "", if (place == null) "" else " output ", place orelse "" });
+    }
+
+    /// `made` as a record names them.
+    fn named(o: BuildOptions, a: A, made: []const S, place: ?S) ![]const S {
+        const out = try a.dupe(S, made);
+        for (out) |*file| if (place != null and std.mem.eql(u8, file.*, o.output.?)) {
+            file.* = place.?;
+        };
+        return out;
     }
 };
 
@@ -1751,14 +1761,18 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         }
         optimization.project_samples = optimization.counts != null;
     }
-    var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
+    // The next build can start in another directory.
+    const output: ?S = if (o.output) |file| try std.fs.path.join(a, &.{ if (std.fs.path.isAbsolute(file)) "" else try Io.Dir.cwd().realPathFileAlloc(io, ".", a), file }) else null;
+    var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target, output)) };
     if (o.script_inputs) |trace| trace.options = built.what;
-    // The library of a caller has no record of what it used, and `-o` is a place from the current directory. `--freeze` is a second file.
+    // The library of a caller has no record of what it used. `--freeze` is a second file.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and o.freeze == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.freeze == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .select = o.select, .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until, .profile = if (o.goal == .build or o.tests) .dev else .optimized }) catch |err| {
-        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules, .plan = built.test_plan };
+        // `-o` names one file, and whoever gave it finds it by that name.
+        const asked: ?[]const S = if (o.output) |file| try a.dupe(S, &.{file}) else null;
+        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = if (built.programs.made.len != 0) asked orelse built.programs.made else &.{}, .started = built.programs.started, .modules = if (built.programs.modules.len != 0) asked orelse built.programs.modules else &.{}, .plan = built.test_plan };
         return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
     };
     errdefer if (l.library) |x| done(x, w, false);
@@ -1901,7 +1915,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try modules.append(a, out);
     }
     // An open condition is told at each build, so this one is not remembered as done.
-    if (status == 0 and l.report.status() == 0 and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    if (status == 0 and l.report.status() == 0 and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = try o.named(a, made.items, output), .started = started.items, .modules = try o.named(a, modules.items, output) }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
@@ -2286,7 +2300,7 @@ test "native optimization goals select distinct executable records across build,
     const a = arena.allocator();
     const default = BuildOptions.parse(&.{}).?;
     try t.expectEqual(native.Goal.build, default.goal);
-    const key = try default.identity(a, .aarch64_linux);
+    const key = try default.identity(a, .aarch64_linux, null);
     var keys: std.EnumArray(native.Goal, S) = undefined;
     for (std.enums.values(native.Goal)) |goal| {
         const args = &.{ "--opt", @tagName(goal) };
@@ -2294,7 +2308,7 @@ test "native optimization goals select distinct executable records across build,
         try t.expectEqual(goal, build_opts.goal);
         try t.expectEqual(goal, (try RunOptions.parse(a, args)).?.build.goal);
         try t.expectEqual(goal, (try TestOptions.parse(a, args)).?.build.goal);
-        const id = try build_opts.identity(a, .aarch64_linux);
+        const id = try build_opts.identity(a, .aarch64_linux, null);
         try t.expectEqual(goal == .build, std.mem.eql(u8, key, id));
         keys.set(goal, id);
     }
