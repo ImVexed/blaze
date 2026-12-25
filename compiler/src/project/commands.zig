@@ -483,7 +483,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     if (all) |l| if (l.dependencies) |d| for (d.db.crates.unkept, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
-    if (above.program) |x| if (timing() or @import("../fast/os_fast.zig").why()) std.debug.print("{f}\n", .{x});
+    if (how.from == .kept) if (above.program) |x| if (timing() or @import("../fast/os_fast.zig").why()) std.debug.print("{f}\n", .{x});
     const db = mapped orelse blk: {
         const db = try a.create(session.Database);
         db.* = try p.front.queries(@intCast(workers.threadCount()));
