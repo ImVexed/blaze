@@ -209,6 +209,8 @@ pub const Crate = struct {
     tests: []const Def = &.{},
     /// Beside `tests`.
     cases: []const Case = &.{},
+    /// Beside `tests`: the token in `harness` that comes before the test's lines and columns.
+    stands: []u32 = &.{},
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,

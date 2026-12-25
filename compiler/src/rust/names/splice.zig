@@ -19,6 +19,7 @@ const tt = @import("tt.zig");
 const known = @import("../symbols.zig").known;
 const Attrs = @import("attrs.zig").Attrs;
 const gates = @import("gates.zig");
+const harness = @import("builtin/harness.zig");
 const Crate = @import("crate.zig").Crate;
 const Text = @import("text.zig").Text;
 const Scratch = @import("../scratch.zig").Scratch;
@@ -379,6 +380,12 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
             }
             start += x.to + 1 - x.from;
         }
+    }
+    if (try harness.moved(keep, c)) {
+        var inside: std.ArrayList(Def) = .empty;
+        try within(a, c, c.harness, false, &inside);
+        try functions.append(keep, c.harness);
+        try nested.appendSlice(keep, inside.items);
     }
     try c.endImports();
     var named = c.table.named.keyIterator();
