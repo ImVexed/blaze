@@ -79,8 +79,7 @@ const system = std.StaticStringMap(System).initComptime(blk: {
 });
 
 const Edge = struct { to: u32, distance: u32 };
-/// `own` has all that it says but for what the edges lead to.
-const Node = struct { own: Key, is: walk.Is = .{}, outside: ?S = null };
+const Node = struct { is: walk.Is = .{}, outside: ?S = null };
 /// What the parts of a graph are made from. All threads read it.
 const Module = struct {
     m: *const ssa.Module,
@@ -123,6 +122,103 @@ const Module = struct {
         // One past the end is still an address of it.
         if (s.global != global or at - s.at > s.len) return null;
         return .{ .to = g.functions() + @as(u32, @intCast(n - 1)), .distance = at - s.at };
+    }
+
+    const Part = union(enum) { function: u32, data: Span, import: u32 };
+
+    fn part(g: *const Module, node: u32) Part {
+        const n = g.functions();
+        if (node < n) return .{ .function = node };
+        const s = node - n;
+        if (s < g.spans.len) return .{ .data = g.spans[s] };
+        const t = s - g.spans.len;
+        if (t < g.threads.len) return .{ .data = g.threads[t] };
+        return .{ .import = @intCast(t - g.threads.len) };
+    }
+
+    /// The addresses in a static.
+    fn pointers(g: *const Module, s: Span) []const ssa.DataPointer {
+        return within(ssa.DataPointer, "at", g.m.data_pointers.items, s);
+    }
+
+    /// The functions in a constant.
+    fn entries(g: *const Module, s: Span) []const ssa.VtableEntry {
+        return within(ssa.VtableEntry, "rodata_offset", g.tables, s);
+    }
+
+    fn within(comptime T: type, comptime place: []const u8, all: []const T, s: Span) []const T {
+        const from = std.sort.partitionPoint(T, all, s.at, struct {
+            fn before(at: u32, x: T) bool {
+                return @field(x, place) < at;
+            }
+        }.before);
+        var to = from;
+        while (to < all.len and @field(all[to], place) < s.at + s.len) to += 1;
+        return all[from..to];
+    }
+
+    /// All that a node says but for what its edges lead to. `words`: how many words those take.
+    fn own(g: *const Module, node: u32, words: u32) !Key {
+        const i = switch (g.part(node)) {
+            .function => |i| i,
+            .data => |s| return g.ownOfData(s),
+            .import => |sym| return keyOf(g.m.extern_syms.items[sym]),
+        };
+        const f = &g.m.functions.items[i];
+        const role = g.calleeRole(i);
+        var h: Blake3 = .init(.{});
+        digest.add(&h, role);
+        if (role == .hidden) {
+            digest.add(&h, if (i < g.owners.len) g.names[g.owners[i]] else "");
+            return end(&h);
+        }
+        if (f.machine) |machine| return keyOf(machine.code);
+        if (g.child or role == .instruction) {
+            for (f.insts.items(.op), 0..) |op, index| {
+                if (op != .call and op != .extern_addr) continue;
+                switch (try g.instead(f, role, @intCast(index)) orelse continue) {
+                    inline else => |x| digest.add(&h, x),
+                }
+            }
+        }
+        digest.add(&h, words);
+        digest.placeless(&h, f.*);
+        return end(&h);
+    }
+
+    fn ownOfData(g: *const Module, s: Span) Key {
+        const all = if (s.global) g.m.globals.items else g.m.rodata.items;
+        // The module leaves out the zeros at the end of a thread's block. `len` counts them.
+        const bytes = if (s.kind == .thread)
+            all[@min(s.at, all.len)..@min(s.at + s.len, all.len)]
+        else
+            all[s.at..][0..s.len];
+        var h: Blake3 = .init(.{});
+        h.update(@tagName(s.kind));
+        digest.add(&h, @as(u64, s.len));
+        h.update(bytes);
+        if (s.global) {
+            for (g.pointers(s)) |p| {
+                digest.add(&h, p.at - s.at);
+                if (p.target == .external) digest.add(&h, p.target.external.distance);
+            }
+        } else for (g.entries(s)) |e| digest.add(&h, e.rodata_offset - s.at);
+        return end(&h);
+    }
+
+    /// What a call or the address of an import says itself, so that no edge has to lead to it.
+    const Instead = union(enum) { role: Role, code: S, name: S };
+
+    fn instead(g: *const Module, f: *const ssa.Function, role: Role, i: u32) !?Instead {
+        const x = f.insts.get(i);
+        if (x.op == .extern_addr) {
+            return if (try g.observedImport(f, i)) .{ .name = g.m.extern_syms.items[x.lhs] } else null;
+        }
+        if (try g.descriptorCall(f, i)) return .{ .role = g.calleeRole(x.aux) };
+        // The library calls its instructions by functions that the compiler makes.
+        if (role != .instruction) return null;
+        const machine = g.m.functions.items[x.aux].machine orelse return null;
+        return if (machine.refs.len == 0) .{ .code = machine.code } else null;
     }
 
     fn import(g: *const Module, sym: u32) Edge {
@@ -259,18 +355,16 @@ const Lane = struct {
     }
 
     fn node(l: *Lane, i: u32) !Node {
-        const n = l.g.functions();
-        if (i < n) return l.function(i);
-        const s = i - n;
-        if (s < l.g.spans.len) return l.data(l.g.spans[s]);
-        const t = s - l.g.spans.len;
-        if (t < l.g.threads.len) return l.data(l.g.threads[t]);
-        return l.imported(@intCast(t - l.g.threads.len));
+        return switch (l.g.part(i)) {
+            .function => |f| l.function(f),
+            .data => |s| l.data(s),
+            .import => |sym| l.imported(sym),
+        };
     }
 
     fn imported(l: *Lane, sym: u32) !Node {
         const text = l.g.m.extern_syms.items[sym];
-        var out: Node = .{ .own = keyOf(text) };
+        var out: Node = .{};
         const bare = bareName(ssa.Import.parse(text) catch return error.InvalidSymbol);
         if (system.get(bare)) |entry| {
             out.is.does.sets = entry.sets;
@@ -281,49 +375,18 @@ const Lane = struct {
 
     fn data(l: *Lane, s: Span) !Node {
         const g = l.g;
-        const all = if (s.global) g.m.globals.items else g.m.rodata.items;
-        // The module leaves out the zeros at the end of a thread's block. `len` counts them.
-        const bytes = if (s.kind == .thread)
-            all[@min(s.at, all.len)..@min(s.at + s.len, all.len)]
-        else
-            all[s.at..][0..s.len];
-        var h: Blake3 = .init(.{});
-        h.update(@tagName(s.kind));
-        digest.add(&h, @as(u64, s.len));
-        h.update(bytes);
-        var out: Node = .{ .own = undefined, .is = .{ .location = s.kind == .location } };
+        var out: Node = .{ .is = .{ .location = s.kind == .location } };
         if (s.global) {
-            const list = g.m.data_pointers.items;
-            var i = std.sort.partitionPoint(ssa.DataPointer, list, s.at, struct {
-                fn before(at: u32, p: ssa.DataPointer) bool {
-                    return p.at < at;
-                }
-            }.before);
-            while (i < list.len and list[i].at < s.at + s.len) : (i += 1) {
-                digest.add(&h, list[i].at - s.at);
-                const to: ?Edge = switch (list[i].target) {
+            for (g.pointers(s)) |p| {
+                const to: ?Edge = switch (p.target) {
                     .rodata => |at| g.span(false, at),
                     .global => |at| g.span(true, at),
                     .function => |f| .{ .to = f, .distance = 0 },
-                    .external => |x| to: {
-                        digest.add(&h, x.distance);
-                        break :to g.import(x.sym);
-                    },
+                    .external => |x| g.import(x.sym),
                 };
                 if (to) |e| try l.edge(e) else out.outside = lost;
             }
-        } else {
-            var i = std.sort.partitionPoint(ssa.VtableEntry, g.tables, s.at, struct {
-                fn before(at: u32, e: ssa.VtableEntry) bool {
-                    return e.rodata_offset < at;
-                }
-            }.before);
-            while (i < g.tables.len and g.tables[i].rodata_offset < s.at + s.len) : (i += 1) {
-                digest.add(&h, g.tables[i].rodata_offset - s.at);
-                try l.edge(.{ .to = g.tables[i].callee, .distance = 0 });
-            }
-        }
-        out.own = end(&h);
+        } else for (g.entries(s)) |e| try l.edge(.{ .to = e.callee, .distance = 0 });
         return out;
     }
 
@@ -369,39 +432,20 @@ const Lane = struct {
         const f = &g.m.functions.items[i];
         const role = g.calleeRole(i);
         const name = if (i < g.owners.len) g.names[g.owners[i]] else "";
-        var out: Node = .{ .own = undefined };
+        var out: Node = .{};
         out.outside = promised(g, role, &out.is);
-        var h: Blake3 = .init(.{});
-        digest.add(&h, role);
-        if (role == .hidden) {
-            digest.add(&h, name);
-            out.own = end(&h);
-            return out;
-        }
-        if (f.machine) |machine| {
-            out.own = keyOf(machine.code);
+        if (role == .hidden) return out;
+        if (f.machine != null) {
             out.outside = "it runs assembly or C";
             return out;
         }
-        const start = l.edges.items.len;
         for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.aux), 0..) |op, place, aux, index| {
             const to: ?Edge = switch (op) {
                 .call, .fn_ptr => to: {
-                    if (op == .call and try g.descriptorCall(f, @intCast(index))) {
-                        const via = g.calleeRole(aux);
-                        if (via == .take_fd) out.is.does.streams = true;
-                        digest.add(&h, via);
+                    if (op == .call) if (try g.instead(f, role, @intCast(index))) |x| {
+                        if (x == .role and x.role == .take_fd) out.is.does.streams = true;
                         continue;
-                    }
-                    // The library calls its instructions by functions that the compiler makes.
-                    if (role == .instruction and op == .call) {
-                        if (g.m.functions.items[aux].machine) |machine| {
-                            if (machine.refs.len == 0) {
-                                digest.add(&h, machine.code);
-                                continue;
-                            }
-                        }
-                    }
+                    };
                     break :to .{ .to = aux, .distance = 0 };
                 },
                 .str_ptr => g.span(false, place),
@@ -410,13 +454,7 @@ const Lane = struct {
                     .{ .to = @intCast(g.functions() + g.spans.len + place), .distance = 0 }
                 else
                     null,
-                .extern_addr => to: {
-                    if (try g.observedImport(f, @intCast(index))) {
-                        digest.add(&h, g.m.extern_syms.items[place]);
-                        continue;
-                    }
-                    break :to g.import(place);
-                },
+                .extern_addr => if (try g.instead(f, role, @intCast(index)) != null) continue else g.import(place),
                 .syscall => {
                     // The same instruction stands for vectors.
                     if (aux == ssa.SMULH or ssa.VectorOp.decode(aux) != null) continue;
@@ -523,9 +561,6 @@ const Lane = struct {
             if (op == .global_addr and role == .compares and g.statics[e.to - g.functions()] == .sentinel) continue;
             try l.edge(e);
         }
-        digest.add(&h, l.edges.items.len - start);
-        digest.placeless(&h, f.*);
-        out.own = end(&h);
         if (out.is.boundary) out.outside = null;
         return out;
     }
@@ -550,7 +585,6 @@ fn keyOf(text: S) Key {
 /// The nodes of a graph in the arrays of all threads. `edges` says where those of a node lie.
 const Parts = struct {
     lanes: []Lane,
-    own: []Key,
     is: []walk.Is,
     edges: []At,
 
@@ -568,7 +602,6 @@ const Parts = struct {
 
     fn make(p: Parts, l: *Lane, i: u32) !void {
         const node = try l.node(i);
-        p.own[i] = node.own;
         p.is[i] = node.is;
         const why = node.outside orelse return;
         p.is[i].outside = true;
@@ -679,7 +712,6 @@ pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team)
     if (n >= walk.far) return error.TooManyFootprints;
     const parts: Parts = .{
         .lanes = try work.alloc(Lane, team.size()),
-        .own = try a.alloc(Key, n),
         .is = try a.alloc(walk.Is, n),
         .edges = try work.alloc(Parts.At, n),
     };
@@ -706,11 +738,12 @@ pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team)
     const listed = try a.alloc(walk.Text, g.names.len);
     for (listed, g.names) |*to, name| to.* = try texts.add(name);
     const outside = try reasons(a, parts.lanes, &texts);
-    timer.report("footprint graph");
     const flags = try a.alloc(Graph.Flags, 1);
     flags[0] = .{ .child = root.harness == Def.none, .begins = p.begins };
-    return .{
-        .own = parts.own,
+    const own = try a.alloc(Key, n);
+    @memset(own, @splat(0));
+    const out: Graph = .{
+        .own = own,
         .is = parts.is,
         .first = first,
         .edges = edges,
@@ -723,6 +756,39 @@ pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team)
         .flags = flags,
         .text = try a.dupe(u8, texts.bytes.items),
     };
+    timer.lap("footprint graph");
+    // The content of what only tests reach that run every time is in no key.
+    const wanted = try out.wanted(work);
+    const faults = try work.alloc(?anyerror, team.size());
+    @memset(faults, null);
+    const Own = struct {
+        g: *const Module,
+        first: []const u32,
+        wanted: []const u32,
+        own: []Key,
+        is: []walk.Is,
+        faults: []?anyerror,
+    };
+    team.each(wanted.len, Own{
+        .g = &g,
+        .first = first,
+        .wanted = wanted,
+        .own = own,
+        .is = parts.is,
+        .faults = faults,
+    }, struct {
+        fn one(x: Own, lane: usize, i: usize) void {
+            const node = x.wanted[i];
+            x.own[node] = x.g.own(node, x.first[node + 1] - x.first[node]) catch |err| {
+                x.faults[lane] = err;
+                return;
+            };
+            x.is[node].known = true;
+        }
+    }.one);
+    for (faults) |x| if (x) |err| return err;
+    timer.report("footprint contents");
+    return out;
 }
 
 fn indexed(

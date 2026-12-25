@@ -66,7 +66,9 @@ pub const Is = packed struct(u16) {
     boundary: bool = false,
     /// It has a row in `outside`.
     outside: bool = false,
-    _: u3 = 0,
+    /// Its `own` is there. Only tests that run every time reach it otherwise.
+    known: bool = false,
+    _: u2 = 0,
 };
 
 /// A part of `Graph.text`.
@@ -124,6 +126,50 @@ pub const Graph = struct {
             }
         }.order).?;
         return g.say(list[i].text);
+    }
+
+    /// The nodes whose content is in the key of a test: what those tests reach that see no reason to run every time.
+    pub fn wanted(g: *const Graph, a: A) ![]const u32 {
+        const passed = try a.alloc(bool, g.is.len);
+        @memset(passed, false);
+        var starts: ArrayList(u32) = .empty;
+        if (g.flags[0].child) {
+            try starts.appendSlice(a, g.roots);
+        } else {
+            const in: Into = try .init(a, g);
+            var sees: ArrayList(u32) = .empty;
+            for (g.outside) |x| {
+                if (g.is[x.node].location) continue;
+                passed[x.node] = true;
+                try sees.append(a, x.node);
+            }
+            var i: usize = 0;
+            while (i < sees.items.len) : (i += 1) {
+                for (in.of(sees.items[i])) |from| {
+                    if (passed[from]) continue;
+                    passed[from] = true;
+                    try sees.append(a, from);
+                }
+            }
+            for (g.tests) |case| if (case.node != none and !passed[case.node]) try starts.append(a, case.node);
+            @memset(passed, false);
+        }
+        var out: ArrayList(u32) = .empty;
+        for (starts.items) |node| {
+            if (passed[node]) continue;
+            passed[node] = true;
+            try out.append(a, node);
+        }
+        var i: usize = 0;
+        while (i < out.items.len) : (i += 1) {
+            var it = g.edgesOf(out.items[i]);
+            while (it.next()) |e| {
+                if (passed[e.to]) continue;
+                passed[e.to] = true;
+                try out.append(a, e.to);
+            }
+        }
+        return out.items;
     }
 
     /// Whether a test sees what the edges of `node` lead to.
@@ -598,6 +644,8 @@ const Lane = struct {
     order: ArrayList(u32) = .empty,
     /// By place, who led to it.
     from: ArrayList(u32) = .empty,
+    /// Whether `h` lacks the content of a node, so that no key may come of it.
+    unknown: bool = false,
 
     fn begin(l: *Lane) !void {
         const a = l.arena.allocator();
@@ -609,6 +657,12 @@ const Lane = struct {
         l.round += 1;
         l.order.clearRetainingCapacity();
         l.from.clearRetainingCapacity();
+        l.unknown = false;
+    }
+
+    fn content(l: *Lane, h: *Sink, node: u32) void {
+        if (!l.g.is[node].known) l.unknown = true;
+        h.add(&l.g.own[node]);
     }
 
     /// Gives `node` the next place if it has none.
@@ -663,7 +717,7 @@ const Lane = struct {
             }
             if (is.boundary) try boundaries.append(a, at);
             looks = looks or is.looks;
-            h.add(&g.own[at]);
+            l.content(&h, at);
             if (!is.boundary) try l.follow(&h, at);
         }
         std.mem.sortUnstable(u32, shared.items, {}, std.sort.asc(u32));
@@ -677,13 +731,14 @@ const Lane = struct {
         if (looks) {
             for (l.order.items[0..visible]) |at| {
                 if (g.is[at].location) {
-                    h.add(&g.own[at]);
+                    l.content(&h, at);
                     // The name of the file.
                     var it = g.edgesOf(at);
-                    while (it.next()) |e| h.add(&g.own[e.to]);
+                    while (it.next()) |e| l.content(&h, e.to);
                 }
             }
         }
+        if (l.unknown) return error.UnknownFootprint;
         out.key = h.end();
         return out;
     }
@@ -704,7 +759,7 @@ const Lane = struct {
         while (i < l.order.items.len) : (i += 1) {
             const at = l.order.items[i];
             if (l.g.is[at].location) continue;
-            h.add(&l.g.own[at]);
+            l.content(h, at);
             try l.follow(h, at);
         }
     }
@@ -835,7 +890,7 @@ test "footprint what tests see is the same from one pass over the program and fr
         for (is, own, first[0..nodes], 0..) |*x, *key, *from, i| {
             key.* = @splat(0);
             std.mem.writeInt(u32, key[0..4], random.uintLessThan(u32, 50), .little);
-            x.* = .{};
+            x.* = .{ .known = true };
             const node: u32 = @intCast(i);
             const chance = random.uintLessThan(u32, 40);
             if (chance == 0) x.boundary = true;
@@ -877,6 +932,9 @@ test "footprint what tests see is the same from one pass over the program and fr
         var lanes = [_]Lane{.{ .g = &g, .arena = .init(t.allocator) }};
         defer lanes[0].arena.deinit();
         const sight: Sight = try .init(a, &g, .{}, &lanes);
+        const passed = try a.alloc(bool, nodes);
+        @memset(passed, false);
+        for (try g.wanted(a)) |node| passed[node] = true;
         for (cases) |case| {
             if (is[case.node].location) continue;
             const want = try lanes[0].walk(case.node, "path", "how");
@@ -884,6 +942,7 @@ test "footprint what tests see is the same from one pass over the program and fr
             if (want.outside == null) {
                 keys += 1;
                 try t.expectEqual(null, got);
+                for (lanes[0].order.items) |node| try t.expect(passed[node]);
                 continue;
             }
             reasons += 1;
