@@ -24,7 +24,7 @@ fn compare(a: Allocator, m: *const ssa.Module, run: *const random.Run) !usize {
     var code = try aarch64.compileModule(a, m, .native, .native());
     defer code.deinit(a);
     // One of the two cannot run here. The checks of the allocation and of its splits still look at it.
-    var other = try x86_64.compileModule(a, m, .native);
+    var other = try x86_64.compileModuleFor(a, m, .native, if (x86_host) .native() else .{});
     defer other.deinit(a);
     var compared: usize = 0;
     for (run.input, run.outcome) |input, o| {
