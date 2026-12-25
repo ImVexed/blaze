@@ -231,8 +231,6 @@ pub const Session = struct {
         lower: module.CompileFn,
         vectors: bool,
     ) !?Followed {
-        // What a callee loses is part of the code of its callers now, and nothing here follows that yet.
-        if (!mode.isSfi()) return null;
         const functions = input.functions.items;
         const count = s.origin.rows.len;
         const old = try s.open(a, team, count) orelse return null;

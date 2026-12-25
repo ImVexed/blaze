@@ -151,6 +151,8 @@ fn buildX86(a: A, target: executable.Target, input: *const ssa.Module, cache: ?C
     const out = try x86.compileWith(a, &view, mode, if (store) |*s| s else null, .{
         .moves = if (moves) |*x| x else null,
         .cpu = cpu,
+        // The code of a function is its own, so that an edit moves no register in its callers.
+        .full_abi = true,
         .keep = if (last) |*s| .{ .of = s, .original = input } else null,
     });
     if (cache) |c| c.hits.* = store.?.pack.hits;
