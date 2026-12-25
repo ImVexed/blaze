@@ -2384,6 +2384,8 @@ pub const Queue = struct {
             if (ahead) |*h| try h.make(i);
             try self.turn(&i, self.jobs.items.len);
         }
+        // The program makes the few that are left itself.
+        if (ahead) |*h| h.close();
         timer.lap("mono discover");
         var held: []const ssa.DataPointer = &.{};
         var symbols: ?u32 = null;
