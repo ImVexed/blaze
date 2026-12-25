@@ -20,9 +20,24 @@ pub const scratch_kept = 8 << 20;
 const chunk_min = 4 << 10;
 const chunk_max = 1 << 20;
 
+/// Threads that allocate at once fill different chunks. In one they would all be the first to touch its pages, and the
+/// system has one lock for the pages that lie together.
+const Lane = struct {
+    const count = 32;
+    threadlocal var own: ?u8 = null;
+    var given: atomic.Value(u32) = .init(0);
+
+    fn mine() usize {
+        return own orelse {
+            own = @intCast(given.fetchAdd(1, .monotonic) % count);
+            return own.?;
+        };
+    }
+};
+
 child_allocator: Allocator,
-/// Where the next bytes come from. The chunks behind it are full.
-current: atomic.Value(?*Chunk) = .init(null),
+/// By lane, where the next bytes come from. The chunks behind it are full.
+current: [Lane.count]atomic.Value(?*Chunk) = @splat(.init(null)),
 lock: @import("sync.zig").Lock = .{},
 /// Empty chunks that a reset kept.
 spare: ?*Chunk = null,
@@ -50,7 +65,7 @@ pub fn init(child: Allocator) Arena {
 }
 
 pub fn deinit(a: *Arena) void {
-    a.drop(a.current.raw);
+    for (&a.current) |*c| a.drop(c.raw);
     a.drop(a.spare);
     a.dropOwn();
     a.* = undefined;
@@ -61,7 +76,7 @@ pub fn reset(a: *Arena, keep: usize) void {
     a.dropOwn();
     var left = keep;
     var kept: ?*Chunk = null;
-    for ([_]?*Chunk{ a.current.raw, a.spare }) |first| {
+    for (a.chunks()) |first| {
         var it = first;
         while (it) |c| {
             it = c.behind;
@@ -72,14 +87,22 @@ pub fn reset(a: *Arena, keep: usize) void {
             } else a.child_allocator.rawFree(c.bytes(), .of(Chunk), @returnAddress());
         }
     }
-    a.current.raw = null;
+    a.current = @splat(.init(null));
     a.spare = kept;
+}
+
+/// The first of each row of chunks.
+fn chunks(a: *const Arena) [Lane.count + 1]?*Chunk {
+    var out: [Lane.count + 1]?*Chunk = undefined;
+    for (&a.current, out[0..Lane.count]) |*c, *to| to.* = c.raw;
+    out[Lane.count] = a.spare;
+    return out;
 }
 
 /// The bytes taken from the child allocator.
 pub fn capacity(a: *const Arena) usize {
     var n: usize = 0;
-    for ([_]?*Chunk{ a.current.raw, a.spare }) |first| {
+    for (a.chunks()) |first| {
         var it = first;
         while (it) |c| : (it = c.behind) n += c.len;
     }
@@ -121,10 +144,11 @@ fn take(c: *Chunk, n: usize, alignment: Alignment) ?[*]u8 {
 fn alloc(p: *anyopaque, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     const a: *Arena = @ptrCast(@alignCast(p));
     if (n >= large) return a.allocOwn(n, alignment, ra);
-    if (a.current.load(.acquire)) |c| if (take(c, n, alignment)) |x| return x;
+    const current = &a.current[Lane.mine()];
+    if (current.load(.acquire)) |c| if (take(c, n, alignment)) |x| return x;
     a.lock.lock();
     defer a.lock.unlock();
-    const full = a.current.load(.acquire);
+    const full = current.load(.acquire);
     // Another thread may have been first.
     if (full) |c| if (take(c, n, alignment)) |x| return x;
     const need = std.math.add(usize, @sizeOf(Chunk) + alignment.toByteUnits(), n) catch return null;
@@ -138,7 +162,7 @@ fn alloc(p: *anyopaque, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     c.behind = full;
     c.end = .init(@sizeOf(Chunk));
     const x = take(c, n, alignment).?;
-    a.current.store(c, .release);
+    current.store(c, .release);
     return x;
 }
 
@@ -178,7 +202,7 @@ fn resize(p: *anyopaque, old: []u8, alignment: Alignment, n: usize, ra: usize) b
         return true;
     }
     if (n >= large) return false;
-    const c = a.current.load(.acquire) orelse return n <= old.len;
+    const c = a.current[Lane.mine()].load(.acquire) orelse return n <= old.len;
     const at = @intFromPtr(old.ptr) -% @intFromPtr(c);
     if (at >= c.len or n > c.len - at) return n <= old.len;
     return c.end.cmpxchgStrong(at + old.len, at + n, .acq_rel, .monotonic) == null or n <= old.len;
@@ -290,4 +314,29 @@ test "fast.arena serves many threads" {
     for (&threads, 1..) |*x, i| x.* = try .spawn(.{}, Run.go, .{ arena.allocator(), i, &ok });
     for (threads) |x| x.join();
     try t.expectEqual(threads.len, ok.load(.monotonic));
+}
+
+test "fast.arena gives threads memory apart from each other" {
+    const t = std.testing;
+    var arena: Arena = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const other = struct {
+        fn go(from: Allocator, x: *?*u64) void {
+            x.* = from.create(u64) catch null;
+        }
+    };
+    var last = try a.create(u64);
+    var apart: usize = 0;
+    for (0..8) |_| {
+        var theirs: ?*u64 = null;
+        const thread: std.Thread = try .spawn(.{}, other.go, .{ a, &theirs });
+        thread.join();
+        try t.expect(theirs != null);
+        const next = try a.create(u64);
+        apart += @intFromBool(@intFromPtr(next) == @intFromPtr(last) + @sizeOf(u64));
+        last = next;
+    }
+    // One of them can have the lane of this thread.
+    try t.expect(apart >= 7);
 }

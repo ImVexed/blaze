@@ -485,6 +485,10 @@ fn alone(comptime x: anytype) bool {
         .@"union" => switch (x) {
             inline else => |y| alone(y),
         },
+        .array => {
+            for (x) |y| if (!alone(y)) return false;
+            return true;
+        },
         else => plain(@TypeOf(x)),
     };
 }
