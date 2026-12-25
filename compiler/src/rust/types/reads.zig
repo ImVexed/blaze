@@ -271,6 +271,15 @@ pub const Reads = struct {
         return out;
     }
 
+    /// The same for a frame whose reads count for nobody, because somebody else has them.
+    pub fn drop(r: *Reads) void {
+        if (r.lost_frames != 0 or r.open_frames.getLast().id != null) {
+            _ = r.close();
+        } else {
+            r.pending.shrinkRetainingCapacity(r.open_frames.pop().?.start);
+        }
+    }
+
     pub const Depth = struct { open: usize, lost: u32 };
 
     pub fn depth(r: *const Reads) Depth {
@@ -400,6 +409,11 @@ pub fn Origins(comptime K: type) type {
         /// The same where `also` adds to that.
         pub fn madeAndLater(o: *Self, r: ?*Reads, key: K) void {
             if (r) |x| o.put(x, key, x.hereAndLater());
+        }
+
+        /// The answer of `key` is that of the last program, whose file says what it was made from.
+        pub fn kept(o: *Self, r: ?*Reads, key: K) void {
+            if (r) |x| o.put(x, key, .none);
         }
 
         /// Closes the frame that was opened for the answer of `key`. Whoever asked depends on it, also when there is

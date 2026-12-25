@@ -51,6 +51,7 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "project_io_test.zig", top },
     .{ "rust/check.zig", rust_session },
     .{ "rust/compile.zig", rust_session },
+    .{ "rust/definitions.zig", rust_session },
     .{ "rust/edition.zig", rust_base },
     .{ "rust/effect.zig", rust_base },
     .{ "rust/facts.zig", rust_session },

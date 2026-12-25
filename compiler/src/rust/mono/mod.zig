@@ -5,6 +5,7 @@ const reads = @import("../types/reads.zig");
 const general = @import("../../fast/general.zig").general;
 const Arena = @import("../../fast/arena.zig");
 const leaving = @import("leaving.zig");
+const OwnReads = @import("own_reads.zig").OwnReads;
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
@@ -505,11 +506,11 @@ pub const Queue = struct {
         .unkept = &.{ "assembled", "foreign", "jobs", "locations", "mades", "sections", "type_ids", "unwinding" },
         // `known` decodes what is in `called`.
         .nothing = &.{
-            "a",       "ahead",     "arena",      "asks",  "bounds",  "c",       "compare",
-            "digests", "edges",     "evaluating", "forms", "known",   "valued",  "nested",
-            "open",    "opened",    "origins",    "out",   "outside", "pages",   "panic",
-            "past",    "preparing", "program",    "q",     "root",    "scratch", "shared",
-            "stays",   "ts",        "tupled",     "works",
+            "a",       "ahead",  "arena",      "asks",    "bounds",  "c",      "compare",
+            "digests", "edges",  "evaluating", "forms",   "known",   "valued", "nested",
+            "open",    "opened", "origins",    "out",     "outside", "own",    "pages",
+            "panic",   "past",   "preparing",  "program", "q",       "root",   "scratch",
+            "shared",  "stays",  "ts",         "tupled",  "works",
         },
     };
     comptime {
@@ -601,6 +602,8 @@ pub const Queue = struct {
     /// The program that this one goes on from. `jobs` has room for its functions, and those that somebody here asked
     /// for.
     past: ?*past.Past = null,
+    /// Hears what the parts read that no instance is. Null where nobody keeps the program.
+    own: ?*OwnReads = null,
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
     /// `Coverage.digests` while `measure` runs.
@@ -1174,7 +1177,7 @@ pub const Queue = struct {
             };
             return self.origins.statics.met(r, d);
         }
-        if (self.past) |p| if (try self.pool.found(p, d)) return;
+        if (self.past) |p| if (try self.pool.found(p, d)) return self.origins.statics.kept(r, d);
         const mark = log.open();
         if (r) |x| x.open();
         defer if (r) |x| x.touch(x.close());
@@ -1550,32 +1553,27 @@ pub const Queue = struct {
         return if (self.q.lang(.drop_glue) == def) count / 4 else count;
     }
 
-    pub fn demand(self: *Queue, key: T, depth: u32) anyerror!void {
-        if (self.asks) |asks| try asks.add(.{ .function = key });
-        const asks = self.mute();
-        defer self.asks = asks;
-        const r = self.q.reads;
-        if (self.ids.get(key)) |known| {
-            try self.touch(known);
-            return self.origins.demanded.met(r, key);
-        }
-        if (r) |x| x.open();
-        defer if (r) |x| x.touch(x.close());
-        self.origins.demanded.made(r, key);
+    /// What `demand` has to do for a function, which has no number yet.
+    const Look = union(enum) {
+        /// Of an interface, whose tables have it.
+        method,
+        /// What stands for it.
+        other: T,
+        made: tys.FnShape,
+        item: struct {
+            signature: tys.FnShape,
+            foreign: bool,
+            foreign_abi: ?ssa.convention.Target,
+            forward: ??T,
+        },
+    };
+
+    fn look(self: *Queue, key: T) !Look {
         const target = try self.dispatch.resolve(self, key);
         // `resolve` registers an interface's methods when it first meets one of them.
-        if (self.dispatch.vtables.methods.contains(key)) return;
-        if (target != key) {
-            try self.demand(target, depth);
-            if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
-            return;
-        }
-        if (self.madeOf(key)) |cl| {
-            const id = try self.next(.{ .item = key });
-            try self.ids.put(self.a, key, .{ .id = id, .signature = cl.signature });
-            try self.append(id, .{ .key = key, .depth = depth });
-            return self.pool.log.touch(.function, id);
-        }
+        if (self.dispatch.vtables.methods.contains(key)) return .method;
+        if (target != key) return .{ .other = target };
+        if (self.madeOf(key)) |cl| return .{ .made = cl.signature };
         const f = self.ts.get(key).fn_def;
         const q = self.q;
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
@@ -1602,6 +1600,57 @@ pub const Queue = struct {
             self.out.fault = try fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(q, f.def)});
             return error.GapVendorIntrinsic;
         }
+        return .{ .item = .{ .signature = sig, .foreign = foreign, .foreign_abi = foreign_abi, .forward = forward } };
+    }
+
+    pub fn demand(self: *Queue, key: T, depth: u32) anyerror!void {
+        if (self.asks) |asks| try asks.add(.{ .function = key });
+        const asks = self.mute();
+        defer self.asks = asks;
+        const r = self.q.reads;
+        if (self.ids.get(key)) |known| {
+            try self.touch(known);
+            if (self.own) |own| if (own.saidByInstance()) return;
+            if (r) |x| {
+                if (!self.origins.demanded.at.contains(key)) {
+                    // An instance named it, which says itself what that follows from.
+                    x.open();
+                    self.origins.demanded.made(r, key);
+                    if (try self.look(key) == .item) {
+                        const d = self.ts.get(key).fn_def.def;
+                        _ = .{ try self.dispatch.symbol(self, d), try self.dispatch.tracks(self, d) };
+                    }
+                    _ = x.close();
+                }
+            }
+            return self.origins.demanded.met(r, key);
+        }
+        if (r) |x| x.open();
+        defer if (r) |x| x.touch(x.close());
+        self.origins.demanded.made(r, key);
+        const x = switch (try self.look(key)) {
+            .method => return,
+            .other => |target| {
+                try self.demand(target, depth);
+                if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
+                return;
+            },
+            .made => |signature| {
+                const id = try self.next(.{ .item = key });
+                try self.ids.put(self.a, key, .{ .id = id, .signature = signature });
+                try self.append(id, .{ .key = key, .depth = depth });
+                return self.pool.log.touch(.function, id);
+            },
+            .item => |x| x,
+        };
+        const f = self.ts.get(key).fn_def;
+        const q = self.q;
+        const sig, const foreign, const foreign_abi, const forward = .{
+            x.signature,
+            x.foreign,
+            x.foreign_abi,
+            x.forward,
+        };
         var c_sig = sig;
         if (foreign) {
             if (q.parent(f.def)) |owner| {
@@ -1984,6 +2033,14 @@ pub const Queue = struct {
         }
     }
 
+    /// The same for an instance, which does not say what those functions are.
+    fn placedFor(self: *Queue, depth: u32) !void {
+        const own = if (self.pool.wanted.items.len > 0) self.own else null;
+        if (own) |o| o.r.open();
+        try self.placed(depth);
+        if (own) |o| try o.part();
+    }
+
     pub fn hold(self: *Queue, lit: @FieldType(@FieldType(cfg.Constant, "value"), "bytes")) !void {
         const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
         if (self.program == null) {
@@ -2098,6 +2155,13 @@ pub const Queue = struct {
     }
 
     pub fn prepare(self: *Queue, i: usize) !void {
+        const own = self.own orelse return self.prepareJob(i);
+        own.r.open();
+        try self.prepareJob(i);
+        own.job(self.workOf(i).linked != null);
+    }
+
+    fn prepareJob(self: *Queue, i: usize) !void {
         self.preparing = @intCast(i);
         defer self.preparing = null;
         self.opened = null;
@@ -2261,7 +2325,7 @@ pub const Queue = struct {
             own.own = .made;
         }
         own.kept = from != null and own.code != null;
-        try self.placed(job.depth + 1);
+        try self.placedFor(job.depth + 1);
         self.workOf(i).linked = own;
         return true;
     }
@@ -2276,7 +2340,17 @@ pub const Queue = struct {
             return null;
         }
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
-        for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return null;
+        if (self.own) |own| own.aside = own.r.depth().open;
+        defer if (self.own) |own| {
+            own.aside = null;
+        };
+        for (known.needs, numbers) |need, *to| {
+            const own = if (OwnReads.makes(need)) self.own else null;
+            if (own) |o| o.r.open();
+            const number = try self.provide(need, job.depth);
+            if (own) |o| try o.part();
+            to.* = number orelse return null;
+        }
         const linked = try self.a.create(Linked);
         switch (known.result) {
             .private => unreachable,
@@ -2540,6 +2614,8 @@ pub const Queue = struct {
         ids: []const usize = &.{},
         /// Instructions of each of `ids` so far.
         prices: []u64 = &.{},
+        /// Those that no instance is have their code already.
+        heard: bool = false,
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
             if (p.queue.workOf(i).linked) |l| {
@@ -2551,6 +2627,7 @@ pub const Queue = struct {
                 if (l.own == .held) @constCast(l).moved = other;
                 return;
             }
+            if (p.heard) return;
             p.queue.out.module.functions.items[i] = p.queue.lower(
                 i,
                 p.arenas[worker.worker_id].allocator(),
@@ -2772,7 +2849,10 @@ pub const Queue = struct {
             if (self.out.explain) |log| try natives.describe(log);
             try self.again(&i);
         }
+        // Whether anybody limits what functions do is asked again after an edit.
+        if (self.own) |own| own.r.open();
         const limited = try @import("effects/mod.zig").check(self);
+        if (self.own) |own| own.r.drop();
         // What the imports do is known by their names, so nobody has to ask these.
         try nonshared.define(self);
         try self.again(&i);
@@ -2807,6 +2887,8 @@ pub const Queue = struct {
         timer.lap("mono data");
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.stays, n);
+        const heard = self.own != null;
+        try self.lowerOwn();
         const owners = try self.stays.alloc(Def, n);
         for (owners, self.jobs.items) |*d, job| d.* = self.ts.get(job.key).fn_def.def;
         self.out.owners = owners;
@@ -2825,7 +2907,7 @@ pub const Queue = struct {
             const arenas = try self.a.alloc(heap.ArenaAllocator, workers.?.threadCount());
             for (arenas) |*arena| arena.* = .init(general);
             defer for (arenas) |*arena| arena.deinit();
-            const batch: Batch = .{ .queue = self, .arenas = arenas };
+            const batch: Batch = .{ .queue = self, .arenas = arenas, .heard = heard };
             workers.?.parallelFor(n, &batch, Batch.emitOne);
             for (self.jobs.items, self.works.list.items, self.out.module.functions.items) |job, mine, *func| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
@@ -2833,9 +2915,10 @@ pub const Queue = struct {
                 if (mine.linked) |l| {
                     // The rest only needs its operands patched in the final copy.
                     if (l.own == .no) func.* = try record.link(self.stays, l.code.?, l.sites);
-                } else try retain(self.stays, func);
+                } else if (!heard) try retain(self.stays, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
+            if (heard and self.workOf(j).linked == null) continue;
             self.out.at = self.ts.get(job.key).fn_def.def;
             const lowered = try self.lower(j, self.stays);
             self.out.module.functions.items[j] = lowered;
@@ -2869,6 +2952,24 @@ pub const Queue = struct {
         }
         timer.report("mono slices");
         self.out.at = Def.none;
+    }
+
+    /// Writes down the code of the functions that no instance is, here, where it is heard what they read. All parts are
+    /// asked for then, and those that instances are say what they read themselves.
+    fn lowerOwn(self: *Queue) !void {
+        const own = self.own orelse return;
+        for (self.jobs.items, 0..) |job, i| {
+            if (self.workOf(i).linked == null) {
+                const d = self.ts.get(job.key).fn_def.def;
+                self.out.at = d;
+                const func = try self.lower(i, self.stays);
+                self.out.module.functions.items[i] = func;
+                // `ended` asks how its item is marked.
+                if (!d.isMade()) self.q.read(d, .shell);
+            }
+        }
+        self.out.kept.?.parts.* = own.close();
+        self.own = null;
     }
 
     /// The caller locations in the program's own crates that this queue has placed.
@@ -2929,8 +3030,11 @@ pub const Queue = struct {
             .root = self.root,
             .shared = self.shared,
             .past = last,
+            .own = self.own,
         };
         made.solve_cache.wide = try .create(a);
+        made.solve_cache.sources = try .create(a, .wide);
+        made.proof_cache.sources = try .create(a, .small);
         made.globals = .{
             .blocks = self.globals.blocks,
             .names = self.globals.names,
@@ -3134,12 +3238,17 @@ pub fn fromDatabase(
         .root = root,
     };
     out.module.word = queue.ts.word();
+    var own: OwnReads = undefined;
+    const depth = if (out.kept) |k| k.main.depth() else undefined;
     if (out.kept) |k| {
         queue.pool.log.a = a;
         q.reads = k.main;
         queue.solve_cache.sources = try .create(a, .wide);
         queue.proof_cache.sources = try .create(a, .small);
+        own = .init(a, k.main);
+        queue.own = &own;
     }
+    defer if (out.kept) |k| k.main.abandon(depth);
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;

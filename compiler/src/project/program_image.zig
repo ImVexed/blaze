@@ -1120,7 +1120,7 @@ test "rust.reuse an image stays when a build finds out more about the library, a
     }
 }
 
-test "rust.reuse a build follows the last program where only bodies were edited" {
+test "rust.reuse a build follows the last program" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const items =
@@ -1155,8 +1155,7 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         "mine\"] #[used] pub static M:i32=3; extern \"C\" { #[link_name=\"" ++
         (if (mac) "\\x01section$start$__DATA$" else "__start_") ++
         "mine\"] static START:i32; }";
-    const other = "more than the bodies of functions changed";
-    const gone = "a function of the last program names something that is gone";
+    const made_for = "what the program made for itself can be another one now";
     const older = "the instances are of another program";
     const closed = "the program has a table or a shim of a closure that is another one now";
     // Why the build did not follow the last program, or null. `grown`: an edited function asks for something else than
@@ -1258,20 +1257,20 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         // Around a closure, and in it.
         .{ .lib = .{ .a = "both(2, N)", .c = "both(1, with(|_y| 5))" } },
         .{ .lib = .{ .a = "both(2, N)", .c = "both(1, with(|_y| 6))" } },
-        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 6), with(|_y| 5))" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 6), with(|_y| 5))" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))" } },
         // A new closure is behind all others until a body that nobody can put in has the build read everything.
-        .{ .lib = .{ .a = "both(2, N)", .d = unput ++ "both(1, with(|_y| 1))" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .d = unput ++ "both(1, with(|_y| 1))" }, .grown = true },
         .{
             .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))", .d = "both(1, with(|_y| 1))" },
-            .walked = other,
+            .grown = true,
         },
         .{ .lib = .{
             .a = "both(2, N)",
             .c = "both(with(|_y| 7), with(|_y| 5))",
             .d = unput ++ "both(1, with(|_y| 1))",
         } },
-        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
         // A table of a closure has the size of what it captures.
         .{ .lib = .{ .a = "both(2, N)", .c = "let k = 5; object(&|_y| k)" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; object(&|_y| k)" } },
@@ -1279,15 +1278,15 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         // Also one that captures another closure.
         .{
             .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = move |_y: i32| k; object(&move |y| g(y))" },
-            .walked = other,
+            .grown = true,
         },
         .{
             .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = |_y: i32| k; object(&move |y| g(y))" },
             .walked = closed,
         },
-        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)" }, .walked = made_for },
         // A pointer to a closure.
-        .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |y| y; f(3)" }, .walked = gone },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |y| y; f(3)" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |_y| 4; f(3)" } },
         .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
         // A constant that the body has a pointer to, and one that it works out.
@@ -1295,13 +1294,13 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = &6; both(with(|_y| 5), *r)" }, .grown = true },
         .{
             .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &7 }; both(with(|_y| 5), *r)" },
-            .walked = other,
+            .grown = true,
         },
         .{
             .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &8 }; both(with(|_y| 5), *r)" },
             .grown = true,
         },
-        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
         // Two calls report the place of one macro, then each its own, and the other way round.
         .{ .lib = .{ .a = "both(2, N)", .d = "both(here(), here())" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .d = "both(here(),\nhere())" } },
@@ -1323,26 +1322,29 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .lib = .{ .a = "both(3, N)" }, .moved = true, .walked = "a caller location is in another file" },
         .{ .lib = .{ .a = "both(3, N)" }, .part = "both(2, super::here())", .grown = true },
         .{ .lib = .{ .a = "both(4, N)" }, .part = "both(2, super::here())" },
-        .{ .other = .{ "both(self.0, 2)", "both(self.0, 3)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .other = .{ "both(self.0, 2)", "both(self.0, 3)" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
         // A static, a constant, a signature and an impl say more than their function.
-        .{ .other = .{ "STEP:i32=3", "STEP:i32=4" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
-        .{ .other = .{ "N:i32=7", "N:i32=8" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
-        .{ .other = .{ "spare(x:i32)", "spare(x:i32, _y:i32)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .other = .{ "STEP:i32=3", "STEP:i32=4" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
+        .{ .other = .{ "N:i32=7", "N:i32=8" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
+        .{ .other = .{ "spare(x:i32)", "spare(x:i32, _y:i32)" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
         .{
             .other = .{ "impl Of for One {", "impl Of for i32 { fn of(&self)->i32 {1} } impl Of for One {" },
             .lib = .{ .a = "both(3, N)" },
-            .walked = other,
+            .grown = true,
         },
         // Nobody keeps a function with a value that follows from a line, or the program with it, and an edit above that
         // line can change a static.
-        .{ .lib = .{ .a = "both(3, N)", .b = "both(3, W)", .rest = line }, .walked = other },
+        .{ .lib = .{ .a = "both(3, N)", .b = "both(3, W)", .rest = line }, .grown = true },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, W)", .rest = line } },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, V)", .rest = line } },
         .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, V)", .rest = line } },
         .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, *P)", .rest = line } },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, *P)", .rest = line } },
         // One that is in the program although nobody asks for it. The last program that is kept is an older one then.
-        .{ .lib = .{ .a = "\nboth(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = other },
+        .{
+            .lib = .{ .a = "\nboth(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" },
+            .walked = "a definition that nobody asks for changed",
+        },
         .{ .lib = .{ .a = "both(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = older },
         // The same definitions in another order.
         .{ .lib = .{ .a = "both(3, N)" }, .walked = older },
@@ -1352,20 +1354,23 @@ test "rust.reuse a build follows the last program where only bodies were edited"
                 "pub static FAR:[i32;2]=[4,5]; pub static STEP:i32=3;",
             },
             .lib = .{ .a = "both(3, N)" },
-            .walked = other,
+            .grown = true,
         },
         // A pointer to a function that wants to know its caller gives the place where the function is declared.
-        .{ .lib = .{ .a = "both(3, N)", .b = "let f: fn()->i32 = late; f()", .rest = late }, .walked = other },
+        .{ .lib = .{ .a = "both(3, N)", .b = "let f: fn()->i32 = late; f()", .rest = late }, .grown = true },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "let f: fn()->i32 = late; f()", .rest = late } },
         // A function that asks for the ends of a section is in no file.
-        .{ .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 2) })", .rest = bounds }, .walked = other },
+        .{
+            .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 2) })", .rest = bounds },
+            .walked = made_for,
+        },
         .{
             .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds },
             .walked = "the program makes an edited function for itself",
         },
         .{ .lib = .{ .a = "both(5, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds } },
         // So many that the build writes the first file again, and then on from there.
-        .{ .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .lib = .{ .a = "both(3, N)" }, .walked = made_for },
         .{
             .other = .{ "{both(x, x)}", "{both(x, 1)}" },
             .lib = .{ .a = "both(3, N)" },
@@ -1373,7 +1378,11 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         },
         .{ .other = .{ "{both(x, x)}", "{both(x, 1)}" }, .lib = .{ .a = "both(4, N)" } },
         // More than a body.
-        .{ .lib = .{ .rest = "pub fn unused()->i32 {1}" }, .walked = other },
+        .{
+            .other = .{ "{both(x, x)}", "{both(x, 1)}" },
+            .lib = .{ .a = "both(4, N)", .rest = "pub fn unused()->i32 {1}" },
+            .grown = true,
+        },
     };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

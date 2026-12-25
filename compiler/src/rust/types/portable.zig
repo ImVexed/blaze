@@ -524,10 +524,17 @@ pub const Record = struct {
 
     /// Reads a value that one `one` of `squeeze` wrote.
     pub fn one(r: *Record, a: A, comptime V: type, bytes: []const u8) Error!V {
+        var rest = bytes;
+        return r.next(a, V, &rest);
+    }
+
+    /// The same for one of several. `bytes` then starts after it.
+    pub fn next(r: *Record, a: A, comptime V: type, bytes: *[]const u8) Error!V {
         var reading: Reading = .{ .of = r };
-        var b = reading.reader(bytes);
+        var b = reading.reader(bytes.*);
         const v = try b.one(a, V);
         try reading.sound();
+        bytes.* = b.bytes;
         return v;
     }
 

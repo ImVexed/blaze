@@ -26,6 +26,7 @@ const choice = @import("effects/chosen.zig");
 const work = @import("../../fast/work_pool.zig");
 const Row = @import("../effect.zig").Row;
 const Reads = @import("../types/reads.zig").Reads;
+const Ref = @import("../types/reads.zig").Ref;
 const Cache = @import("../types/solve/root.zig").Cache;
 const Panic = @import("../package/cfg.zig").Panic;
 const A = std.mem.Allocator;
@@ -272,7 +273,7 @@ pub const Source = struct {
 
 /// Where an instance of a program's own crates comes from: a lane of this build, or a row of a file of the last.
 pub const From = union(enum) {
-    made: struct { lane: usize, ref: @import("../types/reads.zig").Ref },
+    made: struct { lane: usize, ref: Ref },
     held: Held,
 
     pub const Held = packed struct(u32) { row: u31, file: u1 };
@@ -294,6 +295,8 @@ pub const Keeper = struct {
     /// By thread, what hears all that its lane reads. `main` is for the program itself.
     lanes: []const *Reads,
     main: *Reads,
+    /// What the parts read that the program made for itself, if it made any.
+    parts: *?Ref,
     /// One that holds. Threads ask at once.
     take: *const fn (*anyopaque, lane: usize, key: T) A.Error!?Found,
     /// The thread makes `key`, in the open frame.

@@ -107,7 +107,7 @@ pub const Rows = struct {
             const row = try rowOf(r.k, &nodes, scratch.allocator(), x);
             if (row) |*it| {
                 var b = p.w.bytes(scratch.allocator());
-                try b.one(Written, it);
+                try it.put(&b);
             }
             yes.* = row != null and p.w.failed == null;
             // It names an item that the compiler made up for this run.
@@ -134,7 +134,7 @@ pub const Rows = struct {
                 _ = scratch.reset(.retain_capacity);
                 const row = (try rowOf(r.k, &nodes, scratch.allocator(), x)).?;
                 var b = w.bytes(scratch.allocator());
-                try b.one(Written, &row);
+                try row.put(&b);
                 const f = &x.record.result.code.?.function;
                 const body = try scratch.allocator().alignedAlloc(
                     u8,
@@ -143,7 +143,7 @@ pub const Rows = struct {
                 );
                 columns.put(body, f);
                 var own = columns.over(body).?;
-                if (x.numbers.len != 0) _ = record.number(&own, row.sites, x.numbers);
+                if (x.numbers.len != 0) _ = record.number(&own, row.of.sites, x.numbers);
                 try w.alignTo(columns.alignment);
                 try w.row(to, .instance, &.{ body, b.bytes.items });
             }
@@ -182,17 +182,19 @@ fn rowOf(k: *const Kept, nodes: *Kept.Nodes, a: A, x: *const Used) A.Error!?Writ
     };
     return .{
         .key = x.key,
-        .name = f.name,
-        .summary = k.summaries.get(x.key).?,
-        .needs = needs,
-        .deepest = x.record.deepest,
-        .sites = code.sites,
-        .data = code.data,
-        .calls = code.calls,
-        .pure = code.pure,
-        .passes = code.passes,
-        .ways = code.ways,
-        .effects = code.effects,
-        .made = code.made,
+        .of = .{
+            .name = f.name,
+            .summary = k.summaries.get(x.key).?,
+            .needs = needs,
+            .deepest = x.record.deepest,
+            .sites = code.sites,
+            .data = code.data,
+            .calls = code.calls,
+            .pure = code.pure,
+            .passes = code.passes,
+            .ways = code.ways,
+            .effects = code.effects,
+            .made = code.made,
+        },
     };
 }

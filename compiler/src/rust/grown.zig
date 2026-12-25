@@ -15,8 +15,6 @@ const nonshared = @import("mono/nonshared.zig");
 const Kept = @import("kept.zig").Kept;
 const Map = @import("mono/renumber.zig").Map;
 const gone = @import("mono/renumber.zig").gone;
-const Part = @import("types/reads.zig").Part;
-const parts = @import("facts.zig").parts;
 const A = std.mem.Allocator;
 const Def = ids.Def;
 const Program = last.Program;
@@ -120,7 +118,9 @@ const Grown = struct {
         g.owners.appendSliceAssumeCapacity(l.owners);
         // The program's entry has none.
         g.owners.appendNTimesAssumeCapacity(.none, l.called.len - l.owners.len);
-        for (f.others.items) |*x| try g.pending.append(g.scratch, .{ .function = x.function, .key = x.key });
+        for (f.others.items) |*x| {
+            if (!x.lost) try g.pending.append(g.scratch, .{ .function = x.function, .key = x.key });
+        }
         try g.bring();
         const notes, const map = try g.walk(ahead);
         try g.check(&map);
@@ -134,6 +134,7 @@ const Grown = struct {
         const out = try g.a.dupe(@TypeOf(g.notes.pieces[0]), g.notes.pieces);
         var stale: std.AutoHashMapUnmanaged(u32, void) = .empty;
         for (g.l.sites) |*x| if (x.node == .of and f.isEdited(x.item)) try stale.put(g.scratch, x.offset, {});
+        for (f.moved.sites) |offset| try stale.put(g.scratch, offset, {});
         if (stale.count() == 0) return out;
         for (g.l.sites) |*x| {
             if (x.node != .of or !f.isEdited(x.item)) {
@@ -202,8 +203,11 @@ const Grown = struct {
     /// Functions that nobody asked for in the last program, and that somebody asks for again.
     fn back(g: *Grown, map: *const Map) !void {
         var unknown = false;
+        var lost = false;
         for (g.f.from, map.numbers.functions[0..g.f.from.len], 0..) |from, to, n| {
-            if (from.kind != .gone or to == gone or g.made.contains(@intCast(n))) continue;
+            if (to == gone or g.made.contains(@intCast(n))) continue;
+            if (from.kind == .again) lost = true;
+            if (from.kind != .gone) continue;
             if (g.l.called[n] == 0) {
                 // The program has the function that it made for itself.
                 try g.made.put(g.scratch, @intCast(n), .{
@@ -226,7 +230,10 @@ const Grown = struct {
             };
             try g.pending.append(g.scratch, .{ .function = @intCast(n), .key = key });
         }
-        if (unknown and g.pending.items.len == 0) return g.refuse("a function that nobody asked for is in no file");
+        if (g.pending.items.len != 0) return;
+        if (unknown) return g.refuse("a function that nobody asked for is in no file");
+        // Else one that is made again stopped asking for it.
+        if (lost) return g.refuse("a function of the last program names something that is gone");
     }
 
     /// Takes the function of a prepared job.
@@ -235,6 +242,9 @@ const Grown = struct {
         const d = q.ts.get(q.jobs.items[n].key).fn_def.def;
         if (n == g.owners.items.len) try g.owners.append(g.a, d) else g.owners.items[n] = d;
         q.out.owners = g.owners.items;
+        // What is asked about an instance is not the program's own.
+        q.own.?.r.open();
+        defer q.own.?.job(q.workOf(n).linked != null);
         if (try g.limits.one(q, n)) return g.refuse("an edit limits what functions do");
         const linked = q.workOf(n).linked;
         var x: Made = .{ .function = undefined, .kept = false, .alone = linked == null, .moved = false };
@@ -310,11 +320,8 @@ const Grown = struct {
         const n = q.jobs.items.len;
         const p = try a.create(Program);
         p.* = l.*;
-        const facts = &k.reuse.facts;
-        const bodies = try a.alloc(u128, facts.names.len);
-        for (bodies, 0..) |*to, i| to.* = facts.digests[i * parts + @backingInt(Part.body)];
-        p.names = facts.names;
-        p.bodies = bodies;
+        p.definitions = try .of(a, k.backing, &k.reuse.facts);
+        p.shape = try k.shape();
         p.map = map;
         p.notes = .{ .notes = notes };
         p.owners = g.owners.items;

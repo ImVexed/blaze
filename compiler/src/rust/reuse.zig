@@ -870,10 +870,15 @@ pub const Reuse = struct {
         return try k.graph().bytes(a, r.key, team);
     }
 
-    /// An answer of `beside`: one that a lane made, or an old one by its number.
+    /// An answer of `beside`: one that a lane made, or an old one by its number. `both`: what an old one of the first
+    /// graph read, and a lane.
     pub const Beside = struct {
         name: u128,
-        from: union(enum) { made: struct { lane: usize, ref: reads.Ref }, held: struct { of: usize, unit: u32 } },
+        from: union(enum) {
+            made: struct { lane: usize, ref: reads.Ref },
+            held: struct { of: usize, unit: u32 },
+            both: struct { lane: usize, ref: reads.Ref, unit: u32 },
+        },
     };
 
     /// Writes a graph of `list`, of which some are in `olds`, at `first` of `to`. Clears those of `keep` that read
@@ -898,6 +903,7 @@ pub const Reuse = struct {
                 const from = switch (x.from) {
                     .made => |m| try k.now(m.lane, m.ref),
                     .held => |h| try k.before(h.of, olds[h.of].old.units[h.unit].from),
+                    .both => |b| try k.both(try k.before(0, olds[0].old.units[b.unit].from), try k.now(b.lane, b.ref)),
                 };
                 try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
                 try k.names.append(k.a, x.name);
@@ -1306,26 +1312,31 @@ const Keep = struct {
         const list = k.pending.items[x.first..];
         defer k.pending.shrinkRetainingCapacity(x.first);
         const sorted = distinct(list);
-        const v: Vertex = if (x.id == none) switch (sorted.len) {
-            0 => .nothing,
-            1 => sorted[0],
-            else => blk: {
-                const slot = try k.known.getOrPutContextAdapted(k.a, sorted, Listed{ .k = k }, .{ .k = k });
-                if (!slot.found_existing) {
-                    slot.key_ptr.* = try k.added(.{
-                        .start = @intCast(k.edges.items.len),
-                        .len = @intCast(sorted.len),
-                    });
-                    try k.edges.appendSlice(k.a, sorted);
-                }
-                break :blk .{ .kind = .node, .index = @intCast(slot.key_ptr.*) };
-            },
-        } else blk: {
+        const v: Vertex = if (x.id == none) try k.reading(sorted) else blk: {
             k.nodes.items[x.id] = .{ .start = @intCast(k.edges.items.len), .len = @intCast(sorted.len) };
             try k.edges.appendSlice(k.a, sorted);
             break :blk .{ .kind = .node, .index = @intCast(x.id) };
         };
         k.placeOf(x.from).* = @bitCast(v);
+    }
+
+    /// What reads just these, which are sorted.
+    fn reading(k: *Keep, sorted: []const Vertex) A.Error!Vertex {
+        if (sorted.len == 0) return .nothing;
+        if (sorted.len == 1) return sorted[0];
+        const slot = try k.known.getOrPutContextAdapted(k.a, sorted, Listed{ .k = k }, .{ .k = k });
+        if (!slot.found_existing) {
+            slot.key_ptr.* = try k.added(.{ .start = @intCast(k.edges.items.len), .len = @intCast(sorted.len) });
+            try k.edges.appendSlice(k.a, sorted);
+        }
+        return .{ .kind = .node, .index = @intCast(slot.key_ptr.*) };
+    }
+
+    fn both(k: *Keep, x: Vertex, y: Vertex) A.Error!Vertex {
+        if (x == Vertex.nothing) return y;
+        if (y == Vertex.nothing) return x;
+        var list = [_]Vertex{ x, y };
+        return k.reading(distinct(&list));
     }
 
     /// Each of `list` once, in an order that says nothing of who asked first.
