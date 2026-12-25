@@ -173,7 +173,7 @@ pub const Ready = struct {
         // A verdict can need the exact source for line and column queries even without a settled record.
         plan.shown = if (o.kept != null or plan.again or witness != null) .kept else .read;
         const mapped = if (o.program) |p|
-            try p.put(a, o.backing, o.kept.?.library, &plan, &front, from, o.pool.?.threadCount())
+            try p.put(a, o.backing, o.kept.?.library, &plan, &front, from, o.pool.?)
         else
             false;
         if (mapped) {} else if (o.held) |held| {
@@ -181,6 +181,7 @@ pub const Ready = struct {
         } else {
             _ = try files.build(&plan, &front, from, o.pool);
         }
+        if (o.program) |p| p.built = plan.built;
         return .{
             .plan = plan,
             .front = front,

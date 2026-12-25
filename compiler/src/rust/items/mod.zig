@@ -94,7 +94,8 @@ pub fn Database(comptime Names: type) type {
         expected: []atomic.Value(u32),
         /// How often each body was checked, for tests.
         checks: if (@import("builtin").is_test) []atomic.Value(u32) else void,
-        places: IdMap(struct { crate: u32, place: defs.Place }, Def) = .empty,
+        /// By crate, for those that are not in `base`.
+        places: []IdMap(defs.Place, Def) = &.{},
         langs: std.EnumArray(query.LangItem, ?Def) = .initFill(null),
         /// The traits with `#[blaze::drop_with]`. A program can hold a package twice, as the test build of one
         /// does whose tests use a package above it. Each copy ends its own values by its own trait.
@@ -244,7 +245,9 @@ pub fn Database(comptime Names: type) type {
                 .definitions = try a.alloc(Def, total),
                 .offsets = offsets,
                 .memo = try .init(a, own, lanes),
+                .places = try a.alloc(@typeInfo(@FieldType(DB, "places")).pointer.child, crates.len),
             };
+            @memset(db.places, .empty);
             if (base) |b| {
                 db.base = b;
                 db.index.base = &b.index;
@@ -265,11 +268,7 @@ pub fn Database(comptime Names: type) type {
                         }
                         const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
                         db.definitions[offsets[i] + j] = d;
-                        const r = cr.row(d);
-                        // The future of an `async fn` has the place of the function, which comes first.
-                        if (r.kind != .constructor) {
-                            _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = r.place }, d);
-                        }
+                        try db.found(a, d);
                     }
                 }
                 for (cr.langItems()) |entry| {
@@ -958,10 +957,7 @@ pub fn Database(comptime Names: type) type {
             }
 
             pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
-                return q.db.homeOf(d).places.get(.{
-                    .crate = d.crate,
-                    .place = .{ .buffer = q.bufferOf(d), .node = n },
-                });
+                return q.db.homeOf(d).places[d.crate].get(.{ .buffer = q.bufferOf(d), .node = n });
             }
 
             pub fn lang(q: *Q, comptime item: query.LangItem) ?Def {

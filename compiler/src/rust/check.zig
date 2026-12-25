@@ -854,6 +854,15 @@ pub fn edited(
     return either(a, backing, db, roots, team, past, edit, depth, null);
 }
 
+fn bodiesOf(db: *const Database, all: []const Def) usize {
+    var n: usize = 0;
+    for (all) |d| {
+        const c = if (d == Def.none) continue else db.crates.unkept[d.crate];
+        n += @intFromBool(hasBody(c, d, c.column(d, .kind)));
+    }
+    return n;
+}
+
 /// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not
 /// compare or keep anything.
 pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, report: *const Report) !?reuse.Base {
@@ -1044,21 +1053,11 @@ fn either(
     }
     if (edit) |change| {
         known = change.base.below;
-        own = change.base.bodies;
-        for (change.added) |definition| {
-            own += @intFromBool(hasBody(
-                db.crates.unkept[definition.crate],
-                definition,
-                db.crates.unkept[definition.crate].column(definition, .kind),
-            ));
-        }
-        for (change.gone) |definition| {
-            own -= @intFromBool(hasBody(
-                db.crates.unkept[definition.crate],
-                definition,
-                db.crates.unkept[definition.crate].column(definition, .kind),
-            ));
-        }
+        // Where a crate was read again, any definition can have got or lost a body.
+        own = if (change.crates.len == 0)
+            change.base.bodies + bodiesOf(db, change.added) - bodiesOf(db, change.gone)
+        else
+            bodiesOf(db, db.definitions[db.base.?.definitions.len..]);
         total = known + own;
     } else if (all.items.len == 0 and (past == null or past.?.also == null)) {
         return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean, .runs = clean };
@@ -1136,7 +1135,14 @@ fn either(
         if (past) |p| p.known = try past_answers.knownAfter(&change);
         for (&asked, [_]reads.Ask{ .answer, .rule, .body }) |*list, ask| {
             var some: ArrayList(Def) = .empty;
-            for (list.*) |definition| if (states[definition.crate].open) try some.append(a, definition);
+            for (list.*) |definition| {
+                const c = db.crates.unkept[definition.crate];
+                if (states[definition.crate].open and
+                    (ask != .body or hasBody(c, definition, c.column(definition, .kind))))
+                {
+                    try some.append(a, definition);
+                }
+            }
             for (change.added) |definition| {
                 const c = db.crates.unkept[definition.crate];
                 if (states[definition.crate].open and

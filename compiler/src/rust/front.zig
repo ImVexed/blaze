@@ -603,8 +603,16 @@ pub const Plan = struct {
 
     /// What `next` builds one by one, on every thread of the pool. Numbers follow the plan, not the order in which
     /// crates finish. `source.enter()` prepares a thread for `read`. `part` marks the units to build: all, or some with
-    /// everything that they depend on.
-    pub fn all(p: *Plan, s: anytype, pool: *WorkPool, read: Read, source: anytype, part: ?[]const bool) !void {
+    /// everything that they depend on. `last` has a crate of each unit from before an edit, or is empty.
+    pub fn all(
+        p: *Plan,
+        s: anytype,
+        pool: *WorkPool,
+        read: Read,
+        source: anytype,
+        part: ?[]const bool,
+        last: anytype,
+    ) !void {
         const a = s.a;
         const base = s.crates.items.len;
         const n = p.units.len;
@@ -613,6 +621,7 @@ pub const Plan = struct {
             session: @TypeOf(s),
             read: Read,
             source: @TypeOf(source),
+            last: @TypeOf(last),
             queue: files.Queue,
             base: usize,
             /// By unit: its place among the needed ones, and the dependencies it still waits for.
@@ -642,12 +651,17 @@ pub const Plan = struct {
                 const start = now();
                 const id = x.base + x.rank[unit];
                 x.source.enter(unit);
-                var o = try x.plan.options(x.session, unit, id, x.read);
-                o.lane = lane;
-                o.queue = &x.queue;
-                o.unit = unit;
-                const c = try x.session.a.create(Crate);
-                c.* = try checked(x.session.a, o, x.plan.units[unit].triple);
+                const again = @TypeOf(last) != void;
+                const c = (if (again) try x.last.stays(x.plan, unit, &lane.scratch) else null) orelse made: {
+                    var o = try x.plan.options(x.session, unit, id, x.read);
+                    o.lane = lane;
+                    o.queue = &x.queue;
+                    o.unit = unit;
+                    if (again) o.like = x.last.like(unit);
+                    const c = try x.session.a.create(Crate);
+                    c.* = try checked(x.session.a, o, x.plan.units[unit].triple);
+                    break :made if (again) try x.last.put(unit, c) else c;
+                };
                 x.plan.built[unit] = c;
                 x.plan.ns[unit] = now() - start;
                 x.session.crates.items[id] = c;
@@ -665,6 +679,7 @@ pub const Plan = struct {
             .session = s,
             .read = read,
             .source = source,
+            .last = last,
             .queue = .{ .a = a, .left = 0 },
             .base = base,
             .rank = try a.alloc(usize, n),

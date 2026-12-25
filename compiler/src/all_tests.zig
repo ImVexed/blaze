@@ -287,6 +287,7 @@ comptime {
     _ = @import("rust/names/replaced.zig");
     _ = @import("rust/names/settings.zig");
     _ = @import("rust/names/shapes.zig");
+    _ = @import("rust/names/stays.zig");
     _ = @import("rust/names/text.zig");
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");

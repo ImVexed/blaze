@@ -1143,15 +1143,9 @@ fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
     try std.testing.expectEqual(0, c.faults().len);
     try splice.prepare(a, c, &.empty);
     var scratch: @import("../scratch.zig").Scratch = .init(a);
-    _ = try splice.into(
-        a,
-        &scratch,
-        c,
-        &.{c},
-        try .of(a, &.{c}),
-        try m.expander(a, units, built, 1, &.{}, null),
-        &.{.{ .buffer = @fromBackingInt(0), .src = after }},
-    );
+    const files = [_]splice.File{.{ .buffer = @fromBackingInt(0), .src = after }};
+    const works = try splice.look(a, a, c, &.{c}, &.{try .of(a, c)}, &files);
+    _ = try splice.into(a, &scratch, c, &.{c}, try m.expander(a, units, built, 1, &.{}, null), &files, works);
     return c;
 }
 

@@ -420,13 +420,36 @@ pub const Table = struct {
         }
     }
 
-    /// Whether a `*` of this crate takes `name` from a module of `other`.
-    pub fn takes(t: *const Table, other: *const Table, ns: Ns, name: Symbol) bool {
-        for (t.settled.?.globs) |g| {
-            if (g.from.owner() == other.root.owner()) {
-                if (other.winner(.{ .scope = g.from, .ns = ns, .name = name })) |b| {
-                    if (t.canImport(b.def, b.vis, g.to)) return true;
+    /// Whether a `*` of this crate can take what `scope` in `other` gets, from there or from a module that takes it
+    /// there first.
+    pub fn canTake(t: *const Table, a: A, other: *const Table, scope: Def) !bool {
+        var all: List(Def) = .empty;
+        try all.append(a, scope);
+        var next: usize = 0;
+        while (next != all.items.len) : (next += 1) {
+            for (t.settled.?.globs) |g| if (g.from == all.items[next]) return true;
+            for (other.settled.?.globs) |g| {
+                if (g.from == all.items[next] and std.mem.findScalar(Def, all.items, g.to) == null) {
+                    try all.append(a, g.to);
                 }
+            }
+        }
+        return false;
+    }
+
+    /// Whether a `*` of this crate takes the name from the module of `key` in `other`, a crate that is no longer in
+    /// use or not yet.
+    pub fn takesFrom(t: *const Table, other: *const Table, key: Key) bool {
+        for (t.settled.?.globs) |g| {
+            if (g.from != key.scope) continue;
+            const b = other.winner(key) orelse return false;
+            if (!t.visible(b.vis, g.to)) continue;
+            const sealed = if (b.def.owner() == other.root.owner())
+                &other.sealed_ctors
+            else
+                &t.home(b.def).sealed_ctors;
+            if (t.open_items or b.def == Def.none or b.def.owner() == t.root.owner() or !sealed.contains(b.def)) {
+                return true;
             }
         }
         return false;

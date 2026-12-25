@@ -29,6 +29,7 @@ const A = std.mem.Allocator;
 const Str = []const u8;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 
 /// How many definitions an edited crate can get before it is read as a new one.
 pub const spare = 1024;
@@ -178,7 +179,7 @@ fn outer(a: A, list: []const Body) ![]const Body {
     return out.items;
 }
 
-fn isDoc(tag: syntax.Tag) bool {
+pub fn isDoc(tag: syntax.Tag) bool {
     return tag == .doc_outer or tag == .doc_inner;
 }
 
@@ -343,24 +344,27 @@ const Edit = struct { of: Body, from: u32, to: u32, new: ?struct { slot: Slot, n
 /// What a buffer of the crate comes from now.
 pub const File = struct { buffer: ids.Buffer, src: Str };
 
-/// `program` are its crates, `written` is what stood in them, `macros` answers the calls of procedural macros, and `keep`
-/// lives as long as they are used.
-pub fn into(
+/// What an edit does to a file.
+const Work = struct { new: tt.View, edits: []const Edit, text: Text, start: u32 = 0 };
+pub const Works = struct {
+    all: []Work,
+    /// New functions.
+    names: AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
+};
+
+/// What `into` has to do. Nothing changes yet, so after `error.NotSpliced` the crate is as it was. `program` are the
+/// crates, and `written` is by crate what stood in each. `keep` lives as long as they are used, and `a` until `into`.
+pub fn look(
     keep: A,
-    scratch: *Scratch,
-    c: *Crate,
+    a: A,
+    c: *const Crate,
     program: []const *const Crate,
-    written: Written,
-    macros: ?@import("proc.zig").Expander,
+    written: []const Written,
     changed: []const File,
-) !Out {
+) !Works {
     if (c.lost) return no("the crate lacks a file");
-    const top = scratch.mark();
-    defer scratch.rewind(top);
-    const a = scratch.allocator();
-    const Work = struct { new: tt.View, edits: []const Edit, text: Text, start: u32 = 0 };
     const works = try a.alloc(Work, changed.len);
-    var names: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
+    var names: AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
     for (changed, works) |file, *w| {
         const text = c.texts.getPtr(file.buffer) orelse return no("the file was not read as a source");
         if (text.fixed) return no("something read the text of the file, and not only its tokens");
@@ -411,13 +415,38 @@ pub fn into(
         }
         for (edits) |x| {
             if (x.new) |f| {
-                if (written.has(f.name)) return no("the name of a new function is written somewhere already");
+                for (written) |of| {
+                    if (of.has(f.name)) return no("the name of a new function is written somewhere already");
+                }
+                // An import in a crate above that takes all of a module takes a new one too, and that crate is done.
+                for (program) |other| {
+                    if (other != c and try other.table.canTake(a, &c.table, f.slot.parent)) {
+                        return no("a crate takes all names of another one, and a new function has one of them");
+                    }
+                }
                 try names.put(a, f.name, {});
             }
         }
         w.* = .{ .new = new, .edits = edits, .text = now_text };
     }
+    return .{ .all = works, .names = names };
+}
 
+/// Puts what `look` found into `c`. `macros` answers the calls of procedural macros. After `error.NotSpliced` nobody
+/// can use the crate.
+pub fn into(
+    keep: A,
+    scratch: *Scratch,
+    c: *Crate,
+    program: []const *const Crate,
+    macros: ?@import("proc.zig").Expander,
+    changed: []const File,
+    from: Works,
+) !Out {
+    const top = scratch.mark();
+    defer scratch.rewind(top);
+    const a = scratch.allocator();
+    const works = from.all;
     c.work = keep;
     c.table.a = keep;
     c.table.noting = true;
@@ -476,16 +505,7 @@ pub fn into(
             start += x.to + 1 - x.from;
         }
     }
-    // An import in a crate above that takes all of a module takes a new one too, and that crate is done.
-    if (names.count() != 0) for (program) |other| other.invalidateFound();
-    var it = names.keyIterator();
-    while (it.next()) |name| {
-        for (program) |other| {
-            if (other != c and other.table.takes(&c.table, .values, name.*)) {
-                return no("a crate takes all names of another one, and a new function has one of them");
-            }
-        }
-    }
+    if (from.names.count() != 0) for (program) |other| other.invalidateFound();
     for (functions.items) |d| {
         var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = &added, .whole = true, .fresh = fresh };
         c.splice = &s;
@@ -545,25 +565,23 @@ pub fn into(
     };
 }
 
-/// Which names stand somewhere in the crates of a program, also in what a macro gave, by their number.
+/// Which names stand somewhere in a crate, also in what a macro gave, by their number.
 pub const Written = struct {
     bits: []const u64,
 
-    pub fn of(a: A, crates: []const *const Crate) !Written {
+    pub fn of(a: A, c: *const Crate) !Written {
         var bits: ArrayList(u64) = .empty;
-        for (crates) |c| {
-            for (c.sources()) |x| {
-                for (0..x.tokens.tags.len) |i| {
-                    const word = @backingInt(x.tokens.text.at(i));
-                    if (word / 64 >= bits.items.len) try bits.appendNTimes(a, 0, word / 64 + 1 - bits.items.len);
-                    bits.items[word / 64] |= @as(u64, 1) << @intCast(word % 64);
-                }
+        for (c.sources()) |x| {
+            for (0..x.tokens.tags.len) |i| {
+                const word = @backingInt(x.tokens.text.at(i));
+                if (word / 64 >= bits.items.len) try bits.appendNTimes(a, 0, word / 64 + 1 - bits.items.len);
+                bits.items[word / 64] |= @as(u64, 1) << @intCast(word % 64);
             }
         }
         return .{ .bits = bits.items };
     }
 
-    fn has(w: Written, name: ids.Symbol) bool {
+    pub fn has(w: Written, name: ids.Symbol) bool {
         const word = @backingInt(name);
         return word / 64 < w.bits.len and w.bits[word / 64] >> @intCast(word % 64) & 1 != 0;
     }
@@ -702,7 +720,7 @@ fn renumbered(
     const lines = c.lines.get(b) orelse return edits;
     var out: ArrayList(Edit) = .empty;
     try out.appendSlice(a, edits);
-    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var seen: AutoHashMapUnmanaged(u32, void) = .empty;
     each: for (lines.items) |x| {
         var i: u32 = 0;
         var j: u32 = 0;
@@ -928,7 +946,7 @@ fn walk(c: *Crate, d: Def, added: *const ArrayList(Def)) !void {
 
 /// Says anew what lies in each definition that got or lost one.
 fn relink(keep: A, a: A, c: *Crate, added: []const Def, gone: []const Def) !void {
-    var without: std.AutoHashMapUnmanaged(Def, void) = .empty;
+    var without: AutoHashMapUnmanaged(Def, void) = .empty;
     for (gone) |d| try without.put(a, d, {});
     var more: std.AutoArrayHashMapUnmanaged(Def, ArrayList(Def)) = .empty;
     for (gone) |d| if (!without.contains(c.row(d).parent)) try more.put(a, c.row(d).parent, .empty);

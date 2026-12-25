@@ -40,6 +40,8 @@ pub const Reader = struct {
     /// By unit of the plan. `build` gives each crate a reader with its own `reach`.
     units: []const Reach = &.{},
     reach: Reach = .{},
+    /// The one that reads.
+    unit: ?u32 = null,
     transform: ?*const fn (A, S, S) anyerror!S = null,
     seen: ?*Seen = null,
     witness: ?*Witness = null,
@@ -60,6 +62,7 @@ pub const Reader = struct {
     pub fn of(self: Reader, unit: usize) Reader {
         var out = self;
         if (unit < self.units.len) out.reach = self.units[unit];
+        out.unit = @intCast(unit);
         return out;
     }
 
@@ -121,9 +124,13 @@ pub const Reader = struct {
     pub fn read(a: A, file: []const u8) anyerror![]const u8 {
         const self = current orelse return error.NoSourceRoot;
         const source = self.bytes(a, file) catch |err| {
-            if (self.witness) |w| w.refused(file, err);
+            if (self.witness) |w| {
+                w.refused(file, err);
+                if (self.unit) |unit| try w.asked(file, unit);
+            }
             return err;
         };
+        if (self.witness) |w| if (self.unit) |unit| try w.asked(file, unit);
         return if (self.transform) |apply| apply(a, file, source) else source;
     }
 
@@ -197,12 +204,22 @@ pub const Witness = struct {
     lock: Io.Mutex = .init,
     /// By the path that was asked for. Null where nothing was.
     files: StringArrayHashMapUnmanaged(?Identity) = .empty,
+    /// Which units of the plan asked for them, by their place in `files`.
+    units: std.AutoArrayHashMapUnmanaged(Asked, void) = .empty,
     /// Directories of packages that a macro could read all of, by what was in them. See `host/cache.zig`.
     trees: StringArrayHashMapUnmanaged([32]u8) = .empty,
     /// Something was refused for a reason that a later look cannot confirm.
     unsure: bool = false,
 
     pub const Identity = @import("../rust/host/known.zig").Identity;
+    const Asked = struct { file: u32, unit: u32 };
+
+    fn asked(w: *Witness, file: S, unit: u32) !void {
+        try w.lock.lock(w.io);
+        defer w.lock.unlock(w.io);
+        const at = w.files.getIndex(file) orelse return;
+        try w.units.put(w.a, .{ .file = @intCast(at), .unit = unit }, {});
+    }
 
     fn put(w: *Witness, file: S, is: ?Identity) !void {
         try w.lock.lock(w.io);
@@ -444,7 +461,7 @@ pub fn build(plan: *Front.Plan, front: anytype, reader: Reader, pool: ?*WorkPool
     const previous = enter(reader);
     defer current = previous;
     if (pool) |p| {
-        try plan.all(front, p, Reader.read, Entry{ .reader = reader }, null);
+        try plan.all(front, p, Reader.read, Entry{ .reader = reader }, null, {});
     }
     while (true) {
         const start = now();
@@ -459,11 +476,18 @@ pub fn build(plan: *Front.Plan, front: anytype, reader: Reader, pool: ?*WorkPool
     }
 }
 
+/// Builds the units whose crate `last` does not have as it is now.
+pub fn renew(plan: *Front.Plan, front: anytype, reader: Reader, pool: *WorkPool, last: anytype) !void {
+    const previous = enter(reader);
+    defer current = previous;
+    try plan.all(front, pool, Reader.read, Entry{ .reader = reader }, null, last);
+}
+
 /// Builds the units that `part` marks, before the others.
 pub fn some(plan: *Front.Plan, front: anytype, reader: Reader, pool: *WorkPool, part: []const bool) !void {
     const previous = enter(reader);
     defer current = previous;
-    try plan.all(front, pool, Reader.read, Entry{ .reader = reader }, part);
+    try plan.all(front, pool, Reader.read, Entry{ .reader = reader }, part, {});
 }
 
 pub fn hasFile(io: Io, file: []const u8) !bool {

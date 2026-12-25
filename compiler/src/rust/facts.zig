@@ -120,34 +120,8 @@ pub const Facts = struct {
         edited: []const Def,
         around: []const Def,
     ) A.Error![]const u32 {
-        debug.assert(f.digests.ptr == digests.ptr);
-        var all: ArrayList(Def) = .empty;
-        for (edited) |d| try within(a, f.db.crates.unkept[d.crate], d, &all);
-        const nested = all.items;
-        mem.sort(Def, nested, {}, struct {
-            fn before(_: void, x: Def, y: Def) bool {
-                return if (x.crate != y.crate) x.crate < y.crate else x.index < y.index;
-            }
-        }.before);
-        const homes = try backing.alloc(u32, f.names.len);
-        defer backing.free(homes);
-        for (nested) |d| homes[f.position(d).?] = none;
-        const old = try a.alloc([parts]u128, edited.len + nested.len);
-        for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| {
-            for (list, old[from..][0..list.len]) |d, *to| to.* = digests[f.position(d).? * parts ..][0..parts].*;
-        }
-        var lane: [1]heap.ArenaAllocator = .{.init(backing)};
-        defer lane[0].deinit();
-        var shared: Shared = .{ .f = f, .digests = digests, .homes = homes, .lanes = &lane };
-        for ([_][]const Def{ edited, nested }) |list| for (list) |d| try shared.read(&lane[0], f.position(d).?);
-        try f.inherit(digests, homes, nested);
         var out: ArrayList(u32) = .empty;
-        for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| {
-            for (list, old[from..][0..list.len]) |d, was| {
-                const at = f.position(d).? * parts;
-                for (was, digests[at..][0..parts], at..) |x, y, part| if (x != y) try out.append(a, @intCast(part));
-            }
-        }
+        try f.reread(a, backing, digests, edited, .{}, &out);
         for (around) |d| {
             const part = f.position(d).? * parts + @backingInt(Part.children);
             digests[part] = f.children(d);
@@ -156,28 +130,98 @@ pub const Facts = struct {
         return out.items;
     }
 
+    /// The same for all of the crate with this `root`, which was read again. Its new definitions have names.
+    pub fn whole(f: *const Facts, a: A, backing: A, digests: []u128, root: Def, team: Team) A.Error![]const u32 {
+        var out: ArrayList(u32) = .empty;
+        try f.reread(a, backing, digests, &.{root}, team, &out);
+        return out.items;
+    }
+
+    pub fn roots(f: *const Facts, a: A, crates: []const ids.Crate) A.Error![]const Def {
+        const out = try a.alloc(Def, crates.len);
+        for (out, crates) |*to, id| to.* = f.db.crates.unkept[@backingInt(id)].table.root;
+        return out;
+    }
+
+    fn reread(
+        f: *const Facts,
+        a: A,
+        backing: A,
+        digests: []u128,
+        edited: []const Def,
+        team: Team,
+        out: *ArrayList(u32),
+    ) A.Error!void {
+        var all: ArrayList(Def) = .empty;
+        defer all.deinit(backing);
+        for (edited) |d| try within(backing, f.db.crates.unkept[d.crate], d, &all);
+        // A parent comes first.
+        mem.sort(Def, all.items, {}, struct {
+            fn before(_: void, x: Def, y: Def) bool {
+                return if (x.crate != y.crate) x.crate < y.crate else x.index < y.index;
+            }
+        }.before);
+        const nested = all.items.len;
+        try all.appendSlice(backing, edited);
+        const homes = try backing.alloc(u32, f.names.len);
+        defer backing.free(homes);
+        for (all.items[0..nested]) |d| homes[f.position(d).?] = none;
+        const old = try backing.alloc([parts]u128, all.items.len);
+        defer backing.free(old);
+        for (all.items, old) |d, *to| {
+            const own = digests[f.position(d).? * parts ..][0..parts];
+            to.* = own.*;
+            // One that is empty now is not written.
+            own.* = @splat(0);
+        }
+        const lanes = try backing.alloc(heap.ArenaAllocator, team.size());
+        defer backing.free(lanes);
+        for (lanes) |*l| l.* = .init(backing);
+        defer for (lanes) |*l| l.deinit();
+        const Work = struct { shared: Shared, all: []const Def };
+        var work: Work = .{
+            .shared = .{ .f = f, .digests = digests, .homes = homes, .lanes = lanes },
+            .all = all.items,
+        };
+        team.each(all.items.len, &work, struct {
+            fn one(w: *Work, lane: usize, i: usize) void {
+                w.shared.one(lane, w.shared.f.position(w.all[i]).?);
+            }
+        }.one);
+        if (work.shared.failed.load(.monotonic)) return error.OutOfMemory;
+        try f.inherit(digests, homes, all.items[0..nested]);
+        for (all.items, old) |d, was| {
+            const at = f.position(d).? * parts;
+            for (was, digests[at..][0..parts], at..) |x, y, part| if (x != y) try out.append(a, @intCast(part));
+        }
+    }
+
     fn children(f: *const Facts, d: Def) u128 {
         var out: Sink = .{};
         for (f.db.crates.unkept[d.crate].children(d)) |x| out.wide(f.name(x));
         return out.end();
     }
 
-    /// Names definitions that an edit added, which come after all others that are called the same.
-    /// `names` are its own.
-    pub fn call(f: *const Facts, names: []u128, added: []const Def) void {
+    /// Names definitions that an edit added, which come after all others that are called the same. `names` are its own,
+    /// and one that has a name keeps it.
+    pub fn call(f: *const Facts, backing: A, names: []u128, added: []const Def) A.Error!void {
         debug.assert(f.names.ptr == names.ptr);
+        if (added.len == 0) return;
+        var arena: heap.ArenaAllocator = .init(backing);
+        defer arena.deinit();
+        var naming: Naming = .{
+            .a = arena.allocator(),
+            .f = f,
+            .names = names,
+            .states = try arena.allocator().alloc(Naming.State, names.len),
+            .late = true,
+        };
+        @memset(naming.states, .done);
         for (added) |d| {
-            const c = f.db.crates.unkept[d.crate];
-            const row = c.row(d);
-            var before: u32 = 0;
-            for (c.children(row.parent)) |x| {
-                if (x.index >= d.index) break;
-                const other = c.row(x);
-                before += @intFromBool(other.kind == row.kind and other.name == row.name);
-            }
-            var called = under(c, row, f.name(row.parent));
-            names[f.position(d).?] = numbered(called.end(), before);
+            const at = f.position(d).?;
+            if (names[at] == 0) naming.states[at] = .new;
         }
+        for (added) |d| _ = try naming.name(d);
     }
 
     /// The definition whose parts have a digest of what `d` says: `d`, or the item that it is written in.
@@ -361,22 +405,32 @@ pub const Facts = struct {
         edited: []const Def,
     ) A.Error!void {
         for (sought) |key| {
-            var tables: Tables = .of(f);
-            const now = while (tables.next()) |index| {
-                if (index.ranges.get(key)) |range| break if (range.len == 0) null else f.held(index, range);
-            } else null;
-            if (now) |digest| {
+            if (try f.said(a, key)) |digest| {
                 try list.put(a, f.bucketName(raw(key)), digest);
             } else {
                 _ = list.remove(f.bucketName(raw(key)));
             }
         }
+        const all: Key = .providers;
         for (edited) |d| {
             if (provides(f.db.crates.unkept[d.crate], d)) {
-                const all: Key = .providers;
                 return list.put(a, f.bucketName(raw(all)), try f.providers(a));
             }
         }
+    }
+
+    /// What the index says now under `key`, or null for nothing. The symbols that the program defines have a key too.
+    pub fn said(f: *const Facts, a: A, key: Key) A.Error!?u128 {
+        if (meta.eql(key, Key.providers)) return try f.providers(a);
+        var tables: Tables = .of(f);
+        return while (tables.next()) |index| {
+            if (index.ranges.get(key)) |range| break if (range.len == 0) null else f.held(index, range);
+        } else null;
+    }
+
+    /// Whether `list` has that.
+    pub fn stays(f: *const Facts, a: A, list: *const IdMap(u128, u128), key: Key) A.Error!bool {
+        return meta.eql(list.get(f.bucketName(raw(key))), try f.said(a, key));
     }
 };
 
@@ -473,6 +527,8 @@ const Naming = struct {
     names: []u128,
     states: []State,
     repeats: IdMap(u128, u32) = .empty,
+    /// Only some are new, and `repeats` does not have the others.
+    late: bool = false,
 
     const State = enum(u8) { new, open, done };
 
@@ -500,10 +556,20 @@ const Naming = struct {
         }
         const base = out.end();
         const before = try n.repeats.getOrPutValue(n.a, base, 0);
-        n.names[at] = numbered(base, before.value_ptr.*);
-        before.value_ptr.* += 1;
+        while (true) {
+            n.names[at] = numbered(base, before.value_ptr.*);
+            before.value_ptr.* += 1;
+            if (!n.late or !n.taken(d, n.names[at])) break;
+        }
         n.states[at] = .done;
         return n.names[at];
+    }
+
+    fn taken(n: *const Naming, d: Def, called: u128) bool {
+        const c = n.f.db.crates.unkept[d.crate];
+        return for (c.children(c.row(d).parent)) |x| {
+            if (x != d and n.names[n.f.position(x).?] == called) break true;
+        } else false;
     }
 
     /// In the header of an impl a definition of that impl is what it is called there. Two that are called the same only
@@ -953,7 +1019,8 @@ const Small = struct {
                 const x = c.texts.get(file.buffer) orelse continue;
                 if (mem.endsWith(u8, x.file, "part.rs") == (on == .included)) try files.append(a, file);
             }
-            const out = try splice.into(a, &scratch, @constCast(c), &.{c}, try .of(a, &.{c}), expander, files.items);
+            const works = try splice.look(a, a, c, &.{c}, &.{try .of(a, c)}, files.items);
+            const out = try splice.into(a, &scratch, @constCast(c), &.{c}, expander, files.items, works);
             functions = out.functions;
             gone = out.gone;
         }

@@ -22,11 +22,15 @@ const Arena = @import("../fast/arena.zig");
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
 const A = std.mem.Allocator;
+const S = []const u8;
 const List = std.ArrayList;
 const DynamicBitSetUnmanaged = std.DynamicBitSetUnmanaged;
 const math = std.math;
 const mem = std.mem;
 const sort = std.sort;
+const Io = std.Io;
+const heap = std.heap;
+const meta = std.meta;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
@@ -77,11 +81,11 @@ const Graph = struct {
     /// By name, the position of its definition in the program that left the file, or `Finder.gone` for the name of an
     /// answer.
     positions: []const u32 = &.{},
-    text: []const u8 = &.{},
+    text: S = &.{},
 
-    const columns = std.meta.fieldNames(Graph);
+    const columns = meta.fieldNames(Graph);
 
-    const Parts = [columns.len][]const u8;
+    const Parts = [columns.len]S;
 
     fn parts(g: *const Graph) Parts {
         var out: Parts = undefined;
@@ -142,7 +146,7 @@ const Graph = struct {
         var g: Graph = .{};
         var at: usize = @sizeOf(Head);
         inline for (columns, head.counts) |name, n| {
-            const T = std.meta.Elem(@FieldType(Graph, name));
+            const T = meta.Elem(@FieldType(Graph, name));
             const len = @as(usize, n) * @sizeOf(T);
             if (from.len - at < len) return null;
             @field(g, name) = @as([*]const T, @ptrCast(@alignCast(from[at..].ptr)))[0..n];
@@ -169,7 +173,9 @@ pub const Known = struct {
         // A bucket goes by the name of what it is about, which can be gone.
         try facts.refill(a, &out.buckets, edit.sought, edit.edited);
         facts.forget(edit.gone);
-        try @import("said.zig").renew(a, &facts, out.said, &.{ edit.edited, edit.added }, edit.around, edit.gone);
+        const roots = try facts.roots(a, edit.crates);
+        const inside = [_][]const Def{ edit.edited, edit.added, roots };
+        try @import("said.zig").renew(a, &facts, out.said, &inside, edit.around, edit.gone);
         return out;
     }
 };
@@ -285,14 +291,16 @@ test "rust.reuse a kept question about a definition that is gone counts for none
     try t.expect(out.isSet(1 * 4 + 2) and out.isSet(0));
 }
 
-/// A program that differs from `base` in these functions, some of them new in what is `around` them, and in nothing
-/// else. They have definitions that the old ones had not, and those that are `gone` are in the database no more.
+/// A program that differs from `base` in these functions, some of them new in what is `around` them, in the `crates`
+/// that were read again, and in nothing else. What is `added` had no definition, and those that are `gone` are in the
+/// database no more. The index can say something else under the keys that are `sought`.
 pub const Edit = struct {
     base: *const Base,
     edited: []const Def,
     added: []const Def,
     gone: []const Def,
     around: []const Def,
+    crates: []const ids.Crate = &.{},
     sought: []const @import("items/index.zig").Key,
     /// What was read to find `sought`: the answers stay in the database.
     reads: *const Reads,
@@ -343,7 +351,7 @@ pub const Reuse = struct {
     piece_at: IdMap(u128, u32) = .empty,
     /// The old ones that this run took. Null while nobody asked, and then all that hold stay.
     taken: ?DynamicBitSetUnmanaged = null,
-    made: List(struct { name: u128, from: reads.Ref, text: []const u8 }) = .empty,
+    made: List(struct { name: u128, from: reads.Ref, text: S }) = .empty,
 
     /// After the index is built and before any question about a unit.
     pub fn start(a: A, backing: A, db: *Database, past: *const Past, team: Team) !Reuse {
@@ -364,7 +372,7 @@ pub const Reuse = struct {
         return r;
     }
 
-    /// After an edit of bodies alone. All is as in `base` but for `left`.
+    /// After an edit. All is as in `base` but for `left`.
     pub fn after(a: A, backing: A, db: *Database, edit: Edit) !Reuse {
         const base = edit.base;
         const lower = db.base.?;
@@ -375,7 +383,7 @@ pub const Reuse = struct {
             .names = base.names,
             .digests = base.digests,
         };
-        facts.call(base.names, edit.added);
+        try facts.call(backing, base.names, edit.added);
         return .{
             .a = a,
             .backing = backing,
@@ -390,7 +398,7 @@ pub const Reuse = struct {
     }
 
     /// The piece that an earlier run made under this name, if all that it read is as it was.
-    pub fn piece(r: *Reuse, name: u128) A.Error!?[]const u8 {
+    pub fn piece(r: *Reuse, name: u128) A.Error!?S {
         if (r.taken == null) r.taken = try .initEmpty(r.a, r.old.pieces.len);
         const at = r.piece_at.get(name) orelse return null;
         if (r.red.isSet(flat(&r.old, .{ .kind = .piece, .index = @intCast(at) }))) return null;
@@ -399,7 +407,7 @@ pub const Reuse = struct {
     }
 
     /// The same, also when it says something else today.
-    pub fn last(r: *const Reuse, name: u128) ?[]const u8 {
+    pub fn last(r: *const Reuse, name: u128) ?S {
         const p = r.old.pieces[r.piece_at.get(name) orelse return null];
         return r.old.text[p.start..][0..p.len];
     }
@@ -410,7 +418,7 @@ pub const Reuse = struct {
     }
 
     /// Keeps a piece that was made from what `from` says. `text` is copied.
-    pub fn keepPiece(r: *Reuse, name: u128, from: reads.Ref, text: []const u8) A.Error!void {
+    pub fn keepPiece(r: *Reuse, name: u128, from: reads.Ref, text: S) A.Error!void {
         r.drop(name);
         try r.made.append(r.a, .{ .name = name, .from = from, .text = try r.a.dupe(u8, text) });
     }
@@ -435,7 +443,7 @@ pub const Reuse = struct {
     /// By `reads.Ask`, what has to be asked, but for what is new.
     pub fn left(r: *Reuse, edit: Edit, workers: []const *Database.Worker, team: Team) ![3][]const Def {
         const g = &r.old;
-        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
         const a = arena.allocator();
         r.red = try .initEmpty(r.a, total(g));
@@ -457,7 +465,17 @@ pub const Reuse = struct {
                 }
             }
         }
+        for (try r.facts.roots(a, edit.crates)) |root| {
+            for (try r.facts.whole(a, r.backing, edit.base.digests, root, team)) |part| {
+                const at = edit.base.fact_at[part];
+                if (at == gone or r.red.isSet(at)) continue;
+                r.red.set(at);
+                try queue.append(a, at);
+            }
+        }
         for (edit.sought) |k| {
+            // All that the index says is in here once a crate was read again.
+            if (edit.crates.len != 0 and try r.facts.stays(a, &edit.base.buckets, k)) continue;
             const name = r.facts.bucketName(.{ k.owner, k.tag, k.payload, @backingInt(k.name) });
             for (g.buckets, g.facts.len..) |b, i| {
                 if (b.name == name) {
@@ -643,7 +661,7 @@ pub const Reuse = struct {
     fn redden(r: *Reuse, workers: []const *Database.Worker, team: Team) !void {
         const g = &r.old;
         if (g.units.len + g.pieces.len == 0) return;
-        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
         const a = arena.allocator();
         r.places = try placesOf(r.a, r.backing, &r.facts, g);
@@ -1177,7 +1195,7 @@ const Keep = struct {
     /// Without who reads what.
     fn graph(k: *const Keep) Graph {
         var out: Graph = .{};
-        inline for (comptime std.meta.fieldNames(Graph)) |column| {
+        inline for (Graph.columns) |column| {
             if (@hasField(Keep, column)) {
                 @field(out, column) = @field(k, column).items;
             }
@@ -1199,7 +1217,7 @@ const Keep = struct {
         try k.units.append(k.a, .{ .what = try k.name(position) * 4 + @backingInt(question), .from = from });
     }
 
-    fn piece(k: *Keep, called: u128, from: Vertex, text: []const u8) A.Error!void {
+    fn piece(k: *Keep, called: u128, from: Vertex, text: S) A.Error!void {
         if (k.text.items.len + text.len > math.maxInt(u32)) return error.OutOfMemory;
         try k.pieces.append(k.a, .{
             .name = called,
@@ -1557,7 +1575,7 @@ test "rust.reuse the graph of some threads leads to all that was read and to not
     var nodes: usize = 0;
     for (0..300) |seed| {
         errdefer std.debug.print("seed {d}\n", .{seed});
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var asking: Asking = .{ .lanes = undefined, .loops = seed % 2 == 1 };
