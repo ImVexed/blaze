@@ -239,13 +239,13 @@ const Grown = struct {
         const linked = q.workOf(n).linked;
         var x: Made = .{ .function = undefined, .kept = false, .alone = linked == null, .moved = false };
         if (linked) |own| {
-            if (own.own) {
+            if (own.own == .held) {
                 const code = &own.code.?;
                 x.function = code.*.function;
                 x.moved = record.number(&x.function, code.*.sites, own.sites);
             }
         }
-        if (linked == null or !linked.?.own) x.function = try q.lower(n, g.a);
+        if (linked == null or linked.?.own != .held) x.function = try q.lower(n, g.a);
         const other = try q.ended(n, &x.function);
         x.kept = !other and linked != null and linked.?.kept;
         try g.made.put(g.scratch, n, x);

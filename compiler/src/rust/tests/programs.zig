@@ -751,6 +751,61 @@ test "rust.code every thread of a program has its own thread-locals of an archiv
     }
 }
 
+test "rust.code all data that an archive adds belongs to a piece" {
+    const t = testing;
+    const start = mono.fixture[0..comptime mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    for ([_]struct { @import("../../codegen/executable.zig").Target, []const u8, []const u8, []const u8 }{
+        .{ .x86_64_linux, "linux", @embedFile("x86_64-linux-gnu.a"), "answer" },
+        .{ .x86_64_windows, "windows", @embedFile("x86_64-windows-gnu.a"), "answer" },
+        .{ .x86_64_linux, "linux", @embedFile("x86_64-linux-gnu-threads.a"), "threads" },
+        .{ .x86_64_linux, "linux", @embedFile("x86_64-linux-gnu-slot.a"), "count" },
+        .{ .aarch64_linux, "linux", @embedFile("aarch64-linux-gnu-threads.a"), "threads" },
+        .{ .aarch64_macos, "macos", @embedFile("aarch64-macos-threads.a"), "threads" },
+    }) |case| {
+        const target, const os, const archive, const name = case;
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{
+            .target = target.convention(),
+            .cfg = &.{.{ .key = "target_os", .value = os }},
+            .archives = &.{.{ .name = "given", .bytes = archive }},
+        };
+        errdefer debug.print("{t} {s}: {?s}\n", .{ target, name, out.fault });
+        try compile.single(
+            a,
+            try mem.concat(
+                a,
+                u8,
+                &.{
+                    start,
+                    "#[link(name=\"given\", kind=\"static\")] unsafe extern \"C\" { fn ",
+                    name,
+                    "() -> i32; } #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { unsafe { ",
+                    name,
+                    "() } }",
+                },
+            ),
+            null,
+            &out,
+        );
+        const m = &out.module;
+        // What a build says about its program for the next one knows data only by its pieces.
+        var at: u32 = @import("../../ir/ssa/mod.zig").Module.runtime_globals_size;
+        for (m.pieces.items) |p| {
+            if (p.global) {
+                if (p.at > at) try t.expect(p.at - at < p.alignment);
+                at = @max(at, p.at + p.len);
+            }
+        }
+        const threaded = m.threads.offsets.len != 0;
+        try t.expectEqual(
+            if (threaded) m.threads.at else m.globals.items.len,
+            if (threaded) mem.alignForward(u32, at, m.threads.alignment) else at,
+        );
+    }
+}
+
 test "rust.code the entry of a program for Linux calls the constructors of an archive" {
     const t = testing;
     const start = mono.fixture[0..comptime mem.indexOf(u8, mono.fixture, "fn leaf").?];

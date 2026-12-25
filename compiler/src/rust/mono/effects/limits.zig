@@ -49,7 +49,7 @@ pub const Limits = struct {
         if (!own or read.value_ptr.*) return false;
         read.value_ptr.* = true;
         const said = try effects.declaration(queue.q, d, how.external != null);
-        // What is known of an import is what it does.
-        return if (how.external != null) said.seeds & ~said.allowed != 0 else said.allowed != row.all;
+        // What is known of an import is what it does. No row has an effect that is trusted not to be there.
+        return if (how.external != null) said.seeds & ~said.allowed != 0 else said.allowed | said.trusted != row.all;
     }
 };

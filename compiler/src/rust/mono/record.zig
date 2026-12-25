@@ -255,7 +255,7 @@ pub const Source = struct {
         if (s.lane) |lane| return lane;
         const lane = if (s.variant.db != null) try s.variant.borrow() else lane: {
             const lane = try queue.a.create(Lane);
-            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.a, s.reads);
+            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.stays, s.reads);
             break :lane lane;
         };
         lane.queue.forms = queue.forms;
@@ -282,6 +282,8 @@ pub const From = union(enum) {
 pub const Keeper = struct {
     summaries: *Summaries,
     allocator: A,
+    /// For memory that goes with the queue.
+    backing: A,
     of: *anyopaque,
     /// How many instances the last program had, so that a table gets its room at once.
     expected: usize,
@@ -351,7 +353,7 @@ pub const Ahead = struct {
             .queue = queue,
             .threads = threads,
             .own = .{
-                .a = queue.a,
+                .a = queue.stays,
                 .db = null,
                 .options = .{
                     .panic = queue.panic,
@@ -566,6 +568,7 @@ pub const Variant = struct {
     }
 
     fn giveBack(v: *Variant, lane: *Lane) void {
+        lane.rest();
         v.lock.lock();
         defer v.lock.unlock();
         // Without room its records stay, and nobody uses it again.
@@ -586,10 +589,13 @@ pub const Lane = struct {
     local: ty.Types.Local,
     queue: Queue,
     asks: Asks,
+    /// Whether it forgot all and has yet to start again.
+    resting: bool = false,
 
     fn init(l: *Lane, v: *Variant, db: *DB, backing: A, keep: A, hears: ?*Reads) !void {
         l.variant = v;
         l.keep = keep;
+        l.resting = false;
         // `keep` can be an arena, which would hold what these give back.
         l.arena = .init(backing);
         l.scratch = .init(backing);
@@ -602,6 +608,15 @@ pub const Lane = struct {
 
     /// Bytes after which a lane forgets the instances it met. What it made is in the store.
     const most = 128 << 20;
+    /// The same for one that waits for the next program: what a small program leaves is worth more than its memory.
+    const idle = 4 << 20;
+
+    fn rest(l: *Lane) void {
+        _ = l.scratch.reset(.free_all);
+        if (l.arena.queryCapacity() <= idle) return;
+        _ = l.arena.reset(.free_all);
+        l.resting = true;
+    }
 
     fn start(l: *Lane) !void {
         const v = l.variant;
@@ -613,6 +628,7 @@ pub const Lane = struct {
         l.queue = .{
             .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker },
             .a = a,
+            .stays = a,
             .scratch = l.scratch.allocator(),
             .q = &l.worker,
             .out = &l.out,
@@ -644,9 +660,13 @@ pub const Lane = struct {
         const queue = &l.queue;
         const q = &l.worker;
         _ = l.scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-        if (l.arena.queryCapacity() > if (l.variant.common) |c| @min(c.room, most) else most) {
+        if (l.resting or l.arena.queryCapacity() > if (l.variant.common) |c| @min(c.room, most) else most) {
+            const forms = l.queue.forms;
             _ = l.arena.reset(.free_all);
+            l.resting = true;
             try l.start();
+            l.queue.forms = forms;
+            l.resting = false;
         }
         l.asks.list.clearRetainingCapacity();
         l.asks.roots.clearRetainingCapacity();
@@ -1082,8 +1102,24 @@ pub fn deep(x: anytype, y: @TypeOf(x)) bool {
     }
 }
 
+/// Whether a value has all that it says in itself.
+fn flat(comptime V: type) bool {
+    return switch (@typeInfo(V)) {
+        .pointer => false,
+        .optional => |x| flat(x.child),
+        .array => |x| flat(x.child),
+        .@"struct" => |s| s.layout == .@"packed" or for (meta.fieldNames(V)) |name| {
+            if (!flat(@FieldType(V, name))) break false;
+        } else true,
+        .@"union" => |u| for (u.field_types) |F| {
+            if (!flat(F)) break false;
+        } else true,
+        else => true,
+    };
+}
+
 /// `x` with all that it points at in memory of `a`.
-fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
+pub fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
     const V = @TypeOf(x);
     if (V == ssa.Function) {
         var f = x;
@@ -1096,7 +1132,7 @@ fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
         .pointer => |p| {
             const own = if (p.size == .slice) try a.alloc(p.child, x.len) else try a.create(p.child);
             if (p.size == .slice) {
-                for (x, own) |from, *to| to.* = try copy(a, from);
+                if (comptime flat(p.child)) @memcpy(own, x) else for (x, own) |from, *to| to.* = try copy(a, from);
             } else own.* = try copy(a, x.*);
             return own;
         },

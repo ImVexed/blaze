@@ -14,6 +14,8 @@ const S = []const u8;
 const debug = std.debug;
 const heap = std.heap;
 
+/// Who writes the file of a build once more.
+threadlocal var writers: []const *work.WorkPool = &.{};
 threadlocal var text: S = "";
 
 fn read(_: A, _: S) !S {
@@ -143,8 +145,9 @@ const Built = struct {
                     @intFromPtr(f.insts.bytes) -% @intFromPtr(file.ptr) < file.len);
             }
         }
-        // Nobody copies the body of one that is taken.
+        // Nobody copies the body of one that is taken, or that this build made.
         try t.expectEqual(taken, there);
+        for (kept.used.items) |x| if (x.from == .made) try t.expect(inPlace(&product, &x));
         std.mem.sort(S, names.keys(), {}, struct {
             fn before(_: void, x: S, y: S) bool {
                 return std.mem.lessThan(u8, x, y);
@@ -153,9 +156,21 @@ const Built = struct {
         const code = (try @import("../../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items;
         var left = last;
         if (past.left) |x| left.checked = try aligned(a, &.{x});
-        if (try kept.save(mem)) |x| {
-            if (x.file == 0) left.instances[1] = &.{};
-            left.instances[x.file] = try aligned(a, x.parts);
+        kept.at_once = 2;
+        kept.tell();
+        if (kept.choice()) |n| {
+            if (try saved(a, mem, kept, n)) |bytes| {
+                if (n == 0) left.instances[1] = &.{};
+                left.instances[n] = bytes;
+                // The same build writes it again: another one can have met more open goals on the way to an instance.
+                for (writers) |other| {
+                    for ([_]usize{ 1, 3, @import("../rows.zig").at_once }) |some| {
+                        kept.at_once, kept.team = .{ some, .{ .pool = other } };
+                        const more = (try saved(a, mem, kept, n)).?;
+                        try t.expectEqualSlices(u8, Kept.Part.of(bytes).rows, Kept.Part.of(more).rows);
+                    }
+                }
+            }
         }
         return .{
             .code = try a.dupe(u8, code),
@@ -165,6 +180,17 @@ const Built = struct {
             .held = held,
             .lost = kept.lost,
         };
+    }
+
+    fn saved(a: A, mem: A, kept: *Kept, n: u1) !?[]align(16) const u8 {
+        var memory: @import("../../fast/sink.zig").Memory = .{ .a = mem };
+        const left = try kept.save(mem, n, memory.sink()) orelse return null;
+        try t.expect(!memory.failed and left.file == n);
+        return try aligned(a, &.{memory.bytes.items});
+    }
+
+    fn inPlace(product: *const mono.Product, x: *const Kept.Used) bool {
+        return product.module.functions.items[x.function].insts.bytes == x.record.result.code.?.function.insts.bytes;
     }
 
     fn aligned(a: A, parts: []const S) ![]align(16) const u8 {
@@ -243,6 +269,19 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
         const back: Built = try .of(a, lease.pool, program, again.left, .asked);
         try t.expectEqualSlices(u8, first.code, back.code);
     }
+}
+
+test "rust.kept the instances of a file are the same bytes however many threads write them" {
+    const lease = try work.acquirePool(t.io, 4);
+    defer lease.release();
+    const two = try work.WorkPool.init(t.allocator, t.io, 2);
+    defer two.deinit();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    writers = &.{ two, lease.pool };
+    defer writers = &.{};
+    const built: Built = try .of(arena.allocator(), lease.pool, program, .{}, .asked);
+    try t.expect(Kept.Part.of(built.left.instances[0]).rows.len != 0);
 }
 
 test "rust.kept two files are the program of one that was written at once" {
@@ -512,10 +551,14 @@ test "rust.mono native two programs share a new instance and save its original r
         try mono.fromDatabase(a, &db, c, pool, &product, null);
         k.watch(product.owners);
         try t.expect(k.used.items.len > 0);
-        for (k.used.items) |x| try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
+        for (k.used.items) |x| {
+            try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
+            // The next program has other numbers.
+            try t.expectEqual(i == 0, Built.inPlace(&product, &x));
+        }
         past.known = try k.known();
         past.lanes = try k.finish(a);
-        if (i == 1) last.instances[0] = try Built.aligned(a, (try k.save(a)).?.parts);
+        if (i == 1) last.instances[0] = (try Built.saved(a, a, k, 0)).?;
     }
     const edited = try std.mem.replaceOwned(u8, a, program, "i32 = 3", "i32 = 4");
     const after: Built = try .of(a, pool, edited, last, .asked);

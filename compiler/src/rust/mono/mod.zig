@@ -3,6 +3,8 @@
 const std = @import("std");
 const reads = @import("../types/reads.zig");
 const general = @import("../../fast/general.zig").general;
+const Arena = @import("../../fast/arena.zig");
+const leaving = @import("leaving.zig");
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
@@ -311,8 +313,8 @@ const Linked = struct {
     numbers: []const Number,
     /// By site of its code.
     sites: []const u32 = &.{},
-    /// The memory of the code is this program's.
-    own: bool = false,
+    /// Where the code is of nobody else, so that the program can use it where it lies.
+    own: enum { no, made, held } = .no,
     /// It had other numbers there.
     moved: bool = false,
     /// Somebody keeps it by its name.
@@ -507,13 +509,16 @@ pub const Queue = struct {
             "digests", "edges",     "evaluating", "forms", "known",   "valued",  "nested",
             "open",    "opened",    "origins",    "out",   "outside", "pages",   "panic",
             "past",    "preparing", "program",    "q",     "root",    "scratch", "shared",
-            "ts",      "tupled",    "works",
+            "stays",   "ts",        "tupled",     "works",
         },
     };
     comptime {
         keeps.names(Queue);
     }
     a: A,
+    /// For what the program keeps when this queue ends: the code of its functions, and what `kept` hears of. `a` can
+    /// end with the queue.
+    stays: A,
     ts: tys.Types,
     q: *DB.Worker,
     scratch: A,
@@ -644,6 +649,7 @@ pub const Queue = struct {
         queue.* = .{
             .layout = .{ .arena = a, .types = q.types, .items = q },
             .a = a,
+            .stays = a,
             .scratch = arena.allocator(),
             .arena = arena,
             .q = q,
@@ -683,7 +689,7 @@ pub const Queue = struct {
         self.out.constant = saved.at;
         if (self.evaluating.count() == 0) {
             if (self.arena) |arena| {
-                _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+                _ = arena.reset(.{ .retain_with_limit = Arena.scratch_kept });
             }
         }
     }
@@ -931,7 +937,7 @@ pub const Queue = struct {
             if (self.called.get(key)) |known| return known;
             const body = try runnable(self.a, &made);
             try self.called.put(self.a, key, body);
-            self.origins.called.made(r, @intFromPtr(body));
+            self.origins.called.madeAndLater(r, @intFromPtr(body));
             return body;
         }
     };
@@ -2247,7 +2253,13 @@ pub const Queue = struct {
             if (from) |x| try k.use(k.of, @intCast(i), job.key, known, x, if (linked) |l| l.sites else &.{});
         }
         const own = linked orelse return false;
-        own.own = if (from) |x| x == .held else false;
+        if (from) |x| own.own = switch (x) {
+            // A lane before those is of another program.
+            .made => |m| if (m.lane < self.out.kept.?.first_lane) .no else .made,
+            .held => .held,
+        } else if (ahead != null and self.out.kept == null and tys.layerOf(job.key) == self.ts.global.own) {
+            own.own = .made;
+        }
         own.kept = from != null and own.code != null;
         try self.placed(job.depth + 1);
         self.workOf(i).linked = own;
@@ -2401,7 +2413,7 @@ pub const Queue = struct {
             self.pool.images.items[@backingInt(image.*)].undef = d.undef;
             try self.pool.place(image.*, false);
         }
-        const out = try self.a.alloc(u32, c.sites.len);
+        const out = try self.stays.alloc(u32, c.sites.len);
         for (c.sites, out) |site, *to| to.* = switch (site.to) {
             .need => |n| numbers[n].number,
             .datum => |n| (try self.pool.image(images[n]).placement()).offset,
@@ -2531,11 +2543,12 @@ pub const Queue = struct {
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
             if (p.queue.workOf(i).linked) |l| {
-                if (!l.own) return;
+                if (l.own == .no) return;
                 const f = &p.queue.out.module.functions.items[i];
                 f.* = l.code.?.function;
+                const other = record.number(f, l.code.?.sites, l.sites);
                 // Nobody else has this one, and the queue reads it after all are done.
-                @constCast(l).moved = record.number(f, l.code.?.sites, l.sites);
+                if (l.own == .held) @constCast(l).moved = other;
                 return;
             }
             p.queue.out.module.functions.items[i] = p.queue.lower(
@@ -2552,7 +2565,7 @@ pub const Queue = struct {
             const arena = &self.arenas[worker.worker_id];
             const meter = Meter.start(.thread);
             defer self.prices[n] += meter.spent();
-            defer _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            defer _ = arena.reset(.{ .retain_with_limit = Arena.scratch_kept });
             self.queue.tryLower(i, arena.allocator()) catch |err| {
                 self.queue.workOf(i).failure = err;
             };
@@ -2624,7 +2637,7 @@ pub const Queue = struct {
                 try self.seedAll(root.?, coverage);
                 continue;
             }
-            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            _ = arena.reset(.{ .retain_with_limit = Arena.scratch_kept });
             self.done(i);
             var count: usize = 0;
             const limit = @min(i + ready.len, self.jobs.items.len);
@@ -2696,6 +2709,12 @@ pub const Queue = struct {
     /// After the last function.
     fn close(self: *Queue) !void {
         if (self.out.linked) |*l| l.notes = try self.pool.log.finish(self.a, &self.out.module);
+        if (self.a.ptr != self.stays.ptr) try leaving.leave(self);
+    }
+
+    /// From here on `a` is for what only the walk needs.
+    fn walkIn(self: *Queue, a: A) void {
+        self.a, self.scratch, self.layout.arena, self.pool.allocator, self.pool.log.a = .{ a, a, a, a, a };
     }
 
     /// Prepares the jobs from `i` to `end`.
@@ -2735,6 +2754,8 @@ pub const Queue = struct {
             if (ahead) |*h| try h.make(i);
             try self.turn(&i, self.jobs.items.len);
         }
+        // The program makes the few that are left itself.
+        if (ahead) |*h| h.close();
         timer.lap("mono discover");
         var held: []const ssa.DataPointer = &.{};
         var symbols: ?u32 = null;
@@ -2785,8 +2806,8 @@ pub const Queue = struct {
         try self.out.module.mergeDataPointers(self.a, try self.pool.nativePointers(self.a));
         timer.lap("mono data");
         const n = self.jobs.items.len;
-        try self.out.module.functions.resize(self.a, n);
-        const owners = try self.a.alloc(Def, n);
+        try self.out.module.functions.resize(self.stays, n);
+        const owners = try self.stays.alloc(Def, n);
         for (owners, self.jobs.items) |*d, job| d.* = self.ts.get(job.key).fn_def.def;
         self.out.owners = owners;
         if (self.out.arguments) |dest| {
@@ -2811,12 +2832,12 @@ pub const Queue = struct {
                 if (mine.failure) |err| return err;
                 if (mine.linked) |l| {
                     // The rest only needs its operands patched in the final copy.
-                    if (!l.own) func.* = try record.link(self.a, l.code.?, l.sites);
-                } else try retain(self.a, func);
+                    if (l.own == .no) func.* = try record.link(self.stays, l.code.?, l.sites);
+                } else try retain(self.stays, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
-            const lowered = try self.lower(j, self.a);
+            const lowered = try self.lower(j, self.stays);
             self.out.module.functions.items[j] = lowered;
         }
         timer.lap("mono emit");
@@ -2896,6 +2917,7 @@ pub const Queue = struct {
         var made: Queue = .{
             .layout = .{ .arena = a, .types = self.layout.types, .items = self.q },
             .a = a,
+            .stays = self.stays,
             .scratch = self.scratch,
             .q = self.q,
             .out = out,
@@ -3075,6 +3097,11 @@ pub fn fromDatabase(
     out: *Product,
     measurement: ?Measurement,
 ) !void {
+    var walk: Arena = .init(if (out.kept) |k| k.backing else a);
+    defer walk.deinit();
+    errdefer leaving.said(a, out) catch {
+        out.fault, out.member = .{ null, "" };
+    };
     var q = db.worker(db.types.allocator(), 0);
     defer bodies.release(&q);
     if (db.passing) |p| if (p.until == .readers and p.until.readers.programs == 0) return error.GapPassedBody;
@@ -3095,6 +3122,7 @@ pub fn fromDatabase(
     var queue: Queue = .{
         .layout = .{ .arena = a, .types = q.types, .items = &q },
         .a = a,
+        .stays = a,
         .scratch = a,
         .q = &q,
         .out = out,
@@ -3185,14 +3213,24 @@ pub fn fromDatabase(
             try queue.seed(d);
             if (queue.jobs.items.len != i + 1) return error.DuplicateRoot;
         }
-        if (usual) if (out.kept) |k| if (try k.follow(k.of, &queue, workers)) return;
+        if (usual) {
+            if (out.kept) |k| {
+                if (try k.follow(k.of, &queue, workers)) return;
+                queue.walkIn(walk.allocator());
+            }
+        }
         try queue.finish(workers);
         // Nothing here runs before the roots.
         if (queue.sections.begins()) return error.GapLinkSection;
         return queue.close();
     }
     if (out.library) return exports.make(&queue, root, workers, measurement);
-    if (usual) if (out.kept) |k| if (try k.follow(k.of, &queue, workers)) return;
+    if (usual) {
+        if (out.kept) |k| {
+            if (try k.follow(k.of, &queue, workers)) return;
+            queue.walkIn(walk.allocator());
+        }
+    }
     var wrap = false;
     {
         // `items/entry.zig` says why, where the crate was checked.

@@ -9,6 +9,8 @@ const A = std.mem.Allocator;
 const Def = @import("../ids.zig").Def;
 const IdMap = @import("../map.zig").Map;
 const ArrayList = std.ArrayList;
+const heap = std.heap;
+const mem = std.mem;
 
 pub const Kind = enum(u2) {
     /// Of this lane: what one answer in a cache was made from.
@@ -94,7 +96,17 @@ pub const Ask = enum(u2) { answer, rule, body };
 /// A question that found nothing wrong.
 pub const Unit = struct { position: u32, ask: Ask, from: Ref };
 pub const Step = struct { slot: u32, from: Ref };
-pub const Range = struct { start: u32 = 0, len: u32 = 0 };
+/// Some of `edges`. Where a node reads what one other thing says, `start` is that instead: see `Reads.close`.
+pub const Range = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+
+    const same = std.math.maxInt(u32);
+
+    fn as(r: Range) ?Ref {
+        return if (r.len == same) @bitCast(r.start) else null;
+    }
+};
 
 pub const Reads = struct {
     a: A,
@@ -111,6 +123,8 @@ pub const Reads = struct {
     buckets: std.array_hash_map.Auto(Bucket, void) = .empty,
     /// What was read for a node after its frame was closed.
     late: IdMap(Late, void) = .empty,
+    /// The closed nodes, by what they read. A question that is asked again reads the same, and gets the same node.
+    known: std.HashMapUnmanaged(u32, void, Known, std.hash_map.default_max_load_percentage) = .empty,
 
     open_frames: ArrayList(Frame) = .empty,
     /// Those inside the innermost of `open_frames` that found no memory. Then `broken` is set.
@@ -122,16 +136,50 @@ pub const Reads = struct {
     broken: bool = false,
 
     const recent_bits = 10;
-    const Frame = struct { start: u32, serial: u32, id: ?u30 = null };
+    /// `grows`: its node gets more when it is closed, so nobody else may have it.
+    const Frame = struct { start: u32, serial: u32, id: ?u30 = null, grows: bool = false };
     const Late = struct { node: u32, ref: Ref };
+    const Known = struct {
+        r: *const Reads,
+
+        pub fn hash(c: Known, id: u32) u64 {
+            return Listed.hash(.{ .r = c.r }, c.r.of(@intCast(id)));
+        }
+
+        pub fn eql(_: Known, x: u32, y: u32) bool {
+            return x == y;
+        }
+    };
+    const Listed = struct {
+        r: *const Reads,
+
+        pub fn hash(_: Listed, list: []const Ref) u64 {
+            return std.hash.Wyhash.hash(0, mem.sliceAsBytes(list));
+        }
+
+        pub fn eql(c: Listed, list: []const Ref, id: u32) bool {
+            return mem.eql(u32, @ptrCast(list), @ptrCast(c.r.of(@intCast(id))));
+        }
+    };
 
     fn own(r: *const Reads, d: Def) ?usize {
         const at = r.offsets[d.crate] + d.index;
         return if (at < r.below) null else at - r.below;
     }
 
-    pub fn touch(r: *Reads, ref: Ref) void {
-        if (ref == Ref.none or r.open_frames.items.len == 0) return;
+    /// What says the same, where that is known.
+    pub fn plain(r: *const Reads, given: Ref) Ref {
+        var ref = given;
+        // A frame that read only what an outer one will have read is the same as that one, which can be the same as
+        // another once it is closed.
+        while (ref.kind == .node and ref != Ref.none) ref = r.nodes.items[ref.index].as() orelse break;
+        return ref;
+    }
+
+    pub fn touch(r: *Reads, given: Ref) void {
+        if (r.open_frames.items.len == 0) return;
+        const ref = r.plain(given);
+        if (ref == Ref.none) return;
         const frame = &r.open_frames.items[r.open_frames.items.len - 1];
         // An answer that this frame made and takes again.
         if (ref.kind == .node and frame.id == ref.index) return;
@@ -196,17 +244,31 @@ pub const Reads = struct {
         const f = r.open_frames.pop().?;
         const list = r.pending.items[f.start..];
         defer r.pending.shrinkRetainingCapacity(f.start);
-        if (f.id == null) switch (list.len) {
-            0 => return .none,
-            1 => return list[0],
-            else => {},
-        };
+        if (!f.grows) {
+            if (switch (list.len) {
+                0 => Ref.none,
+                1 => list[0],
+                else => if (r.known.getKeyAdapted(list, Listed{ .r = r })) |id|
+                    Ref{ .kind = .node, .index = @intCast(id) }
+                else
+                    null,
+            }) |ref| {
+                if (f.id) |id| r.nodes.items[id] = .{ .start = @bitCast(ref), .len = Range.same };
+                return ref;
+            }
+        }
         const id = f.id orelse r.node() orelse return .faulty;
         r.nodes.items[id] = .{ .start = @intCast(r.edges.items.len), .len = @intCast(list.len) };
+        const out: Ref = .{ .kind = .node, .index = id };
         r.edges.appendSlice(r.a, list) catch {
+            r.nodes.items[id] = .{};
+            r.broken = true;
+            return out;
+        };
+        if (!f.grows) r.known.putContext(r.a, id, {}, .{ .r = r }) catch {
             r.broken = true;
         };
-        return .{ .kind = .node, .index = id };
+        return out;
     }
 
     pub const Depth = struct { open: usize, lost: u32 };
@@ -251,9 +313,20 @@ pub const Reads = struct {
         return .{ .kind = .node, .index = f.id.? };
     }
 
-    /// Whoever read `node`, which `here` gave, has read `ref` too, also if its frame is closed.
+    /// The same where `also` adds to it.
+    pub fn hereAndLater(r: *Reads) Ref {
+        const out = r.here();
+        if (out.kind == .node) r.open_frames.items[r.open_frames.items.len - 1].grows = true;
+        return out;
+    }
+
+    /// Whoever read `node`, which `hereAndLater` gave, has read `ref` too, also if its frame is closed.
     pub fn also(r: *Reads, of_: Ref, ref: Ref) void {
         if (of_.kind != .node or ref == Ref.none or ref == of_) return;
+        if (r.nodes.items[of_.index].as() != null) {
+            std.debug.assert(!std.debug.runtime_safety);
+            r.broken = true;
+        }
         r.late.put(r.a, .{ .node = of_.index, .ref = ref }, {}) catch {
             r.broken = true;
         };
@@ -279,7 +352,7 @@ pub const Reads = struct {
         const list = try r.a.alloc(Late, r.late.count());
         var it = r.late.keyIterator();
         for (list) |*x| x.* = it.next().?.*;
-        std.mem.sort(Late, list, {}, struct {
+        mem.sort(Late, list, {}, struct {
             fn before(_: void, x: Late, y: Late) bool {
                 return if (x.node != y.node) x.node < y.node else @as(u32, @bitCast(x.ref)) < @as(u32, @bitCast(y.ref));
             }
@@ -298,8 +371,8 @@ pub const Reads = struct {
     }
 
     pub fn of(r: *const Reads, id: u30) []const Ref {
-        const n = r.nodes.items[id];
-        return r.edges.items[n.start..][0..n.len];
+        const n = &r.nodes.items[id];
+        return if (n.as() != null) @ptrCast((&n.start)[0..1]) else r.edges.items[n.start..][0..n.len];
     }
 };
 
@@ -322,6 +395,11 @@ pub fn Origins(comptime K: type) type {
         /// The answer of `key` is made from what the innermost frame reads.
         pub fn made(o: *Self, r: ?*Reads, key: K) void {
             if (r) |x| o.put(x, key, x.here());
+        }
+
+        /// The same where `also` adds to that.
+        pub fn madeAndLater(o: *Self, r: ?*Reads, key: K) void {
+            if (r) |x| o.put(x, key, x.hereAndLater());
         }
 
         /// Closes the frame that was opened for the answer of `key`. Whoever asked depends on it, also when there is
@@ -359,7 +437,7 @@ pub const Keeps = struct {
         const fields = @typeInfo(T).@"struct".field_names;
         for (fields) |field| {
             var times: usize = 0;
-            for (all) |x| times += @intFromBool(std.mem.eql(u8, x, field));
+            for (all) |x| times += @intFromBool(mem.eql(u8, x, field));
             if (times != 1) {
                 @compileError("'" ++
                     field ++
@@ -391,7 +469,7 @@ pub inline fn from(q: anytype) ?*Reads {
 
 test "rust.reads a frame holds each read once, and one that was named early is found whole" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var r: Reads = .{ .a = arena.allocator(), .offsets = &.{ 0, 10 }, .below = 10, .width = 4 };
     const below: Def = .{ .crate = 0, .index = 3 };
@@ -408,7 +486,7 @@ test "rust.reads a frame holds each read once, and one that was named early is f
     r.open();
     r.touch(one);
     r.open();
-    const early = r.here();
+    const early = r.hereAndLater();
     // The same read in an inner frame counts there too.
     r.touch(one);
     r.step(d, 3);
@@ -443,9 +521,64 @@ test "rust.reads a frame holds each read once, and one that was named early is f
     try t.expect(!r.broken);
 }
 
+test "rust.reads questions that read the same have one node, also where it was named early" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var r: Reads = .{ .a = arena.allocator(), .offsets = &.{ 0, 10 }, .below = 10, .width = 4 };
+    const d: Def = .{ .crate = 1, .index = 2 };
+    const Asked = struct {
+        fn of(x: *Reads, steps: []const usize, early: bool) [2]Ref {
+            x.open();
+            const named = if (early) x.here() else Ref.none;
+            for (steps) |i| x.step(d, i);
+            return .{ named, x.close() };
+        }
+    };
+    const first = Asked.of(&r, &.{ 1, 2 }, false)[1];
+    try t.expectEqual(first, Asked.of(&r, &.{ 1, 2 }, false)[1]);
+    const other = Asked.of(&r, &.{ 1, 3 }, false)[1];
+    try t.expect(first != other);
+    const edges = r.edges.items.len;
+    const named = Asked.of(&r, &.{ 1, 2 }, true);
+    try t.expectEqual(first, named[1]);
+    try t.expectEqual(edges, r.edges.items.len);
+    // Whoever takes the answer by its early name reads that node.
+    r.open();
+    for ([_]Ref{ named[0], other, first }) |x| r.touch(x);
+    const both = r.close();
+    try t.expectEqualSlices(Ref, &.{ first, other }, r.of(both.index));
+    // One read, and none.
+    try t.expectEqual(Ref{ .kind = .step, .index = 9 }, r.plain(Asked.of(&r, &.{1}, true)[0]));
+    try t.expectEqual(Ref.none, r.plain(Asked.of(&r, &.{}, true)[0]));
+    // An inner frame that took the answer of an outer one before that was closed.
+    r.open();
+    const outer = r.here();
+    r.open();
+    const inner = r.here();
+    r.touch(outer);
+    try t.expectEqual(outer, r.close());
+    r.touch(inner);
+    r.step(d, 1);
+    r.step(d, 2);
+    try t.expectEqual(first, r.close());
+    try t.expectEqual(first, r.plain(inner));
+    // What another adds to is nobody else's.
+    r.open();
+    const later = r.hereAndLater();
+    r.step(d, 1);
+    r.step(d, 2);
+    try t.expectEqual(later, r.close());
+    r.also(later, .{ .kind = .step, .index = 11 });
+    r.finish();
+    try t.expectEqual(2, r.of(first.index).len);
+    try t.expectEqual(2, r.of(later.index).len);
+    try t.expect(!r.broken);
+}
+
 test "rust.reads what was named of a frame that is abandoned counts as refused" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var r: Reads = .{ .a = arena.allocator(), .offsets = &.{ 0, 10 }, .below = 10, .width = 4 };
     const d: Def = .{ .crate = 1, .index = 2 };
@@ -458,7 +591,7 @@ test "rust.reads what was named of a frame that is abandoned counts as refused" 
     const early = r.here();
     r.abandon(was);
     try t.expectEqual(1, r.open_frames.items.len);
-    try t.expect(std.mem.findScalar(Ref, r.of(early.index), .faulty) != null);
+    try t.expect(mem.findScalar(Ref, r.of(early.index), .faulty) != null);
     r.fact(d, .body);
     try t.expectEqual(2, r.of(r.close().index).len);
     r.finish();
@@ -469,7 +602,7 @@ test "rust.reads without memory every frame still closes and nothing may be kept
     const d: Def = .{ .crate = 1, .index = 2 };
     var failed: usize = 0;
     for (0..100) |n| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = n });
         var r: Reads = .{ .a = failing.allocator(), .offsets = &.{ 0, 10 }, .below = 10, .width = 4 };

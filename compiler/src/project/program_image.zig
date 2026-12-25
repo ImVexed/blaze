@@ -497,6 +497,7 @@ const Rig = struct {
     pool: *WorkPool,
     lanes: u32,
     app: S = "app",
+    archives: []const mono.Archive = &.{},
     /// By file and row, the body that `mono.Product.standing` said to be there, in lasting numbers.
     stood: *std.AutoHashMapUnmanaged(struct { [32]u8, u32 }, u64),
 
@@ -682,10 +683,10 @@ const Rig = struct {
     }
 
     fn make(rig: Rig, a: A, mem: A, db: *session.Database, root: *const names.Crate, by: ?*Program, said: *Said) !void {
-        var product: mono.Product = .{ .roots = &.{.{
-            .name = "start",
-            .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } },
-        }} };
+        var product: mono.Product = .{
+            .archives = rig.archives,
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+        };
         var shelf: ?@import("instances.zig").Shelf = if (by) |x|
             .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps }
         else
@@ -701,6 +702,7 @@ const Rig = struct {
                 .pool = rig.pool,
             });
         defer if (place == null) kept_.close();
+        kept_.at_once = 3;
         said.stands = kept_.proof != null;
         try expectKnown(mem, kept_, .{ .pool = rig.pool });
         product.kept = try kept_.keeper();
@@ -1411,6 +1413,63 @@ test "rust.reuse a build follows the last program where only bodies were edited"
             try t.expect(std.mem.eql(u8, last.code, again.code) and std.mem.eql(u8, last.data, again.data));
         }
         last = again;
+    }
+}
+
+test "rust.reuse a build follows the last program where it links compiled C" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const t = std.testing;
+    const items =
+        \\#![feature(lang_items,thread_local)] pub fn both(_a:i32,b:i32)->i32 {b} pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} } pub fn any<T:Of>(x:T)->i32 {x.of()}
+        \\pub static STEP:i32=3; pub static NEAR:&i32=&STEP; pub static mut WRITTEN:[i32;5]=[4;5]; #[thread_local] pub static TICK:i32=11; #[thread_local] pub static TOCK:i32=12;
+        \\// Its code reads the address of its data from a slot.
+        \\#[link(name="slot",kind="static")] unsafe extern "C" { fn count()->i32; } pub fn asked()->i32 {both(TICK, unsafe {count()})}
+        \\macro_rules! many { ($($n:ident)*)=>{$(pub fn $n(x:i32)->i32 {both(x, x)})* pub fn all()->i32 {$(both($n(1), 0);)* 1}} }
+        \\many!(m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m30 m31 m32 m33 m34 m35 m36 m37 m38 m39);
+        \\
+    ;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    rig.archives = &.{.{ .name = "slot", .bytes = @embedFile("../rust/tests/x86_64-linux-gnu-slot.a") }};
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::a(x), app::both(app::all(), app::asked())) }",
+    });
+    // Each asks for something that moves the data of the archive, or for nothing new.
+    for ([_]S{
+        "x",
+        "both(1, x)",
+        "both(2, x)",
+        "both(STEP, x)",
+        "both(*NEAR, x)",
+        "both(unsafe { let [_, w, _, _, _] = WRITTEN; w }, *NEAR)",
+        "both(TOCK, 1)",
+        "any(One(x))",
+        "both(4, any(One(x)))",
+        "x",
+    }, 0..) |text, n| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "{s}pub fn a(x:i32)->i32 {{{s}}}", .{ items, text }),
+        });
+        errdefer debug.print("step {d} {s}\n", .{ n, text });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("{s}\n{s}{s}\n", .{ again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqualStrings(switch (n) {
+            0 => "nobody kept the last program",
+            6 => "a thread-local is new",
+            else => "followed",
+        }, again.walked orelse "followed");
     }
 }
 
