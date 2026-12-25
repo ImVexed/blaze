@@ -272,6 +272,9 @@ test "a build and its tests are made again when a file changes that only a macro
         .{ .edit = .{ .write = .{ "app/notes", "2" } }, .notes = 2, .answer = 10 },
         .{ .edit = .{ .copy = .{ "20", "second/libanswer.a" } }, .notes = 2, .answer = 20 },
         .{ .made = false, .notes = 2, .answer = 20 },
+        // The same bytes.
+        .{ .edit = .{ .copy = .{ "20", "second/libanswer.a" } }, .made = false, .notes = 2, .answer = 20 },
+        .{ .edit = .{ .write = .{ "app/notes", "2" } }, .made = false, .notes = 2, .answer = 20 },
         // Where the linker looked before it found the other one.
         .{ .edit = .{ .copy = .{ "30", "first/libanswer.a" } }, .notes = 2, .answer = 30 },
         .{ .edit = .{ .delete = "first/libanswer.a" }, .notes = 2, .answer = 20 },
