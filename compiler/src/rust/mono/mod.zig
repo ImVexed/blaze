@@ -817,7 +817,7 @@ pub const Queue = struct {
             if (self.called.get(key)) |known| return known;
             const body = try runnable(self.a, &made);
             try self.called.put(self.a, key, body);
-            self.origins.called.made(r, @intFromPtr(body));
+            self.origins.called.madeAndLater(r, @intFromPtr(body));
             return body;
         }
     };

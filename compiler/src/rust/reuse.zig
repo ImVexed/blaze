@@ -957,7 +957,8 @@ const Keep = struct {
         return .{ .kind = .step, .index = @intCast(at.*) };
     }
     /// Something that `lane` read.
-    fn now(k: *Keep, lane: usize, ref: reads.Ref) A.Error!Vertex {
+    fn now(k: *Keep, lane: usize, given: reads.Ref) A.Error!Vertex {
+        const ref = k.lanes[lane].plain(given);
         if (ref == reads.Ref.none) return .nothing;
         if (ref == reads.Ref.faulty) return .faulty;
         return switch (ref.kind) {
