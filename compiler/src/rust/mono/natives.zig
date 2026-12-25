@@ -557,7 +557,7 @@ const Link = struct {
         if (r.kind == .gottpoff or r.kind == .tlsgd or r.kind == .tlsld or (r.kind == .slot_distance and to != .import)) {
             const slot = try l.slots.getOrPut(l.n.a, if (r.kind == .tlsld) .{ .absolute = 0 } else target);
             if (!slot.found_existing) {
-                slot.value_ptr.* = try module.addGlobal(l.n.a, &@as([8]u8, @splat(0)), 8);
+                slot.value_ptr.* = try Natives.piece(queue, try module.addGlobal(queue.a, &@as([8]u8, @splat(0)), 8), 8);
                 if (r.kind != .tlsld) try l.fields.append(l.n.a, .{ .at = slot.value_ptr.*, .data = true, .kind = if (tls) .tpoff64 else .pointer, .target = target, .addend = 0 });
             }
             target = .{ .global = slot.value_ptr.* };
