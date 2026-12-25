@@ -82,7 +82,7 @@ pub fn reset(a: *Arena, keep: usize) void {
                 left -= c.len;
                 c.behind = kept;
                 kept = c;
-            } else a.child_allocator.rawFree(c.bytes(), .of(Chunk), @returnAddress());
+            } else a.back(c.bytes(), .of(Chunk), @returnAddress());
         }
     }
     a.current = @splat(.init(null));
@@ -113,17 +113,23 @@ pub fn allocator(a: *Arena) Allocator {
     return .{ .ptr = a, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
 }
 
+/// A checked build writes over what goes, so that whoever still reads it finds nothing.
+fn back(a: *Arena, old: []u8, alignment: Alignment, ra: usize) void {
+    if (std.debug.runtime_safety) @memset(old, undefined);
+    a.child_allocator.rawFree(old, alignment, ra);
+}
+
 fn drop(a: *Arena, first: ?*Chunk) void {
     var it = first;
     while (it) |c| {
         it = c.behind;
-        a.child_allocator.rawFree(c.bytes(), .of(Chunk), @returnAddress());
+        a.back(c.bytes(), .of(Chunk), @returnAddress());
     }
 }
 
 fn dropOwn(a: *Arena) void {
     var it = a.own.iterator();
-    while (it.next()) |x| a.child_allocator.rawFree(x.key_ptr.*[0..x.value_ptr.len], x.value_ptr.alignment, @returnAddress());
+    while (it.next()) |x| a.back(x.key_ptr.*[0..x.value_ptr.len], x.value_ptr.alignment, @returnAddress());
     a.own.clearAndFree(a.child_allocator);
 }
 
