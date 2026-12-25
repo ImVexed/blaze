@@ -126,6 +126,11 @@ pub const Graph = struct {
         return g.say(list[i].text);
     }
 
+    /// Whether a test sees what the edges of `node` lead to.
+    fn open(g: *const Graph, node: u32) bool {
+        return !g.is[node].boundary and !g.is[node].location;
+    }
+
     fn edgesOf(g: *const Graph, node: u32) Edges {
         return .{ .rest = g.edges[g.first[node]..g.first[node + 1]] };
     }
@@ -156,13 +161,31 @@ pub const Graph = struct {
             if (case.node == none) to.outside = "the compiler has no code of it" else try all.append(work, @intCast(i));
         }
         const found = try work.alloc(anyerror!Walked, all.items.len);
-        const Each = struct { g: *const Graph, lanes: []Lane, all: []const u32, found: []anyerror!Walked };
-        team.few(found.len, Each{ .g = g, .lanes = lanes, .all = all.items, .found = found }, struct {
-            fn one(x: Each, lane: usize, i: usize) void {
-                const case = x.g.tests[x.all[i]];
-                x.found[i] = x.lanes[lane].walk(case.node, x.g.say(case.path), x.g.say(case.how));
+        const Each = struct {
+            g: *const Graph,
+            sight: ?*const Sight,
+            lanes: []Lane,
+            all: []const u32,
+            found: []anyerror!Walked,
+
+            fn one(x: @This(), lane: usize, i: usize) void {
+                x.found[i] = x.of(&x.lanes[lane], x.g.tests[x.all[i]]);
             }
-        }.one);
+
+            fn of(x: @This(), l: *Lane, case: Case) !Walked {
+                if (x.sight) |s| if (try s.describe(l.arena.allocator(), case.node)) |w| return w;
+                return l.walk(case.node, x.g.say(case.path), x.g.say(case.how));
+            }
+        };
+        // A few walks cost less than to look at the whole program once.
+        const sight: ?Sight = if (all.items.len <= 4) null else try .init(work, g, team, lanes);
+        team.few(found.len, Each{
+            .g = g,
+            .sight = if (sight) |*s| s else null,
+            .lanes = lanes,
+            .all = all.items,
+            .found = found,
+        }, Each.one);
         try g.together(a, work, &lanes[0], out, all.items, found);
         return out;
     }
@@ -276,6 +299,248 @@ pub const Graph = struct {
         }
         try finish(a, work, out, groups, through);
     }
+};
+
+/// By node, where those that lead to it start in `from`, for the edges that a test sees.
+const Into = struct {
+    first: []const u32,
+    from: []const u32,
+
+    fn init(a: A, g: *const Graph) !Into {
+        const first = try a.alloc(u32, g.is.len + 1);
+        @memset(first, 0);
+        for (0..g.is.len) |node| {
+            if (!g.open(@intCast(node))) continue;
+            var it = g.edgesOf(@intCast(node));
+            while (it.next()) |e| first[e.to] += 1;
+        }
+        // Where each ends. The nodes that lead there go in from its end.
+        var sum: u32 = 0;
+        for (first) |*x| {
+            sum += x.*;
+            x.* = sum;
+        }
+        const from = try a.alloc(u32, sum);
+        for (0..g.is.len) |node| {
+            if (!g.open(@intCast(node))) continue;
+            var it = g.edgesOf(@intCast(node));
+            while (it.next()) |e| {
+                first[e.to] -= 1;
+                from[first[e.to]] = @intCast(node);
+            }
+        }
+        return .{ .first = first, .from = from };
+    }
+
+    fn of(in: Into, node: u32) []const u32 {
+        return in.from[in.first[node]..in.first[node + 1]];
+    }
+};
+
+/// What each node sees, found backwards from what is sought. That goes over the edges once for 64 things, however many
+/// tests ask. A test that has to run every time needs no walk then, and in a program that has many reasons most do.
+const Sight = struct {
+    g: *const Graph,
+    /// The distinct reasons.
+    why: []const S,
+    /// 64 of them each.
+    reasons: []const Seen,
+    /// The bits of `Does`.
+    does: Seen,
+    /// 64 of `Graph.shared` each.
+    shared: []const Seen,
+
+    fn init(a: A, g: *const Graph, team: Team, lanes: []Lane) !Sight {
+        var known: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var why: ArrayList(Thing) = .empty;
+        for (g.outside) |x| {
+            if (g.is[x.node].location) continue;
+            try why.append(a, .{ .node = x.node, .number = @intCast((try known.getOrPut(a, g.say(x.text))).index) });
+        }
+        var does: ArrayList(Thing) = .empty;
+        for (g.is, 0..) |is, node| {
+            if (is.location) continue;
+            var bits: u8 = @bitCast(is.does);
+            while (bits != 0) : (bits &= bits - 1) {
+                try does.append(a, .{ .node = @intCast(node), .number = @ctz(bits) });
+            }
+        }
+        const shared = try a.alloc(Thing, g.shared.len);
+        for (shared, g.shared, 0..) |*to, x, i| to.* = .{ .node = x.node, .number = @intCast(i) };
+        const in: Into = try .init(a, g);
+        const parts = std.math.divCeil(usize, known.count(), 64) catch unreachable;
+        const all = try a.alloc(anyerror!Seen, parts + 1 + (std.math.divCeil(usize, shared.len, 64) catch unreachable));
+        const Each = struct {
+            lanes: []Lane,
+            in: Into,
+            parts: usize,
+            why: []const Thing,
+            does: []const Thing,
+            shared: []const Thing,
+            all: []anyerror!Seen,
+        };
+        team.few(all.len, Each{
+            .lanes = lanes,
+            .in = in,
+            .parts = parts,
+            .why = why.items,
+            .does = does.items,
+            .shared = shared,
+            .all = all,
+        }, struct {
+            fn one(x: Each, lane: usize, i: usize) void {
+                const l = &x.lanes[lane];
+                const b = l.arena.allocator();
+                x.all[i] = if (i < x.parts)
+                    .find(b, l.g, x.in, x.why, i, true)
+                else if (i == x.parts)
+                    .find(b, l.g, x.in, x.does, 0, false)
+                else
+                    .find(b, l.g, x.in, x.shared, i - x.parts - 1, false);
+            }
+        }.one);
+        const seen = try a.alloc(Seen, all.len);
+        for (seen, all) |*to, x| to.* = try x;
+        return .{
+            .g = g,
+            .why = known.keys(),
+            .reasons = seen[0..parts],
+            .does = seen[parts],
+            .shared = seen[parts + 1 ..],
+        };
+    }
+
+    /// What `Lane.walk` finds, or null for a test that sees no reason to run every time. Only a walk makes its key.
+    fn describe(s: *const Sight, a: A, root: u32) !?Walked {
+        const Path = struct {
+            why: S,
+            nodes: []const u32,
+            /// By node but the first, which edge of the one before leads to it.
+            turns: []const u32,
+
+            /// In the order in which a walk finds the ends.
+            fn less(_: void, x: @This(), y: @This()) bool {
+                if (x.turns.len != y.turns.len) return x.turns.len < y.turns.len;
+                return std.mem.order(u32, x.turns, y.turns) == .lt;
+            }
+        };
+        var paths: ArrayList(Path) = .empty;
+        for (s.reasons, 0..) |*seen, i| {
+            var bits = seen.all[root];
+            while (bits != 0) : (bits &= bits - 1) {
+                const bit: u6 = @intCast(@ctz(bits));
+                var left = seen.steps(root, bit);
+                const nodes = try a.alloc(u32, left + 1);
+                const turns = try a.alloc(u32, left);
+                nodes[0] = root;
+                for (nodes[1..], nodes[0..left], turns) |*to, at, *turn| {
+                    left -= 1;
+                    var it = s.g.edgesOf(at);
+                    turn.* = 0;
+                    to.* = while (it.next()) |e| : (turn.* += 1) {
+                        if (seen.all[e.to] & @as(u64, 1) << bit != 0 and seen.steps(e.to, bit) == left) break e.to;
+                    } else unreachable;
+                }
+                try paths.append(a, .{ .why = s.why[64 * i + bit], .nodes = nodes, .turns = turns });
+            }
+        }
+        if (paths.items.len == 0) return null;
+        std.mem.sortUnstable(Path, paths.items, {}, Path.less);
+        var text: std.Io.Writer.Allocating = .init(a);
+        for (paths.items, 0..) |x, i| {
+            if (i != 0) text.writer.writeAll("\n  ") catch return error.OutOfMemory;
+            s.say(&text.writer, x.why, x.nodes) catch return error.OutOfMemory;
+        }
+        var shared: ArrayList(u32) = .empty;
+        for (s.shared, 0..) |*seen, i| {
+            var bits = seen.all[root];
+            while (bits != 0) : (bits &= bits - 1) try shared.append(a, s.g.shared[64 * i + @ctz(bits)].node);
+        }
+        return .{
+            .key = @splat(0),
+            .outside = text.written(),
+            .does = @bitCast(@as(u8, @intCast(s.does.all[root]))),
+            .shared = shared.items,
+        };
+    }
+
+    /// `why`, with the functions that lead from the test to it, the last of them first.
+    fn say(s: *const Sight, w: *std.Io.Writer, why: S, nodes: []const u32) std.Io.Writer.Error!void {
+        try w.writeAll(why);
+        var n: usize = 0;
+        var i = nodes.len - 1;
+        while (i != 0) : (i -= 1) {
+            const at = nodes[i];
+            if (at >= s.g.owners.len or s.g.owners[at] == 0) continue;
+            if (n == 12) return w.writeAll(" < ..");
+            try w.writeAll(if (n == 0) ": " else " < ");
+            try w.writeAll(s.g.say(s.g.names[s.g.owners[at]]));
+            n += 1;
+        }
+    }
+
+    const Thing = struct { node: u32, number: u32 };
+
+    /// Which of 64 things each node sees.
+    const Seen = struct {
+        all: []const u64,
+        /// By node, the last of its `news`, or `none`.
+        last: []const u32,
+        news: []const News,
+
+        /// What a node sees `round` edges away and not nearer.
+        const News = struct { things: u64, round: u32, before: u32 };
+
+        fn find(a: A, g: *const Graph, in: Into, things: []const Thing, part: usize, steps_: bool) !Seen {
+            const all = try a.alloc(u64, g.is.len);
+            @memset(all, 0);
+            const last = try a.alloc(u32, if (steps_) g.is.len else 0);
+            @memset(last, none);
+            var news: ArrayList(News) = .empty;
+            // What came to a node in this round, and what will in the next.
+            var fresh = try a.alloc(u64, g.is.len);
+            var next = try a.alloc(u64, g.is.len);
+            @memset(fresh, 0);
+            @memset(next, 0);
+            var now: ArrayList(u32) = .empty;
+            var then: ArrayList(u32) = .empty;
+            for (things) |x| {
+                if (x.number / 64 != part) continue;
+                if (fresh[x.node] == 0) try now.append(a, x.node);
+                fresh[x.node] |= @as(u64, 1) << @intCast(x.number % 64);
+            }
+            var round: u32 = 0;
+            while (now.items.len != 0) : (round += 1) {
+                for (now.items) |at| {
+                    all[at] |= fresh[at];
+                    if (!steps_) continue;
+                    try news.append(a, .{ .things = fresh[at], .round = round, .before = last[at] });
+                    last[at] = @intCast(news.items.len - 1);
+                }
+                for (now.items) |at| {
+                    const bits = fresh[at];
+                    fresh[at] = 0;
+                    for (in.of(at)) |from| {
+                        const new = bits & ~all[from];
+                        if (new == 0) continue;
+                        if (next[from] == 0) try then.append(a, from);
+                        next[from] |= new;
+                    }
+                }
+                now.clearRetainingCapacity();
+                std.mem.swap(ArrayList(u32), &now, &then);
+                std.mem.swap([]u64, &fresh, &next);
+            }
+            return .{ .all = all, .last = last, .news = news.items };
+        }
+
+        /// How many edges lead from `node` to the nearest thing with this number, which it sees.
+        fn steps(s: *const Seen, node: u32, bit: u6) u32 {
+            var at = s.news[s.last[node]];
+            while (at.things & @as(u64, 1) << bit == 0) at = s.news[at.before];
+            return at.round;
+        }
+    };
 };
 
 const Edges = struct {
@@ -401,6 +666,7 @@ const Lane = struct {
             h.add(&g.own[at]);
             if (!is.boundary) try l.follow(&h, at);
         }
+        std.mem.sortUnstable(u32, shared.items, {}, std.sort.asc(u32));
         out.shared = shared.items;
         if (reasons.count() != 0) {
             out.outside = try std.mem.join(a, "\n  ", reasons.values());
@@ -536,4 +802,96 @@ fn finish(a: A, work: A, tests: []Test, groups: []u32, through: []const S) !void
             t.key = own.end();
         }
     }
+}
+
+test "footprint what tests see is the same from one pass over the program and from a walk for each" {
+    const t = std.testing;
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    const nodes = 300;
+    var reasons: usize = 0;
+    var keys: usize = 0;
+    for (0..60) |round| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // More than 64 of each kind, so that they take more than one pass.
+        const names = try a.alloc(Text, 101);
+        var text: ArrayList(u8) = .empty;
+        for (names, 0..) |*to, i| {
+            const s = if (i == 0) "" else try fmt.allocPrint(a, "n{d}", .{i});
+            to.* = .{ .at = @intCast(text.items.len), .len = @intCast(s.len) };
+            try text.appendSlice(a, s);
+        }
+        const is = try a.alloc(Is, nodes);
+        const own = try a.alloc(Key, nodes);
+        const first = try a.alloc(u32, nodes + 1);
+        const owners = try a.alloc(u32, nodes / 2);
+        for (owners) |*o| o.* = random.uintLessThan(u32, @intCast(names.len));
+        var edges: ArrayList(u32) = .empty;
+        var outside: ArrayList(Named) = .empty;
+        var shared: ArrayList(Named) = .empty;
+        const dense_ = 1 + round % 4;
+        for (is, own, first[0..nodes], 0..) |*x, *key, *from, i| {
+            key.* = @splat(0);
+            std.mem.writeInt(u32, key[0..4], random.uintLessThan(u32, 50), .little);
+            x.* = .{};
+            const node: u32 = @intCast(i);
+            const chance = random.uintLessThan(u32, 40);
+            if (chance == 0) x.boundary = true;
+            if (chance == 1) x.location = true;
+            if (chance == 2) x.does = @bitCast(@as(u8, 1) << random.uintLessThan(u3, 7));
+            if (chance == 3) x.looks = true;
+            if (random.uintLessThan(u32, 4) == 0) {
+                x.shared = true;
+                try shared.append(a, .{ .node = node, .text = names[1 + i % 100] });
+            }
+            // The first rounds have few reasons, so that some tests see none.
+            if (!x.boundary and random.uintLessThan(usize, 2 + 2000 / (1 + round * round)) == 0) {
+                x.outside = true;
+                try outside.append(a, .{ .node = node, .text = names[1 + random.uintLessThan(u32, 100)] });
+            }
+            from.* = @intCast(edges.items.len);
+            for (0..random.uintLessThan(usize, 1 + 2 * dense_)) |_| {
+                const to = random.uintLessThan(u32, nodes);
+                if (random.boolean()) try edges.appendSlice(a, &.{ to | far, 8 }) else try edges.append(a, to);
+            }
+        }
+        first[nodes] = @intCast(edges.items.len);
+        const cases = try a.alloc(Case, 30);
+        for (cases, 0..) |*c, i| c.* = .{ .path = names[1 + i], .how = .{}, .node = @intCast(i), .ignored = 0 };
+        const g: Graph = .{
+            .own = own,
+            .is = is,
+            .first = first,
+            .edges = edges.items,
+            .owners = owners,
+            .names = names,
+            .outside = outside.items,
+            .shared = shared.items,
+            .tests = cases,
+            .roots = &.{0},
+            .flags = &.{.{}},
+            .text = text.items,
+        };
+        var lanes = [_]Lane{.{ .g = &g, .arena = .init(t.allocator) }};
+        defer lanes[0].arena.deinit();
+        const sight: Sight = try .init(a, &g, .{}, &lanes);
+        for (cases) |case| {
+            if (is[case.node].location) continue;
+            const want = try lanes[0].walk(case.node, "path", "how");
+            const got = try sight.describe(a, case.node);
+            if (want.outside == null) {
+                keys += 1;
+                try t.expectEqual(null, got);
+                continue;
+            }
+            reasons += 1;
+            try t.expectEqualStrings(want.outside.?, got.?.outside.?);
+            try t.expectEqual(want.does, got.?.does);
+            try t.expectEqualSlices(u32, want.shared, got.?.shared);
+        }
+    }
+    try t.expect(reasons > 400);
+    try t.expect(keys > 400);
 }

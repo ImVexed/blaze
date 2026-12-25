@@ -252,6 +252,7 @@ comptime {
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/effects/chosen.zig");
     _ = @import("rust/mono/effects/symbols.zig");
+    _ = @import("rust/mono/footprint/walk.zig");
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/mod.zig");
