@@ -531,8 +531,8 @@ test "x86 native IPRA keeps live values in caller-saved regs across leaf calls o
     }
 }
 
-test "x86 native IPRA propagates through forward call chains and stays conservative on recursion" {
-    // 1. Forward chain: caller -> middle -> leaf, plus a noreturn callee.
+test "x86 native IPRA stays conservative on calls that go on and on recursion" {
+    // 1. caller -> middle -> leaf, plus a noreturn callee. Only what calls nothing says what it leaves alone.
     {
         var m: ssa.Module = .{};
         defer m.deinit(a);
@@ -577,7 +577,8 @@ test "x86 native IPRA propagates through forward call chains and stays conservat
             defer ipra.deinit(a);
             var full = try x.compileFullAbi(a, &m, mode);
             defer full.deinit(a);
-            try expect(ipra.fn_frame_sizes.items[0] < full.fn_frame_sizes.items[0]);
+            try testing.expectEqualSlices(u8, full.functionBytes(0), ipra.functionBytes(0));
+            try expect(ipra.fn_frame_sizes.items[4] < full.fn_frame_sizes.items[4]);
             if (comptime live_x86) {
                 const abi: lang.CallingConvention = if (mode == .native)
                     .{ .x86_64_sysv = .{} }
