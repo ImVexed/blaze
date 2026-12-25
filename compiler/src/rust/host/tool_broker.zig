@@ -30,6 +30,7 @@ const heap = std.heap;
 const mem = std.mem;
 const posix = std.posix;
 const process = std.process;
+const json = std.json;
 
 /// The pinned toolchain. `digest` covers the program, its library and the shim.
 pub const Tools = struct {
@@ -95,11 +96,17 @@ pub const Broker = struct {
     /// compiler may then read them and the system's headers. The script itself never reads them.
     headers: bool = false,
     includes: ArrayList(S) = .empty,
-    /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
+    /// For what outlives a request. The runner's own allocator belongs to another thread.
     kept: heap.ArenaAllocator,
-    arena: heap.ArenaAllocator,
+    /// Whoever answers holds it, and lets go of it only while a tool runs.
+    lock: Io.Mutex = .init,
+    answers: Io.Group = .init,
+    /// The requests that someone answers now, by file name.
+    taken: std.StringHashMapUnmanaged(void) = .empty,
 
     const suffix = ".json";
+    /// The requests that all scripts of this program have in work.
+    var working: std.atomic.Value(usize) = .init(0);
 
     pub fn init(a: A, io: Io, o: Options) !Broker {
         const dir = try mem.concat(a, u8, &.{ o.out, ".tools" });
@@ -116,7 +123,6 @@ pub const Broker = struct {
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
             .kept = .init(heap.smp_allocator),
             .log = .init(heap.smp_allocator),
-            .arena = .init(heap.smp_allocator),
         };
     }
 
@@ -130,7 +136,7 @@ pub const Broker = struct {
         b.ask.close(b.io);
         b.answer.close(b.io);
         Dir.cwd().deleteTree(b.io, b.dir) catch |err| debug.print("{s}: {t}\n", .{ b.dir, err });
-        b.arena.deinit();
+        b.taken.deinit(heap.smp_allocator);
         b.kept.deinit();
         b.log.deinit();
     }
@@ -156,12 +162,13 @@ pub const Broker = struct {
     }
 
     fn serve(b: *Broker) void {
+        defer b.answers.await(b.io) catch {};
+        const most = std.Thread.getCpuCount() catch 1;
         while (!b.done.load(.acquire)) {
-            const found = b.next() catch |err| {
-                b.fail(err, "requests");
-                // Else the script's clock stands still until the last limit.
-                b.ask.deleteTree(b.io, ".") catch {};
-                return;
+            const found = b.next(most) catch |err| {
+                b.lock.lockUncancelable(b.io);
+                defer b.lock.unlock(b.io);
+                return b.stop(err);
             };
             // Without an answer the script waits, and its supervisor would too.
             if (!found) Io.sleep(b.io, .fromMilliseconds(1), .awake) catch return;
@@ -174,25 +181,66 @@ pub const Broker = struct {
         b.why = b.kept.allocator().dupe(u8, why[0..@min(why.len, 4096)]) catch "";
     }
 
-    fn next(b: *Broker) !bool {
-        _ = b.arena.reset(.retain_capacity);
-        const a = b.arena.allocator();
+    /// Starts an answer to every new request, and says whether there was one. A script that starts several commands at
+    /// once waits for all of them, so they also run at once.
+    fn next(b: *Broker, most: usize) !bool {
+        var found = false;
         var it = b.ask.iterate();
         while (try it.next(b.io)) |entry| {
-            if (!mem.endsWith(u8, entry.name, suffix)) continue;
-            const file = try a.dupe(u8, entry.name);
-            const name = file[0 .. file.len - suffix.len];
-            var why: S = file;
-            const status: S = if (b.answered(a, file, name, &why)) |code| code else |err| blk: {
-                b.fail(err, why);
-                break :blk "1";
-            };
-            try b.write(a, name, ".status", status);
-            // The script's clock runs again from here.
-            try b.ask.deleteFile(b.io, file);
-            return true;
+            const file = try b.take(entry.name, most) orelse continue;
+            found = true;
+            b.answers.concurrent(b.io, replyTo, .{ b, file }) catch b.replyTo(file);
         }
-        return false;
+        return found;
+    }
+
+    /// The name of a request that nobody answers yet, if this program can have one more tool.
+    fn take(b: *Broker, name: S, most: usize) !?S {
+        if (!mem.endsWith(u8, name, suffix)) return null;
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        if (b.taken.contains(name)) return null;
+        // Its answer took it away since the directory was read.
+        b.ask.access(b.io, name, .{}) catch |err| return if (err == error.FileNotFound) null else err;
+        if (working.fetchAdd(1, .monotonic) >= most) {
+            _ = working.fetchSub(1, .monotonic);
+            return null;
+        }
+        errdefer _ = working.fetchSub(1, .monotonic);
+        const file = try heap.smp_allocator.dupe(u8, name);
+        errdefer heap.smp_allocator.free(file);
+        try b.taken.put(heap.smp_allocator, file, {});
+        return file;
+    }
+
+    fn replyTo(b: *Broker, file: S) void {
+        defer _ = working.fetchSub(1, .monotonic);
+        defer heap.smp_allocator.free(file);
+        var arena = heap.ArenaAllocator.init(heap.smp_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        defer _ = b.taken.remove(file);
+        b.reply(a, file) catch |err| b.stop(err);
+    }
+
+    fn reply(b: *Broker, a: A, file: S) !void {
+        const name = file[0 .. file.len - suffix.len];
+        var why: S = file;
+        const status: S = if (b.answered(a, file, name, &why)) |code| code else |err| blk: {
+            b.fail(err, why);
+            break :blk "1";
+        };
+        try b.write(a, name, ".status", status);
+        // The script's clock runs again once no request is left.
+        try b.ask.deleteFile(b.io, file);
+    }
+
+    fn stop(b: *Broker, err: anyerror) void {
+        b.fail(err, "requests");
+        // Else the script's clock stands still until the last limit.
+        b.ask.deleteTree(b.io, ".") catch {};
     }
 
     /// The script writes every byte of a request, so nothing in it is followed or trusted.
@@ -208,7 +256,7 @@ pub const Broker = struct {
             if (try f.readPositionalAll(b.io, bytes, 0) != bytes.len) return error.InvalidToolRequest;
             break :blk bytes;
         };
-        const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch
+        const request = json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch
             return error.InvalidToolRequest;
         if (mem.eql(u8, request.program, unsupported)) {
             why.* = if (request.args.len == 1) request.args[0] else return error.InvalidToolRequest;
@@ -255,7 +303,7 @@ pub const Broker = struct {
             for (system) |dir| try words.appendSlice(a, &.{ "-idirafter", dir });
             break :ran try b.run(a, request.cwd, words.items, try mem.concat(a, S, &.{ system, b.includes.items }));
         } else try b.run(a, request.cwd, command, &.{});
-        try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, std.json.fmt(request.args, .{}), ran.stderr });
+        try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, json.fmt(request.args, .{}), ran.stderr });
         host.Runner.ended(ran.term) catch |err| {
             why.* = try fmt.allocPrint(a, "{s}: {s}", .{
                 request.program,
@@ -320,7 +368,7 @@ pub const Broker = struct {
     }
 
     fn probed(b: *Broker, a: A, name: S, r: native_tool.Request, why: *S) !S {
-        why.* = try fmt.allocPrint(a, "{f}", .{std.json.fmt(r.args, .{})});
+        why.* = try fmt.allocPrint(a, "{f}", .{json.fmt(r.args, .{})});
         const records = b.o.probes orelse return error.UnansweredCompilerProbe;
         const q: probes.Question = try .placed(a, b.host, b.target, r.args, r.files, b.o.source, b.o.out);
         var asked: probes.Asked = undefined;
@@ -381,8 +429,9 @@ pub const Broker = struct {
     /// `more`: what only this command reads.
     pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !process.RunResult {
         if (@import("builtin").os.tag == .linux) {
-            // One broker services commands serially. Keep the intermediate out of the script's output.
-            const temporary = try join(a, &.{ b.dir, "cache", "assembly.s" });
+            // Not in the script's output, and apart from those of other commands.
+            const file = try fmt.allocPrint(a, "assembly-{d}.s", .{b.commands});
+            const temporary = try join(a, &.{ b.dir, "cache", file });
             if (try native_tool.assembly(a, command, temporary)) |jobs| {
                 defer Dir.cwd().deleteFile(b.io, temporary) catch {};
                 const pre = try b.job(a, cwd, jobs.preprocess, more, null);
@@ -424,6 +473,9 @@ pub const Broker = struct {
         try args.append(a, "--");
         try args.appendSlice(a, command);
         var clean = process.Environ.Map.init(a);
+        // The other commands go on meanwhile.
+        b.lock.unlock(b.io);
+        defer b.lock.lockUncancelable(b.io);
         var result = try process.run(a, b.io, .{
             .argv = args.items,
             .environ_map = &clean,
@@ -547,6 +599,76 @@ const Fixture = struct {
         return .{ dir, result };
     }
 };
+
+test "rust.host the commands that a script starts at once run at once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    try tmp.dir.createDirPath(testing.io, "source");
+    try tmp.dir.createDirPath(testing.io, "out");
+    // Stands for the supervisor of a tool. It ends well once another one is there.
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "worker",
+        .data =
+        \\#!/bin/sh
+        \\PATH=/usr/bin:/bin
+        \\: > "$6/here-$$"
+        \\for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        \\    set -- "$6"/here-*
+        \\    [ $# -gt 1 ] && exit 0
+        \\    set -- 1 2 3 4 5 "${1%/*}"
+        \\    sleep 0.1
+        \\done
+        \\exit 1
+        \\
+        ,
+        .flags = .{ .permissions = .executable_file },
+    });
+    const source = try join(a, &.{ root, "source" });
+    var b: Broker = try .init(a, testing.io, .{
+        .worker = try join(a, &.{ root, "worker" }),
+        .tools = .{ .zig = root, .shims = root, .digest = @splat(0) },
+        .source = source,
+        .out = try join(a, &.{ root, "out" }),
+        .reads = &.{},
+        .env = &.{
+            .{ .name = "HOST", .value = "x86_64-unknown-linux-gnu" },
+            .{ .name = "TARGET", .value = "x86_64-unknown-linux-gnu" },
+        },
+        .probes = null,
+    });
+    defer b.deinit();
+    const names = [_]S{ "one", "two" };
+    for (names) |name| {
+        const request: native_tool.Request = .{
+            .program = "cc",
+            .cwd = source,
+            .args = &.{ "-c", "a.c", "-o", "../out/a.o" },
+        };
+        try b.ask.writeFile(testing.io, .{
+            .sub_path = try mem.concat(a, u8, &.{ name, ".json" }),
+            .data = try fmt.allocPrint(a, "{f}", .{json.fmt(request, .{})}),
+        });
+    }
+    try b.start();
+    for (names) |name| {
+        const file = try mem.concat(a, u8, &.{ name, ".status" });
+        const status = while (true) {
+            break b.answer.readFileAlloc(testing.io, file, a, .unlimited) catch |err| {
+                if (err != error.FileNotFound) return err;
+                try Io.sleep(testing.io, .fromMilliseconds(5), .awake);
+                continue;
+            };
+        };
+        try testing.expectEqualStrings("0", status);
+    }
+    b.finish();
+    try testing.expectEqual(null, b.failed);
+}
 
 test "rust.host a confined script compiles C, twice with the same bytes" {
     var f: Fixture = undefined;
