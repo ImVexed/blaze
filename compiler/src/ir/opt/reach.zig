@@ -22,20 +22,83 @@ pub const What = enum {
 /// `m` owns the list of its functions. All else may belong to someone else, and is replaced instead of changed.
 /// `a` is an arena.
 pub fn run(a: A, team: Team, m: *Module, what: What) !void {
-    if (!@import("../passes.zig").runs(.reach)) return;
-    const entries = m.entries orelse return;
+    const all = try stays(a, team, m, what, null) orelse return;
+    const moves = all.moves orelse return;
+    try moves.rename(a, team, m.functions.items);
+}
+
+/// The same, but the functions keep the places and the numbers that they name. Those that go still lose their bodies,
+/// unless `names` says what they name. Null if everything stays.
+pub fn stays(a: A, team: Team, m: *Module, what: What, names: ?Names) !?Stays {
+    if (!@import("../passes.zig").runs(.reach)) return null;
+    const entries = m.entries orelse return null;
     std.debug.assert(entries.len != 0);
     var temp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer temp.deinit();
     var r: Reach = try .init(temp.allocator(), m);
     r.team = team;
+    r.names = names;
     try r.walk(entries);
-    for (m.functions.items, r.functions) |*f, there| if (!there and !f.absent()) {
+    if (names == null) for (m.functions.items, r.functions) |*f, there| if (!there and !f.absent()) {
         f.* = .{ .name = f.name };
     };
-    if (what == .functions or r.fixed) return r.unlink(a);
-    try r.close(a);
+    const functions = try a.dupe(bool, r.functions);
+    if (what == .functions or r.fixed) {
+        try r.unlink(a);
+        return .{ .functions = functions, .moves = null };
+    }
+    return .{ .functions = functions, .moves = try r.close(a) };
 }
+
+pub const Stays = struct {
+    /// By function, whether something reaches it.
+    functions: []const bool,
+    /// Null if all that stays lies where it lay.
+    moves: ?Moves,
+};
+
+/// What the functions of a program name, from someone who knows it without their bodies.
+pub const Names = struct {
+    of: *anyopaque,
+    /// Calls `Walker.name` and `Walker.function` for all that function `id` names. False if that is not known.
+    tell: *const fn (of: *anyopaque, id: u32, w: *Walker) Failure!bool,
+    /// After this, it is known for these.
+    learn: *const fn (of: *anyopaque, ids: []const u32) anyerror!void,
+};
+
+/// Where everything that stays lies now, by where it lay, and the new numbers of the imports and thread-locals.
+pub const Moves = struct {
+    constants: Area,
+    globals: Area,
+    imports: []const u32,
+    threads: []const u32,
+
+    pub const What = enum { constant, global, import, thread };
+
+    pub fn of(x: *const Moves, what: Moves.What, old: u32) u32 {
+        return switch (what) {
+            .constant => moved(x.constants, old),
+            .global => moved(x.globals, old),
+            .import => x.imports[old],
+            .thread => x.threads[old],
+        };
+    }
+
+    fn moved(x: Area, at: u32) u32 {
+        const i = x.find(at).?;
+        std.debug.assert(x.there[i]);
+        return x.to[i] + (at - x.pieces[i].at);
+    }
+
+    fn rename(x: *const Moves, a: A, team: Team, functions: []ssa.Function) !void {
+        var made: ssa.jobs.Made(A.Error) = undefined;
+        try made.init(a, team);
+        defer made.deinit();
+        const all: Rename = .{ .moves = x, .functions = functions, .made = &made };
+        team.each(functions.len, &all, Rename.function);
+        try made.failures.check();
+    }
+};
 
 /// Constants or globals.
 const Area = struct {
@@ -75,6 +138,10 @@ const Area = struct {
         return .{ .global = global, .pieces = list.items[0..n], .there = there };
     }
 
+    fn dupe(x: Area, a: A) !Area {
+        return .{ .global = x.global, .pieces = try a.dupe(Piece, x.pieces), .there = try a.dupe(bool, x.there), .to = try a.dupe(u32, x.to) };
+    }
+
     fn holds(x: Area, at: u32) ?u32 {
         const i = x.find(at) orelse return null;
         return if (at < x.pieces[i].at + x.pieces[i].len) i else null;
@@ -95,15 +162,18 @@ const Area = struct {
 
 const Found = union(enum) { function: u32, constant: u32, global: u32 };
 
+pub const Failure = error{ OutOfMemory, InvalidFunctionReference, InvalidSymbol, InvalidThreadLocal };
+
 /// One worker, who marks what it reaches and keeps what it was the first to reach.
-const Walker = struct {
+pub const Walker = struct {
     r: *Reach align(128),
     found: std.ArrayList(Found) = .empty,
+    /// Functions of which `Reach.names` does not know what they name.
+    unknown: std.ArrayList(u32) = .empty,
     failure: ?Failure = null,
 
-    const Failure = error{ OutOfMemory, InvalidFunctionReference, InvalidSymbol, InvalidThreadLocal };
-
-    fn first(mark: *bool) bool {
+    /// Whether nobody was here before.
+    pub fn first(mark: *bool) bool {
         return !@atomicLoad(bool, mark, .monotonic) and !@atomicRmw(bool, mark, .Xchg, true, .monotonic);
     }
 
@@ -111,7 +181,7 @@ const Walker = struct {
         @atomicStore(bool, &w.r.fixed, true, .monotonic);
     }
 
-    fn function(w: *Walker, id: u32) Failure!void {
+    pub fn function(w: *Walker, id: u32) Failure!void {
         if (id >= w.r.functions.len) return error.InvalidFunctionReference;
         if (first(&w.r.functions[id])) try w.found.append(general, .{ .function = id });
     }
@@ -138,6 +208,15 @@ const Walker = struct {
         for (w.r.m.definitions.items) |d| if (d.sym == sym) switch (d.at) {
             .code => |c| try w.function(c.function),
             .global => |at| try w.around(true, at),
+        };
+    }
+
+    /// An instruction names it.
+    pub fn name(w: *Walker, what: Moves.What, n: u32) Failure!void {
+        return switch (what) {
+            .constant, .global => w.data(what == .global, n),
+            .import => w.import(n),
+            .thread => w.thread(n),
         };
     }
 
@@ -187,7 +266,12 @@ const Walker = struct {
     fn visit(w: *Walker, found: Found) Failure!void {
         const r = w.r;
         switch (found) {
-            .function => |id| try w.body(&r.m.functions.items[id]),
+            .function => |id| {
+                const f = &r.m.functions.items[id];
+                if (f.machine) |x| return w.machine(x);
+                const names = r.names orelse return w.body(f);
+                if (!f.absent() and !try names.tell(names.of, id, w)) try w.unknown.append(general, id);
+            },
             .global => |i| {
                 const p = r.globals.pieces[i];
                 for (r.pointersIn(p.at, p.at + p.len)) |x| try w.pointer(x);
@@ -209,15 +293,11 @@ const Walker = struct {
     }
 
     fn body(w: *Walker, f: *const ssa.Function) Failure!void {
-        if (f.machine) |x| return w.machine(x);
         const lhs = f.insts.items(.lhs);
         const aux = f.insts.items(.aux);
         for (f.insts.items(.op), 0..) |op, i| switch (op) {
             .call, .fn_ptr => try w.function(aux[i]),
-            .str_ptr, .global_addr => try w.data(op == .global_addr, lhs[i]),
-            .extern_addr => try w.import(lhs[i]),
-            .thread_addr => try w.thread(lhs[i]),
-            else => {},
+            else => if (named(op)) |what| try w.name(what, lhs[i]),
         };
     }
 
@@ -250,9 +330,21 @@ const Walker = struct {
     }
 };
 
+/// What the first operand of an instruction is a place or a number of.
+pub fn named(op: ssa.Op) ?Moves.What {
+    return switch (op) {
+        .str_ptr => .constant,
+        .global_addr => .global,
+        .extern_addr => .import,
+        .thread_addr => .thread,
+        else => null,
+    };
+}
+
 const Reach = struct {
     a: A,
     m: *Module,
+    names: ?Names = null,
     functions: []bool,
     imports: []bool,
     threads: []bool,
@@ -303,7 +395,10 @@ const Reach = struct {
     fn walk(r: *Reach, entries: []const ssa.FnId) !void {
         const walkers = try r.a.alloc(Walker, r.team.size());
         @memset(walkers, .{ .r = r });
-        defer for (walkers) |*w| w.found.deinit(general);
+        defer for (walkers) |*w| {
+            w.found.deinit(general);
+            w.unknown.deinit(general);
+        };
         try walkers[0].roots(entries);
         var work: std.ArrayList(Found) = .empty;
         // Ends, as each function and each piece comes in once.
@@ -313,7 +408,17 @@ const Reach = struct {
                 try work.appendSlice(r.a, w.found.items);
                 w.found.clearRetainingCapacity();
             }
-            if (work.items.len == 0) return;
+            if (work.items.len == 0) {
+                var unknown: std.ArrayList(u32) = .empty;
+                for (walkers) |*w| {
+                    try unknown.appendSlice(r.a, w.unknown.items);
+                    w.unknown.clearRetainingCapacity();
+                }
+                if (unknown.items.len == 0) return;
+                std.mem.sortUnstable(u32, unknown.items, {}, std.sort.asc(u32));
+                try r.names.?.learn(r.names.?.of, unknown.items);
+                for (unknown.items) |id| try work.append(r.a, .{ .function = id });
+            }
             const Round = struct {
                 walkers: []Walker,
                 work: []const Found,
@@ -387,12 +492,6 @@ const Reach = struct {
         return end;
     }
 
-    fn moved(x: Area, at: u32) u32 {
-        const i = x.find(at).?;
-        std.debug.assert(x.there[i]);
-        return x.to[i] + (at - x.pieces[i].at);
-    }
-
     fn copy(r: *Reach, a: A, x: *Area, from: []const u8) !std.ArrayListUnmanaged(u8) {
         const out = try a.alloc(u8, try r.layout(x));
         @memset(out, 0);
@@ -410,16 +509,16 @@ const Reach = struct {
         return out;
     }
 
-    fn close(r: *Reach, a: A) !void {
+    fn close(r: *Reach, a: A) !Moves {
         const m = r.m;
         const old = m.*;
         m.rodata = try r.copy(a, &r.constants, old.rodata.items);
         m.globals = try r.copy(a, &r.globals, old.globals.items);
-        const syms = try numbers(r.a, r.imports);
+        const syms = try numbers(a, r.imports);
         m.extern_syms = .empty;
         m.extern_sym_map = .empty;
         for (old.extern_syms.items, r.imports) |name, there| if (there) try m.extern_syms.append(a, name);
-        const locals = try numbers(r.a, r.threads);
+        const locals = try numbers(a, r.threads);
         var images: std.ArrayList(ssa.ThreadImage) = .empty;
         for (old.threads.offsets, old.threads.shapes, r.threads) |offset, shape, there| if (there) {
             const bytes = try r.a.alloc(u8, shape.len);
@@ -434,7 +533,7 @@ const Reach = struct {
         try m.placeThreads(a, images.items);
 
         m.vtable_entries = .empty;
-        for (old.vtable_entries.items) |s| if (r.slotStays(s)) try m.vtable_entries.append(a, .{ .rodata_offset = moved(r.constants, s.rodata_offset), .callee = s.callee });
+        for (old.vtable_entries.items) |s| if (r.slotStays(s)) try m.vtable_entries.append(a, .{ .rodata_offset = Moves.moved(r.constants, s.rodata_offset), .callee = s.callee });
         // Only the optimizer asks what is fixed, and it is done.
         m.fixed = .empty;
         m.data_pointers = .empty;
@@ -443,25 +542,25 @@ const Reach = struct {
             to.at = if (threaded(old.threads, p.at)) at: {
                 const number = local(old.threads, p.at).?;
                 break :at m.threads.at + m.threads.offsets[locals[number]] + (p.at - old.threads.at - old.threads.offsets[number]);
-            } else moved(r.globals, p.at);
+            } else Moves.moved(r.globals, p.at);
             switch (to.target) {
                 .function => {},
                 .external => |*x| x.sym = syms[x.sym],
                 inline .rodata, .global => |*at, tag| {
                     const x = if (tag == .global) r.globals else r.constants;
                     const object = if (p.object == ssa.NONE) at.* else p.object;
-                    to.object = moved(x, object);
+                    to.object = Moves.moved(x, object);
                     at.* = at.* -% object +% to.object;
                 },
             }
-            if (p.tables.len != 0) to.tables.offset = moved(r.constants, p.tables.offset);
+            if (p.tables.len != 0) to.tables.offset = Moves.moved(r.constants, p.tables.offset);
             try m.data_pointers.append(a, to);
         };
         m.definitions = .empty;
         for (old.definitions.items) |d| if (r.imports[d.sym]) {
             var to = d;
             to.sym = syms[d.sym];
-            if (d.at == .global) to.at.global = moved(r.globals, d.at.global);
+            if (d.at == .global) to.at.global = Moves.moved(r.globals, d.at.global);
             try m.definitions.append(a, to);
         };
         m.pieces = .empty;
@@ -471,40 +570,28 @@ const Reach = struct {
             try m.pieces.append(a, own);
         };
 
-        var made: ssa.jobs.Made(A.Error) = undefined;
-        try made.init(a, r.team);
-        defer made.deinit();
-        const rename: Rename = .{ .r = r, .functions = m.functions.items, .made = &made, .syms = syms, .locals = locals };
-        r.team.each(m.functions.items.len, &rename, Rename.function);
-        try made.failures.check();
+        return .{ .constants = try r.constants.dupe(a), .globals = try r.globals.dupe(a), .imports = syms, .threads = locals };
     }
 };
 
 /// Gives the functions the new places of what they name.
 const Rename = struct {
-    r: *const Reach,
+    moves: *const Moves,
     functions: []ssa.Function,
     made: *ssa.jobs.Made(A.Error),
-    syms: []const u32,
-    locals: []const u32,
 
     fn function(n: *const Rename, lane: usize, i: usize) void {
         n.instructions(n.made.allocator(lane), &n.functions[i]) catch |err| n.made.failures.put(lane, i, err);
     }
 
     fn instructions(n: *const Rename, a: A, f: *ssa.Function) A.Error!void {
-        const names = for (f.insts.items(.op)) |op| switch (op) {
-            .str_ptr, .global_addr, .extern_addr, .thread_addr => break true,
-            else => {},
+        const names = for (f.insts.items(.op)) |op| {
+            if (named(op) != null) break true;
         } else false;
         if (!names) return;
         f.insts = try f.insts.clone(a);
-        for (f.insts.items(.op), f.insts.items(.lhs)) |op, *lhs| switch (op) {
-            .str_ptr => lhs.* = Reach.moved(n.r.constants, lhs.*),
-            .global_addr => lhs.* = Reach.moved(n.r.globals, lhs.*),
-            .extern_addr => lhs.* = n.syms[lhs.*],
-            .thread_addr => lhs.* = n.locals[lhs.*],
-            else => {},
+        for (f.insts.items(.op), f.insts.items(.lhs)) |op, *lhs| if (named(op)) |what| {
+            lhs.* = n.moves.of(what, lhs.*);
         };
     }
 };
