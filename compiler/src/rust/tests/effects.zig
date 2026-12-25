@@ -39,6 +39,27 @@ test "rust.ext_effects instances and witnesses" {
     }
 }
 
+test "rust.ext_effects nobody makes the rows of a program whose limits are all trusted" {
+    for ([_]struct { []const u8, bool }{
+        .{ "", false },
+        .{ "#[blaze::nopanic(trusted = \"never fails\")] ", false },
+        .{ "#[blaze::pure(trusted = \"never fails\")] ", false },
+        .{ "#[blaze::limit(io, trusted = \"never prints\")] ", false },
+        .{ "#[blaze::nopanic] ", true },
+        .{ "#[blaze::limit(io)] ", true },
+        .{ "#[blaze::nopanic(trusted = \"never fails\")] #[blaze::limit(alloc)] ", true },
+        .{ "#[blaze::nopanic(trusted = \"never fails\")] #[blaze::nopanic] ", true },
+    }) |case| for ([_][]const u8{ "fn f()->i32 {3} ", "fn f<T>()->i32 {3} " }) |f| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}{s}: {s}\n", .{ case[0], f, out.fault orelse "" });
+        try rust.compile.single(a, try std.mem.concat(a, u8, &.{ header, case[0], f, entry, if (std.mem.find(u8, f, "<T>") == null) "{ f() }" else "{ f::<u8>() }" }), null, &out);
+        try std.testing.expectEqual(case[1], out.effects.len != 0);
+    };
+}
+
 test "rust.ext_effects all three-function graphs agree with transitive closure" {
     const row = @import("../effect.zig");
     const graph = @import("../mono/effects/graph.zig");
