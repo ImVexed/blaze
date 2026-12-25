@@ -18,6 +18,8 @@ const Reads = reads.Reads;
 const Database = @import("session.zig").Database;
 const Team = @import("../fast/team.zig").Team;
 const blocks = @import("../fast/blocks.zig");
+const Sink = @import("../fast/sink.zig").Sink;
+const Arena = @import("../fast/arena.zig");
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
 const A = std.mem.Allocator;
@@ -25,7 +27,7 @@ const List = std.ArrayList;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 6;
+const version = 7;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.
@@ -75,31 +77,60 @@ const Graph = struct {
 
     const columns = std.meta.fieldNames(Graph);
 
-    fn bytes(g: *const Graph, a: A, key: Key) A.Error![]align(16) u8 {
-        var head: Head = .{ .key = key, .counts = undefined };
-        var size: usize = @sizeOf(Head);
-        inline for (columns, &head.counts) |name, *n| {
-            n.* = @intCast(@field(g, name).len);
-            size += std.mem.sliceAsBytes(@field(g, name)).len;
-        }
-        const out = try a.alignedAlloc(u8, .@"16", size);
-        var at: usize = @sizeOf(Head);
-        inline for (columns) |name| {
-            const from = std.mem.sliceAsBytes(@field(g, name));
-            @memcpy(out[at..][0..from.len], from);
-            at += from.len;
-        }
-        @memcpy(out[0..@sizeOf(Head)], std.mem.asBytes(&head));
-        const sum = blocks.sum(.{}, out[16..]);
-        @memcpy(out[0..8], std.mem.asBytes(&sum));
+    const Parts = [columns.len][]const u8;
+    fn parts(g: *const Graph) Parts {
+        var out: Parts = undefined;
+        inline for (columns, &out) |name, *to| to.* = std.mem.sliceAsBytes(@field(g, name));
         return out;
+    }
+    fn header(g: *const Graph, key: Key, team: Team) Head {
+        var head: Head = .{ .key = key, .counts = undefined };
+        inline for (columns, &head.counts) |name, *n| n.* = @intCast(@field(g, name).len);
+        head.sum = g.sum(&head, team);
+        return head;
+    }
+    /// Of all that follows the sum in a file.
+    fn sum(g: *const Graph, head: *const Head, team: Team) u64 {
+        var sums: [columns.len + 1]u64 = undefined;
+        sums[0] = blocks.sum(.{}, std.mem.asBytes(head)[@offsetOf(Head, "key")..]);
+        for (g.parts(), sums[1..]) |part, *to| to.* = blocks.sum(team, part);
+        return blocks.sum(.{}, std.mem.sliceAsBytes(&sums));
+    }
+
+    fn bytes(g: *const Graph, a: A, key: Key, team: Team) A.Error![]align(16) u8 {
+        const all = g.parts();
+        const head = g.header(key, team);
+        var size: usize = @sizeOf(Head);
+        for (all) |part| size += part.len;
+        const out = try a.alignedAlloc(u8, .@"16", size);
+        @memcpy(out[0..@sizeOf(Head)], std.mem.asBytes(&head));
+        var at: usize = @sizeOf(Head);
+        for (all) |part| {
+            @memcpy(out[at..][0..part.len], part);
+            at += part.len;
+        }
+        return out;
+    }
+    /// Writes the same at `first` of `to`.
+    fn put(g: *const Graph, key: Key, team: Team, to: Sink, first: u64) Saved {
+        const head = g.header(key, team);
+        to.write(first, std.mem.asBytes(&head));
+        var strong = std.crypto.hash.sha2.Sha256.init(.{});
+        strong.update(std.mem.asBytes(&head));
+        var at = first + @sizeOf(Head);
+        for (g.parts()) |part| {
+            to.spread(team, at, part);
+            strong.update(&blocks.digest(team, part));
+            at += part.len;
+        }
+        return .{ .len = at - first, .id = strong.finalResult() };
     }
 
     /// Null for another key, and for a file that was not written to its end.
     fn read(from: []align(16) const u8, key: Key, team: Team) ?Graph {
         if (from.len < @sizeOf(Head)) return null;
         const head: *const Head = @ptrCast(from.ptr);
-        if (!std.mem.eql(u8, &head.key, &key) or head.sum != blocks.sum(team, from[16..])) return null;
+        if (!std.mem.eql(u8, &head.key, &key)) return null;
         var g: Graph = .{};
         var at: usize = @sizeOf(Head);
         inline for (columns, head.counts) |name, n| {
@@ -109,9 +140,11 @@ const Graph = struct {
             @field(g, name) = @as([*]const T, @ptrCast(@alignCast(from[at..].ptr)))[0..n];
             at += len;
         }
-        return if (at == from.len) g else null;
+        return if (at == from.len and head.sum == g.sum(head, team)) g else null;
     }
 };
+/// How long a graph is in its file, and what tells it from others.
+pub const Saved = struct { len: u64, id: Key };
 
 /// What two runs can compare of a program's own crates.
 pub const Known = struct {
@@ -651,7 +684,7 @@ pub const Reuse = struct {
     pub fn save(r: *Reuse, a: A, lanes: []const *const Reads, workers: []const *Database.Worker, team: Team) !?[]align(16) const u8 {
         for (lanes) |l| if (l.broken) return null;
         if (r.unchanged(lanes)) return null;
-        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        var arena: Arena = .init(r.backing);
         defer arena.deinit();
         var k: Keep = try .init(arena.allocator(), &.{r}, lanes);
         for (lanes, 0..) |l, lane| for (l.units.items) |u| {
@@ -672,15 +705,17 @@ pub const Reuse = struct {
         }
         try k.drain();
         // Who follows an edit of the checked program turns its graph once: see `Base`.
-        return try r.written(a, &k, .{ .offsets = &.{}, .readers = &.{} }, workers, team);
+        try r.digested(&k, workers, team);
+        defer r.old = .{};
+        return try k.graph().bytes(a, r.key, team);
     }
 
     /// An answer of `beside`: one that a lane made, or an old one by its number.
     pub const Beside = struct { name: u128, from: union(enum) { made: struct { lane: usize, ref: reads.Ref }, held: struct { of: usize, unit: u32 } } };
-    /// A graph of `list`, of which some are in `olds`. Clears those of `keep` that read something which went wrong or that nobody recorded: they would never hold.
-    pub fn saveBeside(r: *Reuse, a: A, olds: []const *const Reuse, list: []const Beside, keep: []bool, lanes: []const *const Reads, workers: []const *Database.Worker, team: Team) !?[]align(16) const u8 {
+    /// Writes a graph of `list`, of which some are in `olds`, at `first` of `to`. Clears those of `keep` that read something which went wrong or that nobody recorded: they would never hold.
+    pub fn saveBeside(r: *Reuse, olds: []const *const Reuse, list: []const Beside, keep: []bool, lanes: []const *const Reads, workers: []const *Database.Worker, team: Team, to: Sink, first: u64) !?Saved {
         for (lanes) |l| if (l.broken) return null;
-        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        var arena: Arena = .init(r.backing);
         defer arena.deinit();
         var k: Keep = try .init(arena.allocator(), olds, lanes);
         for (list, keep) |x, yes| if (yes) {
@@ -718,21 +753,21 @@ pub const Reuse = struct {
             k.units.shrinkRetainingCapacity(n);
             by = try .of(k.a, &k.graph());
         }
-        return try r.written(a, &k, by, workers, team);
+        try r.digested(&k, workers, team);
+        defer r.old = .{};
+        var out = k.graph();
+        out.offsets = by.offsets;
+        out.readers = by.readers;
+        return out.put(r.key, team, to, first);
     }
 
-    fn written(r: *Reuse, a: A, k: *Keep, by: Turned, workers: []const *Database.Worker, team: Team) ![]align(16) const u8 {
-        // Digests of the new answers.
+    /// Digests of the new answers.
+    fn digested(r: *Reuse, k: *Keep, workers: []const *Database.Worker, team: Team) !void {
         const walks = try k.a.alloc(Answers, workers.len);
         for (walks, workers) |*w, q| w.* = .init(q.a, r, q);
         var digesting: Digesting = .{ .r = r, .k = k, .walks = walks };
         team.each(k.fresh.items.len, &digesting, Digesting.one);
         if (digesting.failed.load(.monotonic)) return error.OutOfMemory;
-        var out = k.graph();
-        out.offsets = by.offsets;
-        out.readers = by.readers;
-        r.old = .{};
-        return try out.bytes(a, r.key);
     }
 
     /// Whether the old graph says all that a new one would.
@@ -1129,6 +1164,15 @@ const Keep = struct {
             },
         };
         if (k.edges.items.len > std.math.maxInt(u29)) return error.OutOfMemory;
+        // Only the graph is wanted from here on.
+        k.known.clearAndFree(k.a);
+        for ([_][]const []u32{ k.lane_node, k.lane_bucket, &.{ k.name_at, k.fact_at, k.step_at } }) |lists| for (lists) |list| k.a.free(list);
+        for (k.olds) |old| {
+            k.a.free(old.node);
+            k.a.free(old.bucket);
+        }
+        k.lane_node, k.lane_bucket, k.olds = .{ &.{}, &.{}, &.{} };
+        k.name_at, k.fact_at, k.step_at = .{ &.{}, &.{}, &.{} };
     }
 };
 

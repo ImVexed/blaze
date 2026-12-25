@@ -20,6 +20,7 @@ const defs = @import("names/defs.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
 const Team = @import("../fast/team.zig").Team;
+const Sink = @import("../fast/sink.zig").Sink;
 const Timer = @import("../accel/platform.zig").Timer;
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
@@ -273,7 +274,6 @@ pub const Kept = struct {
         for (sides) |*s| s.worker.faults.clearRetainingCapacity();
         return k;
     }
-    const zeros: [16]u8 = @splat(0);
     const start = std.mem.alignForward(usize, @sizeOf(Head), 16);
     /// So many instances cost less to make again than to look at both files' sizes.
     const few = 64;
@@ -587,35 +587,37 @@ pub const Kept = struct {
         return if (n == 1 and made == k.lost and names == k.losing and (k.program == null or k.proof != null)) null else n;
     }
 
-    /// `file`, whose `id` this is, is to have `parts`. If it is the first, the second has nothing that it lacks, and `rows`
-    /// says by `used` where each instance is in it, or `no_row`.
-    pub const Left = struct { file: u1, id: reuse.Key, parts: []const S, rows: ?[]const u32 };
-    /// Null where the files are as good as new ones. After `finish`. `out` has the parts, so that the caller can free them
-    /// once they are written. Many threads use both.
-    pub fn save(k: *Kept, a: A, out: A) !?Left {
+    /// The `id` of `file`. If it is the first, the second has nothing that it lacks, and `rows` says by `used` where each
+    /// instance is in it, or `no_row`.
+    pub const Left = struct { file: u1, id: reuse.Key, rows: ?[]const u32 };
+    /// What this build took and made.
+    pub fn tell(k: *const Kept) void {
+        if (!@import("../accel/platform.zig").timing()) return;
         var made: usize = 0;
         var shared: usize = 0;
         for (k.used.items) |x| if (x.from == .made) {
             made += 1;
             shared += @intFromBool(x.from.made.lane < k.checked.len);
         };
-        if (@import("../accel/platform.zig").timing()) std.debug.print("instances {d} made {d} shared {d} lost {d}, {s}{s}\n", .{
+        std.debug.print("instances {d} made {d} shared {d} lost {d}, {s}{s}\n", .{
             if (k.followed) |x| members(x) + k.used.items.len else k.used.items.len, made - shared, shared, k.lost, if (k.followed == null) "walked: " else "followed", if (k.followed == null) k.walked else "",
         });
-        const n = k.choice() orelse return null;
+    }
+    /// Writes file `n`, which `choice` gave after `finish`, into `to`. Null for one that nobody may use. Many threads use `a`.
+    pub fn save(k: *Kept, a: A, n: u1, to: Sink) !?Left {
         // Who follows the last program makes few.
         std.debug.assert(n == 1 or k.followed == null);
         k.proof = null;
         var arena: std.heap.ArenaAllocator = .init(k.backing);
         defer arena.deinit();
-        return try k.leave(a, out, arena.allocator(), n);
+        return try k.leave(a, arena.allocator(), n, to);
     }
 
     /// The first file with all instances of this program, or the second with those that the first lacks.
-    fn leave(k: *Kept, a: A, out: A, scratch: A, n: u1) !?Left {
+    fn leave(k: *Kept, a: A, scratch: A, n: u1, to: Sink) !?Left {
         const lanes = k.lanes.?;
         var chosen: std.ArrayList(*const Used) = .empty;
-        const used = try out.alloc(u8, if (n == 1) setSize(k.counts[0]) else 0);
+        const used = try scratch.alloc(u8, if (n == 1) setSize(k.counts[0]) else 0);
         if (k.followed) |x| @memcpy(used, x) else @memset(used, 0);
         for (k.used.items) |*x| if (n == 1 and x.from == .held and x.from.held.file == 0) {
             const at = x.from.held.row;
@@ -626,9 +628,9 @@ pub const Kept = struct {
         const keep = try scratch.alloc(bool, count + @intFromBool(program));
         const list = try scratch.alloc(reuse.Reuse.Beside, keep.len);
         var timer = Timer.start();
-        var rows: Rows = try .init(k, scratch, out, chosen.items, keep[0..count]);
+        var rows: Rows = try .init(k, scratch, chosen.items, keep[0..count]);
         timer.lap("save names");
-        for (chosen.items, list[0..count]) |x, *to| to.* = .{ .name = x.name, .from = switch (x.from) {
+        for (chosen.items, list[0..count]) |x, *is| is.* = .{ .name = x.name, .from = switch (x.from) {
             .held => |at| .{ .held = .{ .of = if (n == 1) 0 else at.file, .unit = at.row } },
             .made => |m| .{ .made = .{ .lane = m.lane, .ref = m.ref } },
         } };
@@ -640,18 +642,27 @@ pub const Kept = struct {
         var since = k.since orelse try k.reuse.with(&.{}, k.workers, k.team);
         const olds: []const *const reuse.Reuse = if (n == 1) &.{&since} else &.{ &k.reuse, &since };
         const r = if (n == 1) &since else &k.reuse;
-        const graph = try r.saveBeside(out, olds, list, keep, lanes, k.workers, k.team) orelse return null;
+        const graph = try r.saveBeside(olds, list, keep, lanes, k.workers, k.team, to, start) orelse return null;
         timer.lap("save graph");
         // A row goes by the number of its unit.
         const placed = try a.alloc(u32, count);
-        var to: u32 = 0;
+        var there: u32 = 0;
         for (keep[0..count], placed) |yes, *at| {
-            at.* = if (yes) to else last.no_row;
-            to += @intFromBool(yes);
+            at.* = if (yes) there else last.no_row;
+            there += @intFromBool(yes);
         }
-        const bodies = try rows.write(placed);
+        const used_at = std.mem.alignForward(u64, start + graph.len, 16);
+        to.write(used_at, used);
         const w = &rows.all;
+        // The row after those of the instances is that of the names.
+        const tables_at = std.mem.alignForward(u64, used_at + used.len, 16);
+        const bodies_at = tables_at + try w.room(there + 1);
+        try rows.write(placed, to, bodies_at);
         try w.row(0, .names, &.{ std.mem.sliceAsBytes(w.own_names.items), std.mem.sliceAsBytes(w.own_positions.items) });
+        to.write(bodies_at + w.apart, w.bodies.items);
+        const tables = try w.start(k.reuse.key, try k.crates(), k.team);
+        std.debug.assert(tables.len == bodies_at - tables_at);
+        to.write(tables_at, tables);
         timer.lap("save rows");
         var head: Head = .{ .graph = graph.len, .used = used.len, .lost = 0, .program = @intFromBool(program and keep[count]), .beside = if (n == 1) k.id else @splat(0), .numbers = k.numbers };
         for (keep[0..count], list[0..count]) |yes, x| if (!yes) {
@@ -659,20 +670,11 @@ pub const Kept = struct {
             head.losing +%= x.name;
         };
         var h = std.crypto.hash.sha2.Sha256.init(.{});
-        for ([_]S{ &head.beside, used, graph }) |part| h.update(part);
+        for ([_]S{ &head.beside, used, &graph.id }) |part| h.update(part);
         h.final(&head.id);
         if (head.program == 1 and head.lost == 0) k.proof = head.id;
-        const front = try out.alloc(u8, start);
-        @memset(front, 0);
-        @memcpy(front[0..@sizeOf(Head)], std.mem.asBytes(&head));
-        const tables = try out.dupe(u8, try w.start(k.reuse.key, try k.crates(), k.team));
-        const names = try out.dupe(u8, w.bodies.items);
-        timer.lap("save sums");
-        const before = [_]S{ front, graph, zeros[0..pad(graph.len)], used, zeros[0..pad(used.len)], tables };
-        return .{ .file = n, .id = head.id, .parts = try std.mem.concat(out, S, &.{ &before, bodies, &.{names} }), .rows = if (n == 0) placed else null };
-    }
-    fn pad(len: usize) usize {
-        return std.mem.alignForward(usize, len, 16) - len;
+        to.write(0, std.mem.asBytes(&head));
+        return .{ .file = n, .id = head.id, .rows = if (n == 0) placed else null };
     }
 
     pub fn close(k: *Kept) void {

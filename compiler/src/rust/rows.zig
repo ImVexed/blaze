@@ -12,6 +12,7 @@ const Used = Kept.Used;
 const Wanted = kept.Wanted;
 const Written = kept.Written;
 const A = std.mem.Allocator;
+const Sink = @import("../fast/sink.zig").Sink;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = portable.Writer.Bytes;
 const Error = portable.Writer.Error;
@@ -29,45 +30,54 @@ pub const Rows = struct {
     /// Has a number for all that the instances name.
     all: portable.Writer,
     parts: []Part,
-    /// The caller frees it after the file is written.
-    out: A,
+    /// The parts that are written now start with this one.
+    now: usize = 0,
+    to: Sink = undefined,
+    /// Where the bodies start in the file.
+    base: u64 = 0,
     failed: std.atomic.Value(u16) = .init(0),
 
     const Part = struct {
-        /// Of what its instances name.
+        /// First of what its instances name, then of what is written.
         arena: Arena,
         w: portable.Writer = undefined,
         rows: []const portable.Row = &.{},
         bodies: []const u8 = &.{},
-        /// Of its rows, among all.
+        /// Of its rows, among all, and of its bodies.
         first: usize = 0,
+        at: u64 = 0,
     };
 
-    /// `a` and `out` can be used by many threads.
-    pub fn init(k: *Kept, a: A, out: A, list: []const *const Used, keep: []bool) !Rows {
+    /// `a` can be used by many threads.
+    pub fn init(k: *Kept, a: A, list: []const *const Used, keep: []bool) !Rows {
         const parts = try a.alloc(Part, std.math.divCeil(usize, list.len, k.at_once) catch unreachable);
         for (parts) |*p| p.* = .{ .arena = .init(k.backing) };
-        var r: Rows = .{ .k = k, .list = list, .keep = keep, .all = k.writer(a), .parts = parts, .out = out };
-        defer for (parts) |*p| p.arena.deinit();
+        var r: Rows = .{ .k = k, .list = list, .keep = keep, .all = k.writer(a), .parts = parts };
+        defer for (parts) |*p| {
+            _ = p.arena.reset(.free_all);
+        };
         k.team.few(parts.len, &r, find);
         try r.sound();
         for (parts) |*p| try r.all.take(&p.w);
         return r;
     }
 
-    /// The bodies of those that `places` names, in parts. Their rows are in `all`.
-    pub fn write(r: *Rows, places: []const u32) ![]const []const u8 {
-        r.places = places;
-        r.k.team.few(r.parts.len, r, put);
-        try r.sound();
-        const bodies = try r.all.a.alloc([]const u8, r.parts.len);
-        for (r.parts, bodies) |*p, *to| {
-            p.first = r.all.rows.items.len;
-            try r.all.join(p.rows, p.bodies.len);
-            to.* = p.bodies;
+    /// Writes the bodies of those that `places` names from `base` on. Their rows are in `all`. Only the parts that threads
+    /// work on are in memory.
+    pub fn write(r: *Rows, places: []const u32, to: Sink, base: u64) !void {
+        r.places, r.to, r.base = .{ places, to, base };
+        defer for (r.parts) |*p| p.arena.deinit();
+        while (r.now < r.parts.len) {
+            const some = r.parts[r.now..][0..@min(2 * r.k.team.size(), r.parts.len - r.now)];
+            r.k.team.few(some.len, r, put);
+            try r.sound();
+            for (some) |*p| {
+                p.first, p.at = .{ r.all.rows.items.len, r.all.apart };
+                try r.all.join(p.rows, p.bodies.len);
+            }
+            r.k.team.few(some.len, r, settle);
+            r.now += some.len;
         }
-        r.k.team.few(r.parts.len, r, settle);
-        return bodies;
     }
 
     fn sound(r: *const Rows) Error!void {
@@ -105,12 +115,11 @@ pub const Rows = struct {
     }
 
     fn put(r: *Rows, _: usize, i: usize) void {
-        r.putPart(i) catch |err| r.failed.store(@intFromError(err), .monotonic);
+        r.putPart(r.now + i) catch |err| r.failed.store(@intFromError(err), .monotonic);
     }
     fn putPart(r: *Rows, i: usize) Error!void {
-        var arena: Arena = .init(r.k.backing);
-        defer arena.deinit();
-        var w = r.k.writer(arena.allocator());
+        const p = &r.parts[i];
+        var w = r.k.writer(p.arena.allocator());
         w.given = &r.all;
         var scratch: Arena = .init(r.k.backing);
         defer scratch.deinit();
@@ -131,13 +140,15 @@ pub const Rows = struct {
             try w.row(to, .instance, &.{ body, b.bytes.items });
         };
         try w.alignTo(columns.alignment);
-        r.parts[i].rows = try r.all.a.dupe(portable.Row, w.rows.items);
-        r.parts[i].bodies = try r.out.dupe(u8, w.bodies.items);
+        p.rows, p.bodies = .{ w.rows.items, w.bodies.items };
     }
 
     fn settle(r: *Rows, _: usize, i: usize) void {
-        const p = &r.parts[i];
+        const p = &r.parts[r.now + i];
         portable.Writer.settle(r.all.rows.items[p.first..][0..p.rows.len], p.bodies);
+        r.to.write(r.base + p.at, p.bodies);
+        p.rows, p.bodies = .{ &.{}, &.{} };
+        _ = p.arena.reset(.free_all);
     }
 };
 

@@ -270,6 +270,13 @@ pub const Writer = struct {
         return all;
     }
 
+    /// How long `start` is once there are `rows` rows, which name nothing new.
+    pub fn room(w: *const Writer, rows: usize) error{GapBodySize}!usize {
+        var text: usize = 0;
+        for (w.symbols.items) |x| text += w.text.get(x).len;
+        const head: Header = .{ .key = undefined, .above = undefined, .crates = @intCast(w.crates.items.len), .symbols = @intCast(w.symbols.items.len), .terms = @intCast(w.term_ends.items.len), .rows = @intCast(rows), .text = std.math.cast(u32, text) orelse return error.GapBodySize, .term_bytes = @intCast(w.term_bytes.items.len), .bodies = 0 };
+        return head.plan()[6];
+    }
     /// What comes before the bodies.
     pub fn start(w: *Writer, key: Key, keys: []const Key, team: Team) ![]align(8) const u8 {
         std.mem.sortUnstable(Row, w.rows.items, {}, Row.before);
