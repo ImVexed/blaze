@@ -14,6 +14,8 @@ const Term = ty.Term;
 const Arg = ty.Arg;
 const Kind = ty.Kind;
 const A = std.mem.Allocator;
+const blocks = @import("../../fast/blocks.zig");
+const Team = @import("../../fast/team.zig").Team;
 pub const Sum = std.hash.Wyhash;
 
 fn numbered(comptime T: type) bool {
@@ -234,7 +236,7 @@ pub const Writer = struct {
         const parts = [_][]const u8{ std.mem.sliceAsBytes(crates), std.mem.sliceAsBytes(ends), text.items, std.mem.sliceAsBytes(w.term_ends.items), w.term_bytes.items, std.mem.sliceAsBytes(w.rows.items), w.bodies.items };
         for (parts, at) |x, start| @memcpy(all[start..][0..x.len], x);
         @memcpy(all[0..@sizeOf(Header)], std.mem.asBytes(&head));
-        head.sum = Sum.hash(0, all[8..at[6]]);
+        head.sum = blocks.sum(.{}, all[8..at[6]]);
         @memcpy(all[0..8], std.mem.asBytes(&head.sum));
         return all;
     }
@@ -290,12 +292,12 @@ pub const Record = struct {
     };
 
     /// `of` finds the crate with a key in the program. `bytes` outlives the record.
-    pub fn open(a: A, bytes: []align(8) const u8, key: Key, ts: ty.Types, text: *Symbols, of: *const std.AutoHashMapUnmanaged(Key, u11)) (Error || error{ OtherRecord, MissingCrate })!*Record {
+    pub fn open(a: A, bytes: []align(8) const u8, key: Key, ts: ty.Types, text: *Symbols, of: *const std.AutoHashMapUnmanaged(Key, u11), team: Team) (Error || error{ OtherRecord, MissingCrate })!*Record {
         if (bytes.len < @sizeOf(Header)) return error.TornRecord;
         const head: *const Header = @ptrCast(bytes.ptr);
         if (head.magic != magic) return error.TornRecord;
         const at = head.plan();
-        if (at[6] > bytes.len or bytes.len - at[6] != head.bodies or head.sum != Sum.hash(0, bytes[8..at[6]])) return error.TornRecord;
+        if (at[6] > bytes.len or bytes.len - at[6] != head.bodies or head.sum != blocks.sum(team, bytes[8..at[6]])) return error.TornRecord;
         if (!std.mem.eql(u8, &head.key, &key)) return error.OtherRecord;
         const crates = try a.alloc(u11, head.crates);
         for (crates, 0..) |*to, i| {

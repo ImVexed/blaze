@@ -4,6 +4,7 @@
 //! old one or the new one, whoever dies. A file that is lost, damaged or of another key costs the check of its bodies.
 const std = @import("std");
 const session = @import("../rust/session.zig");
+const blocks = @import("../fast/blocks.zig");
 const portable = @import("../rust/types/portable.zig");
 const checked = @import("../rust/body/stored.zig");
 const contracts = @import("../rust/flow/contracts.zig");
@@ -242,7 +243,7 @@ pub const Bodies = struct {
             error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileBusy, error.FileNotFound => {},
             else => return err,
         };
-        const record = try portable.Record.open(a, @alignCast(m.memory), key, b.db.types, b.db.symbols, b.numbers);
+        const record = try portable.Record.open(a, @alignCast(m.memory), key, b.db.types, b.db.symbols, b.numbers, .{});
         b.maps[place(i, part)] = m;
         return record;
     }
@@ -764,7 +765,7 @@ test "rust.portable a file on disk gives the bodies back, and a flipped byte cos
             bytes[if (n % 2 == 0) 0 else x.front] ^= 0x10;
             x.sum = portable.Sum.hash(x.at, bytes);
         };
-        head.sum = portable.Sum.hash(0, strange[8..at[6]]);
+        head.sum = blocks.sum(.{}, strange[8..at[6]]);
         try dir.writeFile(t.io, .{ .sub_path = path, .data = strange });
         const got = try once(a, home, filler);
         try t.expectEqualSlices(u8, first.bytes, got.bytes);
@@ -1045,7 +1046,7 @@ test "rust.portable a compiler with other later stages asks them again, and refu
             const bytes = try made.dir.readFileAllocOptions(t.io, &path, a, .unlimited, .@"8", null);
             const head: *portable.Header = @ptrCast(bytes.ptr);
             head.above = @splat(7);
-            head.sum = portable.Sum.hash(0, bytes[8..head.plan()[6]]);
+            head.sum = blocks.sum(.{}, bytes[8..head.plan()[6]]);
             try made.dir.writeFile(t.io, .{ .sub_path = &path, .data = bytes });
         }
         // The second time nothing is asked.

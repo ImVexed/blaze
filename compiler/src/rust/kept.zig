@@ -286,7 +286,7 @@ pub const Kept = struct {
         k.lost = part.head.lost;
         var numbers: std.AutoHashMapUnmanaged(portable.Key, u11) = .empty;
         for (try k.crates(), 0..) |x, i| try numbers.put(k.a, x, @intCast(i));
-        const file = portable.Record.open(k.a, part.rows, r.key, k.db.types, k.db.symbols, &numbers) catch |err| switch (err) {
+        const file = portable.Record.open(k.a, part.rows, r.key, k.db.types, k.db.symbols, &numbers, k.team) catch |err| switch (err) {
             error.OutOfMemory, error.GapTermSpace => |e| return e,
             // A file that cannot be read has nothing.
             error.TornRecord, error.OutOfStep, error.OtherRecord, error.MissingCrate => return,

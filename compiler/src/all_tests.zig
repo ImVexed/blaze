@@ -58,6 +58,7 @@ comptime {
     _ = @import("deploy/wire.zig");
     _ = @import("fast/arena.zig");
     _ = @import("fast/bitset.zig");
+    _ = @import("fast/blocks.zig");
     _ = @import("fast/budget.zig");
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
