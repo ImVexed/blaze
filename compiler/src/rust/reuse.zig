@@ -343,6 +343,9 @@ pub const Reuse = struct {
                 h.update(name);
             }
             h.update(std.mem.asBytes(&@as(u128, 0)));
+            // They name a crate in the identities of its types.
+            h.update(std.mem.asBytes(&c.options.deps.len));
+            for (c.options.deps) |dep| h.update(std.mem.asBytes(&@as(u32, @backingInt(dep.crate.options.id))));
             for (c.foreign.items) |other| h.update(std.mem.asBytes(&if (other) |x| @as(u32, @backingInt(x.options.id)) else @as(u32, std.math.maxInt(u32))));
             // What a wrong name hides can be missing anywhere.
             for (c.faults()) |f| {

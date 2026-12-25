@@ -423,9 +423,9 @@ const Pages = struct {
 
 pub const Queue = struct {
     const keeps: reads.Keeps = .{
-        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "validity" },
+        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "type_names", "validity" },
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
-        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
+        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "unwinding" },
         // `known` decodes what is in `called`.
         .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "nested", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
@@ -645,8 +645,6 @@ pub const Queue = struct {
 
     pub fn typeId(self: *Queue, original: T) !u128 {
         const t = try fold.eraseFree(self.ts, original);
-        // The digest includes names and the order of impls, which nothing records.
-        if (self.q.reads) |r| r.touch(.faulty);
         const id = try types.digest.of(self.scratch, self.a, self.ts, self.q, &self.type_names, t);
         const entry = try self.type_ids.getOrPut(self.a, id);
         if (entry.found_existing and entry.value_ptr.* != t) return error.GapCrateIdentity;
