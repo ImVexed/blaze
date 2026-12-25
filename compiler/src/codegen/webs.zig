@@ -57,6 +57,10 @@ pub const Webs = struct {
     }
 };
 
+fn isWord(ty: ssa.IrType) bool {
+    return ty == .u64 or ty == .ptr;
+}
+
 /// Adds to `wishes` the moves that stay. A value that is `alone` is made anew where it is read or lost, so it joins
 /// nobody. `given` is empty or says for each value which web it belongs to, and two of different ones stay apart.
 pub fn build(
@@ -69,6 +73,7 @@ pub fn build(
     wishes: *std.ArrayListUnmanaged(Wish),
 ) !Webs {
     const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
     const webs: Webs = .{ .of = try a.alloc(u32, ops.len), .web = try a.alloc(Web, ops.len) };
     var moves: std.ArrayListUnmanaged(Wish) = .empty;
     for (ops, 0..) |op, i| {
@@ -89,9 +94,11 @@ pub fn build(
                     .other_at = inc.block,
                 });
             },
-            .copy => {
+            .copy, .reinterpret => {
                 const from = f.insts.items(.lhs)[i];
                 if (from >= ops.len or alone[from] or alive.of(from).len == 0) continue;
+                // An address is the number that it is.
+                if (op == .reinterpret and !(isWord(tys[i]) and isWord(tys[from]))) continue;
                 try moves.append(a, .{
                     .value = v,
                     .other = from,
@@ -165,5 +172,29 @@ test "a loop's counter is one web with its next value, unless the old one is rea
         const phi: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .phi).?);
         const step: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .sub).?);
         try t.expectEqual(!later, webs.find(phi) == webs.find(step));
+    }
+}
+
+test "an address and its number are one web, and a float and its bits are two" {
+    const t = std.testing;
+    for ([_]ssa.IrType{ .ptr, .f64 }) |ty| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "number", &.{ty}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const n = try b.reinterpret(try b.param(0), .u64);
+        try b.ret(try b.add(n, n));
+        const f = try b.finish();
+        const from: u32 = @intCast(std.mem.findScalar(ssa.Op, f.insts.items(.op), .param).?);
+        const number: u32 = @intCast(std.mem.findScalar(ssa.Op, f.insts.items(.op), .reinterpret).?);
+        const alive = try Alive.init(a, &f);
+        const often = try a.alloc(u32, f.blocks.items.len);
+        @memset(often, 1);
+        const alone = try a.alloc(bool, f.insts.len);
+        @memset(alone, false);
+        var wishes: std.ArrayListUnmanaged(Wish) = .empty;
+        const webs = try build(a, &f, &alive, often, alone, &.{}, &wishes);
+        try t.expectEqual(ty == .ptr, webs.find(from) == webs.find(number));
     }
 }
