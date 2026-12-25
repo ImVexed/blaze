@@ -16,7 +16,17 @@ const Io = std.Io;
 
 pub const Goal = enum { build, speed, size };
 
+/// Where the front end has bodies from.
+pub const Origin = struct {
+    /// Names a file of bodies. What a row of it says never changes.
+    file: Key,
+    /// By function, the row with the same instructions, parameters and result, or the largest number.
+    rows: []const u32,
+};
+
 pub const Options = struct {
+    /// Null if the front end made all.
+    origin: ?Origin = null,
     files: if (builtin.is_test) ?*Files else void = if (builtin.is_test) null else {},
     goal: Goal = .build,
     name: S,
@@ -55,7 +65,7 @@ pub const Files = struct {
 const Row = struct { bytes: S, base: bool };
 
 // Slot names and test storage choose where bytes live. Only code and encoding inputs travel.
-fn namespace(options: Options, target: S, cpu: @import("../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
+pub fn namespace(options: Options, target: S, cpu: @import("../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
     var h = Hash.init(.{});
     h.update("blaze.pack.v2");
     h.update(&@import("sources").native);
@@ -71,6 +81,11 @@ test "native pack domain ignores output paths and topology but distinguishes ins
     const c = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{ .crc32 = true }, false, null);
     try std.testing.expectEqualSlices(u8, &a, &b);
     try std.testing.expect(!std.mem.eql(u8, &a, &c));
+}
+
+/// The part of a path that stands for a name.
+pub fn bucket(name: S) u8 {
+    return @truncate(std.hash.Wyhash.hash(0, name));
 }
 
 pub const Store = struct {
@@ -89,8 +104,7 @@ pub const Store = struct {
 
     pub fn openPack(a: A, io: Io, home: S, options: Options, target: []const u8, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
         const domain = namespace(options, target, cpu, m.personality != null, round);
-        const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
-        const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, slot, @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
+        const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, bucket(options.name), @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, bucket(options.name) });
         var s: Store = .{ .a = a, .io = io, .options = options, .domain = domain, .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len), .found = try a.alloc(bool, m.functions.items.len) };
         @memset(s.keys, null);
         @memset(s.found, false);

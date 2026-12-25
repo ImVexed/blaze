@@ -35,6 +35,12 @@ fn nativeResult(f: *const ssa.Function) ?Inst {
     return linearResult(f, f.ret_type);
 }
 
+/// Whether `inlineSingle` could put this body in place of a call. That depends on nothing but the function, so one that
+/// says no before and after it changes leaves its callers as they are.
+pub fn offers(f: *const ssa.Function) bool {
+    return nativeResult(f) != null;
+}
+
 fn linearResult(f: *const ssa.Function, result_type: ssa.IrType) ?Inst {
     const blocks = f.blocks.items;
     if (blocks.len == 0) return null;

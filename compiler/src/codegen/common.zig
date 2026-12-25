@@ -102,6 +102,11 @@ pub const Callees = struct {
     pub fn read(c: *Callees, a: Allocator, f: *const Function) Allocator.Error!void {
         c.list.clearRetainingCapacity();
         c.places.clearRetainingCapacity();
+        try c.more(a, f);
+    }
+
+    /// Those of `f` behind what is here.
+    pub fn more(c: *Callees, a: Allocator, f: *const Function) Allocator.Error!void {
         for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) try c.add(a, id);
     }
 

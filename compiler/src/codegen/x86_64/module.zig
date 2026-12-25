@@ -8,8 +8,12 @@ const tables = @import("../unwind_tables.zig");
 const work_pool = @import("../../fast/work_pool.zig");
 const Team = @import("../../fast/team.zig").Team;
 const Bodies = @import("../bodies.zig").Bodies;
+const Moves = @import("../../ir/opt.zig").reached.Moves;
+const program = @import("program.zig");
+const Program = program.Program;
 const x86 = @import("../x86_64.zig");
 const CodegenMode = x86.CodegenMode;
+pub const Mode = CodegenMode;
 const CodegenError = x86.CodegenError;
 
 pub const CompiledModule = struct {
@@ -108,6 +112,12 @@ pub const FunctionCode = struct {
         }
     };
 
+    pub fn deinit(r: *FunctionCode, a: Allocator) void {
+        r.bytes.deinit(a);
+        r.refs.deinit(a);
+        r.landings.deinit(a);
+    }
+
     pub fn place(r: *FunctionCode, callees: common.Callees) void {
         for (r.refs.items) |*ref| if (ref.* == .call) ref.call.settle(callees);
     }
@@ -121,7 +131,7 @@ pub const FunctionCode = struct {
     }
 };
 
-const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode, ?*@import("../../ir/explain.zig").Trace) CodegenError!u32;
+pub const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode, ?*@import("../../ir/explain.zig").Trace) CodegenError!u32;
 
 /// Makes the code of each group of functions once.
 const Batch = struct {
@@ -156,29 +166,39 @@ const Batch = struct {
     }
     fn emit(self: *const Batch, group: usize, result: *FunctionCode) CodegenError!void {
         const f = self.function(group);
+        if (self.store) |store| {
+            var callees: common.Callees = .{};
+            defer callees.deinit(general);
+            try callees.read(general, f);
+            if (try store.take(self.backing, group, f, callees, null, result)) return;
+        }
+        return lowerInto(self.backing, self.module, f, self.mode, self.lower, result, @import("../../ir/explain.zig").Trace.get(self.module, self.bodies.first[group]));
+    }
+};
+
+/// Makes the code of one function of `m`. `a` can be used by many threads if they do this at once.
+pub fn lowerInto(a: Allocator, m: *const ssa.Module, f: *const ssa.Function, mode: CodegenMode, lower: CompileFn, result: *FunctionCode, trace: ?*@import("../../ir/explain.zig").Trace) CodegenError!void {
+    result.frame = try lower(a, f, mode, result, trace);
+    // Compiled C has no instructions here, and names its callees by their numbers.
+    if (f.machine == null) {
         var callees: common.Callees = .{};
         defer callees.deinit(general);
         try callees.read(general, f);
-        if (self.store) |store| if (try store.take(self.backing, group, f, callees, null, result)) return;
-        result.frame = try self.lower(self.backing, f, self.mode, result, @import("../../ir/explain.zig").Trace.get(self.module, self.bodies.first[group]));
-        // Compiled C has no instructions here, and names its callees by their numbers.
-        if (f.machine == null) result.place(callees);
-        // Windows raises structured exceptions, for which nothing writes tables yet.
-        if (result.landings.items.len != 0 and (self.module.personality == null or self.mode != .native)) return error.NoUnwindTables;
+        result.place(callees);
     }
-};
+    // Windows raises structured exceptions, for which nothing writes tables yet.
+    if (result.landings.items.len != 0 and (m.personality == null or mode != .native)) return error.NoUnwindTables;
+}
 
 /// Puts the code of the functions into the image. Each part is some neighbours, and what it finds goes behind that of the
 /// part before it, so the order of the workers does not matter.
 const Placement = struct {
-    module: *const ssa.Module,
-    bodies: Bodies,
-    results: []const FunctionCode,
+    program: *const Program,
+    /// Null if the module's data lies where the code says.
+    moves: ?*const Moves,
     image: *CompiledModule,
     parts: []Part,
-    lanes: []Lane,
 
-    const Lane = struct { callees: common.Callees align(128) = .{} };
     const together = 2048;
     const Part = struct {
         globals: std.ArrayList(common.GlobalPatch) = .empty,
@@ -187,13 +207,10 @@ const Placement = struct {
         failure: ?CodegenError = null,
     };
 
-    fn init(a: Allocator, team: Team, batch: Batch, image: *CompiledModule) Allocator.Error!Placement {
-        const parts = try a.alloc(Part, std.math.divCeil(usize, batch.module.functions.items.len, together) catch unreachable);
-        errdefer a.free(parts);
+    fn init(a: Allocator, p: *const Program, moves: ?*const Moves, image: *CompiledModule) Allocator.Error!Placement {
+        const parts = try a.alloc(Part, std.math.divCeil(usize, p.group.len, together) catch unreachable);
         @memset(parts, .{});
-        const lanes = try a.alloc(Lane, team.size());
-        @memset(lanes, .{});
-        return .{ .module = batch.module, .bodies = batch.bodies, .results = batch.results, .image = image, .parts = parts, .lanes = lanes };
+        return .{ .program = p, .moves = moves, .image = image, .parts = parts };
     }
 
     fn deinit(self: *const Placement, a: Allocator) void {
@@ -202,9 +219,7 @@ const Placement = struct {
             part.externs.deinit(general);
             part.unwind.deinit(general);
         }
-        for (self.lanes) |*lane| lane.callees.deinit(general);
         a.free(self.parts);
-        a.free(self.lanes);
     }
 
     fn all(self: *const Placement, team: Team) CodegenError!void {
@@ -212,71 +227,64 @@ const Placement = struct {
         for (self.parts) |part| if (part.failure) |err| return err;
     }
 
-    fn run(self: *const Placement, lane: usize, at: usize) void {
+    fn run(self: *const Placement, _: usize, at: usize) void {
         const start = at * together;
         const part = &self.parts[at];
-        for (start..@min(start + together, self.bodies.group.len)) |i| {
-            if (self.bodies.group[i] == Bodies.none) continue;
-            self.put(part, &self.lanes[lane].callees, i) catch |err| {
-                part.failure = err;
-                return;
-            };
-        }
+        for (start..@min(start + together, self.program.group.len)) |i| self.put(part, i) catch |err| {
+            part.failure = err;
+            return;
+        };
     }
 
-    fn put(self: *const Placement, part: *Part, callees: *common.Callees, i: usize) CodegenError!void {
+    fn put(self: *const Placement, part: *Part, i: usize) CodegenError!void {
+        const p = self.program;
+        const group = p.groupOf(i) orelse return;
         const starts = self.image.fn_byte_offsets.items;
-        const result = &self.results[self.bodies.group[i]];
-        const code = result.bytes.items;
+        const code = p.code.of(group.code);
         const start = starts[i];
         const before = if (i == 0) 0 else starts[i - 1] + self.image.fn_byte_lens.items[i - 1];
         @memset(self.image.bytes.items[before..start], 0x90); // NOP
         @memcpy(self.image.bytes.items[start..][0..code.len], code);
-        try self.link(part, callees, i, self.image.bytes.items[start..][0..code.len]);
+        try self.link(part, i, p.refs.of(group.refs), self.image.bytes.items[start..][0..code.len]);
         if (code.len != 0) try part.unwind.append(general, .{
             .start = start,
             .end = start + @as(u32, @intCast(code.len)),
-            .frame = if (result.unwinding) |*frame| frame else null,
-            .landings = result.landings.items,
+            .frame = if (group.unwinding == program.none) null else &p.frames.from(group.unwinding)[0],
+            .landings = p.landings.of(group.landings),
         });
     }
 
-    fn link(self: *const Placement, part: *Part, callees: *common.Callees, i: usize, code: []u8) CodegenError!void {
-        const m = self.module;
+    fn link(self: *const Placement, part: *Part, i: usize, refs: []const program.Ref, code: []u8) CodegenError!void {
         const starts = self.image.fn_byte_offsets.items;
         const start = starts[i];
-        const refs = self.results[self.bodies.group[i]].refs.items;
-        const own = m.functions.items[i].machine != null;
-        const calls = !own and for (refs) |ref| {
-            if (ref == .call) break true;
-        } else false;
-        if (calls) try callees.read(general, &m.functions.items[i]);
-        for (refs) |ref| switch (ref) {
-            .global => |p| try part.globals.append(general, moved(p, start)),
-            .external => |p| {
-                if (p.sym_id >= self.image.extern_syms.items.len) return error.UnsupportedOp;
-                try part.externs.append(general, moved(p, start));
-            },
-            .call => |p| {
-                const callee = if (own) p.callee else callees.list.items[p.place];
+        const callees = if (self.program.lists(i)) |x| x.callees else &.{};
+        for (refs) |ref| switch (ref.kind) {
+            .call => {
+                const callee = callees[ref.value];
                 if (callee >= starts.len) return error.UnsupportedOp;
-                try point(code, p.word_idx, start, starts[callee]);
+                try point(code, ref.at, start, starts[callee]);
             },
-            .function => |p| {
-                if (p.target_fn >= starts.len) return error.UnsupportedOp;
-                point(code, p.word_idx, start, starts[p.target_fn]) catch return error.RipOutOfRange;
+            .function => {
+                if (ref.value >= starts.len) return error.UnsupportedOp;
+                point(code, ref.at, start, starts[ref.value]) catch return error.RipOutOfRange;
             },
-            .data => |p| {
-                if (p.rodata_offset > m.rodata.items.len) return error.RipOutOfRange;
-                point(code, p.word_idx, start, @as(usize, self.image.code_len) + p.rodata_offset) catch return error.RipOutOfRange;
+            .constant => {
+                const offset = self.now(.constant, ref.value);
+                if (offset > self.image.bytes.items.len - self.image.code_len) return error.RipOutOfRange;
+                point(code, ref.at, start, @as(usize, self.image.code_len) + offset) catch return error.RipOutOfRange;
+            },
+            .global => try part.globals.append(general, .{ .word_idx = start + ref.at, .target = .{ .global = self.now(.global, ref.value) }, .rd = 0 }),
+            .thread => try part.globals.append(general, .{ .word_idx = start + ref.at, .target = .{ .thread = self.now(.thread, ref.value) }, .rd = 0 }),
+            .import => {
+                const sym = self.now(.import, ref.value);
+                if (sym >= self.image.extern_syms.items.len) return error.UnsupportedOp;
+                try part.externs.append(general, .{ .word_idx = start + ref.at, .sym_id = sym, .rd = 0 });
             },
         };
     }
 
-    fn moved(patch_: anytype, start: u32) @TypeOf(patch_) {
-        var out = patch_;
-        out.word_idx += start;
-        return out;
+    fn now(self: *const Placement, what: Moves.What, old: u32) u32 {
+        return if (self.moves) |x| x.of(what, old) else old;
     }
 };
 
@@ -321,35 +329,58 @@ fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenEr
     out.extern_patches.items.len = kept;
 }
 
-pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: CompileFn, store: ?*saved.Store) CodegenError!CompiledModule {
+/// What a build knows of the module besides its functions.
+pub const With = struct {
+    /// Where its data lies now, if the functions still say where it lay before.
+    moves: ?*const Moves = null,
+    /// Keeps the program for the next build.
+    keep: ?struct { of: *LastProgram, original: *const ssa.Module } = null,
+};
+const LastProgram = @import("kept.zig").Session;
+
+pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: CompileFn, store: ?*saved.Store, with: With) CodegenError!CompiledModule {
     const lease = if (m.functions.items.len >= 8) work_pool.acquireSharedPool() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.WorkerPoolUnavailable,
     } else null;
     defer if (lease) |l| l.release();
     const team: Team = .{ .pool = if (lease) |l| l.pool else null };
-    var out = try begin(a, m);
-    errdefer out.deinit(a);
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    var made = try generate(a, arena.allocator(), team, m, mode, lower, store, with);
+    return assemble(a, team, m, &made, mode, with.moves);
+}
 
+/// Makes the code of all functions.
+fn generate(a: Allocator, arena: Allocator, team: Team, m: *const ssa.Module, mode: CodegenMode, lower: CompileFn, store: ?*saved.Store, with: With) CodegenError!Program {
     const bodies: Bodies = try .of(a, team, m);
     defer bodies.deinit(a);
     const results = try a.alloc(FunctionCode, bodies.first.len);
     defer a.free(results);
     @memset(results, .{});
-    const backing = if (lease != null) general else a;
-    defer for (results) |*result| {
-        result.bytes.deinit(backing);
-        result.refs.deinit(backing);
-        result.landings.deinit(backing);
-    };
+    const backing = if (team.pool != null) general else a;
+    defer for (results) |*result| result.deinit(backing);
     const order = try a.alloc(u32, results.len);
     defer a.free(order);
     const batch: Batch = .{ .store = store, .module = m, .bodies = bodies, .mode = mode, .results = results, .order = order, .lower = lower, .backing = backing };
     batch.all(team);
-
-    try layout(a, &out, batch);
+    // The first function with an error names it, whatever the order of the workers.
+    for (bodies.group) |group| if (group != Bodies.none) {
+        _ = try results[group].frame;
+    };
     if (store) |s| try s.capture(m, bodies, results);
-    var placement: Placement = try .init(a, team, batch, &out);
+
+    var out = if (with.keep) |k| try k.of.build(arena, team, m, k.original, bodies, results) else try Program.of(arena, team, m, null, bodies, results);
+    for (bodies.first, results) |i, *result| if (m.functions.items[i].machine != null) try out.put(arena, i, true, result);
+    return out;
+}
+
+/// The program of all that `code` has. The rest of the module comes from `m`.
+pub fn assemble(a: Allocator, team: Team, m: *const ssa.Module, code: *const Program, mode: CodegenMode, moves: ?*const Moves) CodegenError!CompiledModule {
+    var out = try begin(a, m);
+    errdefer out.deinit(a);
+    try layout(a, &out, m, code);
+    var placement: Placement = try .init(a, code, moves, &out);
     defer placement.deinit(a);
     try placement.all(team);
     for (placement.parts) |part| {
@@ -385,24 +416,22 @@ fn begin(a: Allocator, m: *const ssa.Module) CodegenError!CompiledModule {
 }
 
 /// Where each function lies, and the literals behind them. The bytes of the functions are undefined after this.
-/// The first function with an error names it, whatever the order of the workers.
-fn layout(a: Allocator, out: *CompiledModule, batch: Batch) CodegenError!void {
-    const m = batch.module;
+fn layout(a: Allocator, out: *CompiledModule, m: *const ssa.Module, code: *const Program) CodegenError!void {
     const count = m.functions.items.len;
     try out.fn_byte_offsets.ensureTotalCapacity(a, count);
     try out.fn_byte_lens.ensureTotalCapacity(a, count);
     try out.fn_frame_sizes.ensureTotalCapacity(a, count);
-    const empty: FunctionCode = .{ .frame = 0 };
     var total: u32 = 0;
-    for (batch.bodies.group, m.functions.items) |group, *f| {
-        const result = if (group == Bodies.none) &empty else &batch.results[group];
-        out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
-        if (f.machine) |x| {
+    for (0..count) |i| {
+        const group = code.groupOf(i) orelse &program.Group{};
+        out.fn_frame_sizes.appendAssumeCapacity(group.frame);
+        // Only compiled C is not in the lists of functions that call.
+        if (code.group[i] != program.none and code.calls[i] == program.none) if (m.functions.items[i].machine) |x| {
             total = std.math.cast(u32, std.mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
             try fields(a, out, x.*, total);
-        }
+        };
         out.fn_byte_offsets.appendAssumeCapacity(total);
-        const len = std.math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
+        const len = group.code.to - group.code.from;
         total = std.math.add(u32, total, len) catch return error.BranchOutOfRange;
         out.fn_byte_lens.appendAssumeCapacity(len);
     }

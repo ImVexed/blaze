@@ -397,8 +397,20 @@ pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) Code
 }
 
 pub fn compileStored(a: Allocator, m: *const ssa.Module, mode: CodegenMode, store: ?*@import("native_store.zig").Store) CodegenError!CompiledModule {
+    return compileWith(a, m, mode, store, .{});
+}
+
+pub fn compileWith(a: Allocator, m: *const ssa.Module, mode: CodegenMode, store: ?*@import("native_store.zig").Store, with: image.With) CodegenError!CompiledModule {
     try @import("regalloc_check.zig").signatures(m);
-    return image.compile(a, m, mode, compileFunction, store);
+    return image.compile(a, m, mode, compileFunction, store, with);
+}
+
+pub const assemble = image.assemble;
+const kept = @import("x86_64/kept.zig");
+
+/// See `kept.Session.follow`.
+pub fn follow(s: *kept.Session, a: Allocator, team: @import("../fast/team.zig").Team, input: *const ssa.Module, mode: CodegenMode, vectors: bool) !?kept.Followed {
+    return s.follow(a, team, input, mode, compileFunction, vectors);
 }
 
 const common = @import("common.zig");

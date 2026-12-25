@@ -30,7 +30,10 @@ pub const max_clones = driver.max_clones;
 
 // Single steps, for builds that take no more than these.
 pub const inlineSingle = @import("opt/inliner.zig").inlineSingle;
+pub const offers = @import("opt/inliner.zig").offers;
+pub const Part = @import("opt/part.zig").Part;
 pub const reach = @import("opt/reach.zig").run;
+pub const reached = @import("opt/reach.zig");
 pub const settle = @import("opt/settled.zig").run;
 pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
 

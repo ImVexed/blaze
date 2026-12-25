@@ -5,7 +5,7 @@ const ssa = @import("../ir/ssa/mod.zig");
 const saved = @import("native_store.zig");
 pub const TestFiles = @import("native_store.zig").TestFiles;
 const arm = @import("aarch64/module.zig");
-const executable = @import("executable.zig");
+pub const executable = @import("executable.zig");
 const Image = executable.Image;
 const opt = @import("../ir/opt.zig");
 const Team = @import("../fast/team.zig").Team;
@@ -47,8 +47,52 @@ pub fn emit(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
 
 const Cache = struct { session: *Session, hits: *usize, inventory: ?*Inventory };
 
+const x86 = @import("x86_64.zig");
+const LastProgram = @import("x86_64/kept.zig").Session;
+
+/// A build for x86-64. The functions keep the numbers and places that the front end gave until the linker places them, so
+/// what does not change from one build to the next stays the same here too.
+fn buildX86(a: A, target: executable.Target, input: *const ssa.Module, cache: ?Cache) !x86.CompiledModule {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const lease = try ssa.jobs.lease(input.functions.items.len, 0);
+    defer if (lease) |l| l.release();
+    const team: Team = .{ .pool = if (lease) |l| l.pool else null };
+    const mode: x86.CodegenMode = if (target == .x86_64_windows) .native_windows else .native;
+    const cpu = target.features();
+    var timer = @import("../accel/platform.zig").Timer.start();
+    defer timer.report("native generate");
+
+    var last: ?LastProgram = if (cache) |c| if (c.inventory == null) try .init(scratch, c.session.io, c.session.home, c.session.options, @tagName(target), cpu, input.personality != null) else null else null;
+    defer if (last) |*s| s.deinit();
+    if (last) |*s| if (try x86.follow(s, scratch, team, input, mode, target.vectors())) |made| {
+        cache.?.hits.* = made.kept;
+        timer.lap("native follow");
+        return x86.assemble(a, team, &made.module, &made.program, mode, if (made.moves) |*x| x else null);
+    };
+    var view = try prepareFor(scratch, team, input, target.vectors());
+    const stays = try opt.reached.stays(scratch, team, &view, .all, null);
+    const moves = if (stays) |x| x.moves else null;
+    timer.lap("native optimize");
+    var store: ?saved.Store = if (cache) |c| try .open(scratch, c.session.io, c.session.home, c.session.options, target, cpu, &view) else null;
+    if (cache) |c| store.?.inventory = c.inventory;
+    timer.lap("native open");
+    const out = try x86.compileWith(a, &view, mode, if (store) |*s| s else null, .{
+        .moves = if (moves) |*x| x else null,
+        .keep = if (last) |*s| .{ .of = s, .original = input } else null,
+    });
+    if (cache) |c| c.hits.* = store.?.pack.hits;
+    return out;
+}
+
 fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal, cache: ?Cache, ex: ?*Explanation) !Image {
     defer @import("regalloc_check.zig").reportTime();
+    if (goal == .build and ex == null and input.traces == null) switch (target) {
+        .x86_64_linux => return .{ .x86_64_linux = try buildX86(a, target, input, cache) },
+        .x86_64_windows => return .{ .x86_64_windows = try buildX86(a, target, input, cache) },
+        .aarch64_macos, .aarch64_linux, .wasm32 => {},
+    };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -78,7 +122,6 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     defer if (cache) |c| {
         c.hits.* = saved_store.?.pack.hits;
     };
-    const x86 = @import("x86_64.zig");
     const image: Image = switch (target) {
         .aarch64_macos => .{ .aarch64_macos = try arm.compileStored(a, &module, .native, cpu, store) },
         .aarch64_linux => .{ .aarch64_linux = try arm.compileStored(a, &module, .linux, cpu, store) },
@@ -104,7 +147,7 @@ pub fn prepare(a: A, input: *const ssa.Module) !ssa.Module {
     return prepareFor(a, .{}, input, executable.host_vectors);
 }
 
-fn prepareFor(a: A, team: Team, input: *const ssa.Module, vectors: bool) !ssa.Module {
+pub fn prepareFor(a: A, team: Team, input: *const ssa.Module, vectors: bool) !ssa.Module {
     var view = try opt.inlineSingle(a, team, input);
     try explain.Trace.capture(&view, "inline");
     try opt.mapModule(a, team, &view, vectors);

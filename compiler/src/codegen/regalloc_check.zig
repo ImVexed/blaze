@@ -262,7 +262,7 @@ pub fn signatures(m: *const ssa.Module) Error!void {
 }
 
 /// The first call in a function that is not as its callee has it, and which of its arguments. The last is the result.
-fn wrongCall(m: *const ssa.Module, caller: usize) ?[2]usize {
+pub fn wrongCall(m: *const ssa.Module, caller: usize) ?[2]usize {
     const f = &m.functions.items[caller];
     const types = f.insts.items(.ty);
     for (f.insts.items(.op), f.insts.items(.aux), types, 0..) |op, aux, ty, i| {

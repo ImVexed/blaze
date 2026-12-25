@@ -65,6 +65,7 @@ comptime {
     _ = @import("codegen/x86_64/scalar.zig");
     _ = @import("codegen/x86_64/vendor.zig");
     _ = @import("codegen/x86_64_tests.zig");
+    _ = @import("codegen/x86_64_tests/kept.zig");
     _ = @import("codegen/x86_64_tests/native.zig");
     _ = @import("ir_tests.zig");
 }
