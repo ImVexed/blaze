@@ -23,7 +23,7 @@ const List = std.ArrayList;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 4;
+const version = 5;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.
@@ -50,8 +50,8 @@ const Head = extern struct {
     sum: u64 = undefined,
     pad: u64 = 0,
     key: Key,
-    counts: [9]u32,
-    last: [3]u32 = @splat(0),
+    counts: [11]u32,
+    last: [1]u32 = @splat(0),
 };
 pub const Key = [32]u8;
 
@@ -65,6 +65,9 @@ const Graph = struct {
     units: []const Unit = &.{},
     nodes: []const Node = &.{},
     edges: []const Vertex = &.{},
+    /// By `Reuse.flat`, where the readers of each vertex start: see `Turned`. Empty where nobody stored them.
+    offsets: []const u32 = &.{},
+    readers: []const Vertex = &.{},
     text: []const u8 = &.{},
 
     const columns = std.meta.fieldNames(Graph);
@@ -441,7 +444,7 @@ pub const Reuse = struct {
             r.red.set(i);
             try queue.append(a, @intCast(i));
         };
-        _ = try r.spread(a, &queue, try .of(a, g), workers, team);
+        _ = try r.spread(a, &queue, if (g.offsets.len != 0) .{ .offsets = g.offsets, .readers = g.readers } else try .of(a, g), workers, team);
     }
     const gone = std.math.maxInt(u32);
 
@@ -589,7 +592,8 @@ pub const Reuse = struct {
             try k.piece(p.name, try k.before(0, p.from), g.text[p.start..][0..p.len]);
         }
         try k.drain();
-        return try r.written(a, &k, workers, team);
+        // Who follows an edit of the checked program turns its graph once: see `Base`.
+        return try r.written(a, &k, .{ .offsets = &.{}, .readers = &.{} }, workers, team);
     }
 
     /// An answer of `beside`: one that a lane made, or an old one by its number.
@@ -610,7 +614,7 @@ pub const Reuse = struct {
         };
         try k.drain();
         const g: Graph = .{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items };
-        const by: Turned = try .of(k.a, &g);
+        var by: Turned = try .of(k.a, &g);
         var bad: std.DynamicBitSetUnmanaged = try .initEmpty(k.a, by.offsets.len);
         var queue: List(u32) = .empty;
         try queue.append(k.a, 0);
@@ -630,18 +634,21 @@ pub const Reuse = struct {
             }
             i += 1;
         };
-        k.units.shrinkRetainingCapacity(n);
-        return try r.written(a, &k, workers, team);
+        if (n != i) {
+            k.units.shrinkRetainingCapacity(n);
+            by = try .of(k.a, &.{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items });
+        }
+        return try r.written(a, &k, by, workers, team);
     }
 
-    fn written(r: *Reuse, a: A, k: *Keep, workers: []const *Database.Worker, team: Team) ![]align(16) const u8 {
+    fn written(r: *Reuse, a: A, k: *Keep, by: Turned, workers: []const *Database.Worker, team: Team) ![]align(16) const u8 {
         // Digests of the new answers.
         const walks = try k.a.alloc(Answers, workers.len);
         for (walks, workers) |*w, q| w.* = .init(q.a, r, q);
         var digesting: Digesting = .{ .r = r, .k = k, .walks = walks };
         team.each(k.fresh.items.len, &digesting, Digesting.one);
         if (digesting.failed.load(.monotonic)) return error.OutOfMemory;
-        const out: Graph = .{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .pieces = k.pieces.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items, .text = k.text.items };
+        const out: Graph = .{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .pieces = k.pieces.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items, .offsets = by.offsets, .readers = by.readers, .text = k.text.items };
         r.old = .{};
         return try out.bytes(a, r.key);
     }

@@ -60,6 +60,10 @@ const Built = struct {
         const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), files, .{ .pool = pool });
         defer kept.close();
         const held = kept.proof != null;
+        // No build turns the graph of an earlier one again.
+        for ([_]?*const reuse.Reuse{ &kept.reuse, if (kept.since) |*since| since else null }) |x| if (x) |r| {
+            if (r.old.units.len != 0) try t.expect(r.old.offsets.len != 0);
+        };
         var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = if (mode != .program_only and mode != .omit_owners) try kept.keeper() else null };
         errdefer std.debug.print("fault {?s}\n", .{product.fault});
         try mono.fromDatabase(mem, &db, c, pool, &product, null);
