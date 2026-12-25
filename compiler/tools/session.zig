@@ -333,6 +333,8 @@ test "a build and its tests are made again when a file changes that only a macro
         &.{ blaze, "build", app },
         &.{ blaze, "build", app, "-o", "program" },
         &.{ blaze, "test", app, "--rerun", "--", "other" },
+        // Another filter needs no build.
+        &.{ blaze, "test", app, "--rerun" },
     };
     const Edit = union(enum) { none, write: [2]S, copy: [2]S, delete: S };
     for ([_]struct { edit: Edit = .none, made: bool = true, notes: u8, answer: u8 }{
@@ -364,17 +366,18 @@ test "a build and its tests are made again when a file changes that only a macro
             .copy => |f| try tmp.dir.copyFile(f[0], tmp.dir, f[1], io, .{}),
             .delete => |f| try tmp.dir.deleteFile(io, f),
         }
+        const passes = @as(u32, step.notes) * 10 == step.answer;
         const want = try fmt.allocPrint(a, "{d} {d}\n", .{ step.notes, step.answer });
         for (asked, 0..) |argv, n| {
             const result = try process.run(a, io, .{ .argv = argv, .cwd = .{ .path = root }, .environ_map = &env });
             errdefer debug.print("{s}{s}", .{ result.stderr, result.stdout });
-            try t.expect(result.term.success());
+            try t.expectEqual(@as(u8, if (n == 3 and !passes) 101 else 0), result.term.exited);
             const only_named = step.edit == .delete and mem.eql(u8, step.edit.delete, "program");
             try t.expectEqual(
-                step.made and (!only_named or n == 1),
+                step.made and n != 3 and (!only_named or n == 1),
                 mem.find(u8, result.stderr, "us package parse and names") != null,
             );
-            if (n == 2) continue;
+            if (n >= 2) continue;
             const program = if (n == 1) "program" else try std.fs.path.join(a, &.{ "app", "target", "blaze", "app" });
             const ran = try process.run(a, io, .{ .argv = &.{try std.fs.path.join(a, &.{ root, program })} });
             try t.expectEqualStrings(want, ran.stdout);
