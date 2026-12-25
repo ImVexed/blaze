@@ -111,10 +111,17 @@ pub const Writer = struct {
     own_names: std.ArrayList(u128) = .empty,
     own_positions: std.ArrayList(u32) = .empty,
     own_of: IdMap(u32, u32) = .empty,
+    /// In the order of their numbers.
+    terms: std.ArrayList(Term) = .empty,
+    /// Has a number for all that this one writes, and nobody adds to it meanwhile. The rows of this one are a part of its
+    /// file: see `join`.
+    given: ?*const Writer = null,
+    /// How many bytes of bodies the caller has that come before those in `bodies`.
+    apart: u64 = 0,
     /// `squeeze` asks for numbers where nothing can fail.
     failed: ?error{ OutOfMemory, GapMadeItem, TooManyDefinitions } = null,
 
-    const Bytes = squeeze.WriterBy(*Writer);
+    pub const Bytes = squeeze.WriterBy(*Writer);
     pub const Error = error{ OutOfMemory, GapMadeItem, TooManyDefinitions, GapBodySize, TornRecord };
     pub fn moves(comptime V: type) bool {
         return numbered(V);
@@ -134,34 +141,74 @@ pub const Writer = struct {
             if (v == Def.none) return v;
             if (v.isMade()) return error.GapMadeItem;
             const mine = if (w.own) |own| own.position(v) else null;
-            const slot = try w.crate_of.getOrPut(w.a, if (mine != null) own_crate else v.crate);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = @intCast(w.crates.items.len);
-                try w.crates.append(w.a, if (mine != null) own_crate else v.crate);
-            }
-            if (mine) |at| {
-                const known = try w.own_of.getOrPut(w.a, @intCast(at));
-                if (!known.found_existing) {
-                    known.value_ptr.* = @intCast(w.own_names.items.len);
-                    try w.own_names.append(w.a, w.own.?.names[at]);
-                    try w.own_positions.append(w.a, @intCast(at));
-                }
-                return .init(@fromBackingInt(slot.value_ptr.*), std.math.cast(@FieldType(Def, "index"), known.value_ptr.*) orelse return error.TooManyDefinitions);
-            }
-            return .init(@fromBackingInt(slot.value_ptr.*), v.index);
+            const n = try w.crate(if (mine != null) own_crate else v.crate);
+            const index = if (mine) |at| std.math.cast(@FieldType(Def, "index"), try w.definition(@intCast(at))) orelse return error.TooManyDefinitions else v.index;
+            return .init(@fromBackingInt(n), index);
         }
-        if (v == .empty) return v;
-        const slot = try w.symbol_of.getOrPut(w.a, v);
+        return if (v == .empty) v else w.symbol(v);
+    }
+    fn crate(w: *Writer, c: u11) A.Error!u32 {
+        if (w.given) |g| return g.crate_of.get(c).?;
+        const slot = try w.crate_of.getOrPut(w.a, c);
         if (!slot.found_existing) {
-            try w.symbols.append(w.a, v);
+            slot.value_ptr.* = @intCast(w.crates.items.len);
+            try w.crates.append(w.a, c);
+        }
+        return slot.value_ptr.*;
+    }
+    /// The number of the program's own definition at position `at`.
+    fn definition(w: *Writer, at: u32) A.Error!u32 {
+        if (w.given) |g| return g.own_of.get(at).?;
+        const slot = try w.own_of.getOrPut(w.a, at);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = @intCast(w.own_names.items.len);
+            try w.own_names.append(w.a, w.own.?.names[at]);
+            try w.own_positions.append(w.a, at);
+        }
+        return slot.value_ptr.*;
+    }
+    fn symbol(w: *Writer, x: Symbol) A.Error!Symbol {
+        if (w.given) |g| return @fromBackingInt(g.symbol_of.get(x).?);
+        const slot = try w.symbol_of.getOrPut(w.a, x);
+        if (!slot.found_existing) {
+            try w.symbols.append(w.a, x);
             slot.value_ptr.* = @intCast(w.symbols.items.len);
         }
         return @fromBackingInt(slot.value_ptr.*);
     }
 
+    /// Numbers all that `x` has, in its order. After the writers of all parts of a list, in the order of the list, each
+    /// thing has the number that one writer of the whole list gives it.
+    pub fn take(w: *Writer, x: *const Writer) !void {
+        for (x.crates.items) |c| _ = try w.crate(c);
+        for (x.own_positions.items) |at| _ = try w.definition(at);
+        for (x.symbols.items) |s| _ = try w.symbol(s);
+        for (x.terms.items) |t| _ = try w.term(t);
+    }
+
+    /// Puts `rows` behind those that are there. A writer that has the numbers of this one wrote them, with `len` bytes of
+    /// bodies, which stay with the caller. `settle` comes after.
+    pub fn join(w: *Writer, rows: []const Row, len: usize) !void {
+        std.debug.assert(w.bodies.items.len == 0);
+        try w.rows.ensureUnusedCapacity(w.a, rows.len);
+        for (rows) |from| {
+            var to = from;
+            to.at += w.apart;
+            w.rows.appendAssumeCapacity(to);
+        }
+        w.apart += len;
+    }
+    /// Gives rows that were joined the sums of their bytes. The first starts where `bodies` do.
+    pub fn settle(rows: []Row, bodies: []const u8) void {
+        if (rows.len == 0) return;
+        const first = rows[0].at;
+        for (rows) |*x| x.sum = Sum.hash(x.at, bodies[@intCast(x.at - first)..][0..x.len]);
+    }
+
     fn term(w: *Writer, t: Term) error{ OutOfMemory, GapMadeItem, TooManyDefinitions }!Term {
         if (ty.isKnown(t)) return t;
         std.debug.assert(!t.isLocal());
+        if (w.given) |g| return @fromBackingInt(g.term_of.get(t).?);
         if (w.term_of.get(t)) |n| return @fromBackingInt(n);
         const kind = w.ts.get(t);
         // The parts come first, so that a reader ends, and so that nothing is added while this one is written.
@@ -187,6 +234,7 @@ pub const Writer = struct {
         try w.term_ends.append(w.a, std.math.cast(u32, w.term_bytes.items.len) orelse return error.OutOfMemory);
         const n: u32 = @intCast(ty.known_terms + w.term_ends.items.len - 1);
         try w.term_of.put(w.a, t, n);
+        try w.terms.append(w.a, t);
         const mine: Term = @fromBackingInt(n);
         if (mine.isLocal()) return error.OutOfMemory;
         return mine;
@@ -208,11 +256,22 @@ pub const Writer = struct {
         const at = w.bodies.items.len;
         for (parts) |x| try w.bodies.appendSlice(w.a, x);
         const all = w.bodies.items[at..];
-        try w.rows.append(w.a, .{ .item = item, .topic = topic, .at = at, .len = std.math.cast(u32, all.len) orelse return error.GapBodySize, .front = @intCast(parts[0].len), .sum = Sum.hash(at, all) });
+        // One that writes a part does not know where it goes.
+        try w.rows.append(w.a, .{ .item = item, .topic = topic, .at = w.apart + at, .len = std.math.cast(u32, all.len) orelse return error.GapBodySize, .front = @intCast(parts[0].len), .sum = if (w.given == null) Sum.hash(w.apart + at, all) else 0 });
     }
 
     /// The whole file. `keys` names each crate of the program, by its number there.
     pub fn finish(w: *Writer, key: Key, keys: []const Key) ![]align(8) const u8 {
+        std.debug.assert(w.apart == 0);
+        const front = try w.start(key, keys, .{});
+        const all = try w.a.alignedAlloc(u8, .@"8", front.len + w.bodies.items.len);
+        @memcpy(all[0..front.len], front);
+        @memcpy(all[front.len..], w.bodies.items);
+        return all;
+    }
+
+    /// What comes before the bodies.
+    pub fn start(w: *Writer, key: Key, keys: []const Key, team: Team) ![]align(8) const u8 {
         std.mem.sortUnstable(Row, w.rows.items, {}, Row.before);
         const crates = try w.a.alloc(Key, w.crates.items.len);
         for (w.crates.items, crates) |n, *to| to.* = if (w.own != null and n == own_crate) own_key else keys[n];
@@ -231,15 +290,15 @@ pub const Writer = struct {
             .rows = @intCast(w.rows.items.len),
             .text = @intCast(text.items.len),
             .term_bytes = @intCast(w.term_bytes.items.len),
-            .bodies = w.bodies.items.len,
+            .bodies = w.apart + w.bodies.items.len,
         };
         const at = head.plan();
-        const all = try w.a.alignedAlloc(u8, .@"8", at[6] + w.bodies.items.len);
-        @memset(all[0..at[6]], 0);
-        const parts = [_][]const u8{ std.mem.sliceAsBytes(crates), std.mem.sliceAsBytes(ends), text.items, std.mem.sliceAsBytes(w.term_ends.items), w.term_bytes.items, std.mem.sliceAsBytes(w.rows.items), w.bodies.items };
-        for (parts, at) |x, start| @memcpy(all[start..][0..x.len], x);
+        const all = try w.a.alignedAlloc(u8, .@"8", at[6]);
+        @memset(all, 0);
+        const parts = [_][]const u8{ std.mem.sliceAsBytes(crates), std.mem.sliceAsBytes(ends), text.items, std.mem.sliceAsBytes(w.term_ends.items), w.term_bytes.items, std.mem.sliceAsBytes(w.rows.items) };
+        for (parts, at[0..parts.len]) |x, first| @memcpy(all[first..][0..x.len], x);
         @memcpy(all[0..@sizeOf(Header)], std.mem.asBytes(&head));
-        head.sum = blocks.sum(.{}, all[8..at[6]]);
+        head.sum = blocks.sum(team, all[8..at[6]]);
         @memcpy(all[0..8], std.mem.asBytes(&head.sum));
         return all;
     }

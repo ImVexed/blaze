@@ -12,6 +12,8 @@ const prelude = @import("programs.zig").items;
 const A = std.mem.Allocator;
 const S = []const u8;
 
+/// How many instances a thread writes at once.
+threadlocal var at_once: usize = 2;
 threadlocal var text: S = "";
 fn read(_: A, _: S) !S {
     return text;
@@ -91,7 +93,8 @@ const Built = struct {
         const code = (try @import("../../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items;
         var left = last;
         if (past.left) |x| left.checked = try aligned(a, &.{x});
-        if (try kept.save(mem)) |x| {
+        kept.at_once = at_once;
+        if (try kept.save(mem, mem)) |x| {
             if (x.file == 0) left.instances[1] = &.{};
             left.instances[x.file] = try aligned(a, x.parts);
         }
@@ -169,6 +172,24 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
         const back: Built = try .of(a, lease.pool, program, again.left, .asked);
         try t.expectEqualSlices(u8, first.code, back.code);
     }
+}
+
+test "rust.kept the instances of a file are the same bytes however many threads write them" {
+    const lease = try work.acquirePool(t.io, 4);
+    defer lease.release();
+    const two = try work.WorkPool.init(t.allocator, t.io, 2);
+    defer two.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    defer at_once = 2;
+    var first: ?S = null;
+    for ([_]usize{ 1, 3, @import("../rows.zig").at_once }) |n| for ([_]*work.WorkPool{ two, lease.pool }) |pool| {
+        at_once = n;
+        const built: Built = try .of(arena.allocator(), pool, program, .{}, .asked);
+        const rows = Kept.Part.of(built.left.instances[0]).rows;
+        try t.expect(rows.len != 0);
+        if (first) |x| try t.expectEqualSlices(u8, x, rows) else first = rows;
+    };
 }
 
 test "rust.kept two files are the program of one that was written at once" {
@@ -397,7 +418,7 @@ test "rust.mono native two programs share a new instance and save its original r
         for (k.used.items) |x| try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
         past.known = try k.known();
         past.lanes = try k.finish(a);
-        if (i == 1) last.instances[0] = try Built.aligned(a, (try k.save(a)).?.parts);
+        if (i == 1) last.instances[0] = try Built.aligned(a, (try k.save(a, a)).?.parts);
     }
     const edited = try std.mem.replaceOwned(u8, a, program, "i32 = 3", "i32 = 4");
     const after: Built = try .of(a, pool, edited, last, .asked);

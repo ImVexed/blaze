@@ -477,6 +477,7 @@ const Rig = struct {
         const place = if (shelf) |*s| (try s.open(mem, t.allocator, db, root, &product, @splat(0), .{ .pool = rig.pool })).? else null;
         const kept_ = if (place) |x| x.kept else try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{ .pool = rig.pool });
         defer if (place == null) kept_.close();
+        kept_.at_once = 3;
         said.stands = kept_.proof != null;
         try expectKnown(mem, kept_, .{ .pool = rig.pool });
         product.kept = try kept_.keeper();

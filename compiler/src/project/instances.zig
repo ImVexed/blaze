@@ -114,16 +114,24 @@ pub const Shelf = struct {
             for (&x.files, p.kept.heads, rewritten) |*to, head, new| to.* = if (new) @splat(0) else head[0];
         }
         timer.lap("last capture");
-        const written = try p.kept.save(a);
-        if (written) |left| {
-            try publication.write(s.io, Io.Dir.cwd(), try fileOf(a, p.path, left.file), left.parts, .{ .kind = .private, .make_path = true });
-            if (left.file == 0) Io.Dir.cwd().deleteFile(s.io, try fileOf(a, p.path, 1)) catch |err| if (err != error.FileNotFound) return err;
-        }
+        const written = try leave(p, a);
         made.standing = try last.standingIn(p.kept, a, made, written);
         if (program) |*x| if (p.kept.followed == null) try last.locateRows(p.kept, a, x, if (written) |left| left.rows else null);
         timer.lap("kept save");
         var strange: ?anyerror = null;
         if (program) |*x| _ = try Image.save({}, &strange, &.{}, p.kept.backing, s.io, Io.Dir.cwd(), try programOf(a, p.path), p.key, x, 0);
         timer.lap("last save");
+    }
+
+    /// The file is not in memory after this.
+    fn leave(p: Place, a: A) !?Kept.Left {
+        var out: std.heap.ArenaAllocator = .init(p.kept.backing);
+        defer out.deinit();
+        var left = try p.kept.save(a, out.allocator()) orelse return null;
+        const io = p.shelf.io;
+        try publication.write(io, Io.Dir.cwd(), try fileOf(a, p.path, left.file), left.parts, .{ .kind = .private, .make_path = true });
+        if (left.file == 0) Io.Dir.cwd().deleteFile(io, try fileOf(a, p.path, 1)) catch |err| if (err != error.FileNotFound) return err;
+        left.parts = &.{};
+        return left;
     }
 };
