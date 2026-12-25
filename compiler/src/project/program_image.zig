@@ -420,6 +420,9 @@ const Rig = struct {
         product.kept = null;
         said.code = try a.dupe(u8, (try @import("../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items);
         if (place) |x| {
+            // An instance finds what it read by name, so nothing that is gone has one.
+            const called = &x.kept.reuse.facts;
+            for (called.names, db.definitions[called.below..]) |name, d| try t.expect(d != @TypeOf(d).none or name == 0);
             said.lost = x.kept.lost;
             for (x.kept.used.items) |i| said.made += @intFromBool(i.from == .made);
             try @TypeOf(shelf).close(x, mem, true);
@@ -520,8 +523,12 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
         // An item in a body.
         .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {6} } spare(In)}", .edited = 2, .made = 7 },
         .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {7} } spare(In)}", .edited = 2, .made = 1 },
+        // One in the image, and one in its place that is called the same.
+        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {8} } spare(In)} pub struct New;", .edited = null, .made = 7 },
+        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {9} } spare(In)} pub struct New;", .edited = 1, .made = 1 },
+        .{ .lib = head ++ "x.of()" ++ tail ++ "part::inner()} pub struct New;", .edited = 1, .made = 5 },
         // More than bodies: a type and its impl, a method of the impl, and neither.
-        .{ .lib = head ++ "x.of()" ++ tail ++ "spare(More)} pub struct More; impl Of for More { fn of(&self)->i32 {1} }", .edited = null, .made = 7 },
+        .{ .lib = head ++ "x.of()" ++ tail ++ "spare(More)} pub struct More; impl Of for More { fn of(&self)->i32 {1} }", .edited = null, .made = 3 },
         .{ .lib = head ++ "x.of()" ++ tail ++ "More.or()} pub struct More; impl Of for More { fn of(&self)->i32 {1} fn or(&self)->i32 {2} }", .edited = null, .made = 2 },
         .{ .edited = null, .made = 5 },
         .{ .main = "fn main() {} fn start(x:i32)->i32 { app::total(app::One(x)) }", .edited = null, .made = 2 },
