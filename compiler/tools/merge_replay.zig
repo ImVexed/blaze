@@ -6,6 +6,8 @@ const std = @import("std");
 const S = []const u8;
 const Io = std.Io;
 const mem = std.mem;
+
+const git_name = "git";
 const Git = struct {
     a: mem.Allocator,
     io: Io,
@@ -31,7 +33,7 @@ const Git = struct {
         var left = ids.next() orelse return error.MissingParent;
         while (ids.next()) |right| {
             const result = try g.run(&.{
-                "git",
+                git_name,
                 "-c",
                 g.attributes,
                 "-c",
@@ -49,7 +51,7 @@ const Git = struct {
                 // Preserve both parents for merge-base selection on the next
                 // leg of an octopus. Stop at the first unresolved leg.
                 left = try g.read(&.{
-                    "git",         "-c", "user.name=Replay",   "-c", "user.email=replay@localhost",
+                    git_name,      "-c", "user.name=Replay",   "-c", "user.email=replay@localhost",
                     "commit-tree", tree, "-p",                 left, "-p",
                     right,         "-m", "Intermediate merge",
                 });
@@ -58,7 +60,7 @@ const Git = struct {
             if (!conflict and mem.eql(u8, tree, expected)) return .same;
             try out.print("{s} {s}\n", .{ commit, if (conflict) "conflict" else "different" });
             const paths = try g.read(&.{
-                "git", "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", expected, tree,
+                git_name, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", expected, tree,
             });
             if (paths.len != 0) try out.print("{s}\n", .{paths});
             try out.flush();
@@ -83,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
         .attributes = try mem.concat(a, u8, &.{ "core.attributesFile=", path }),
     };
     const history = try git.read(&.{
-        "git", "log", "--all", "--merges", "--no-show-signature", "--format=%H %T %P",
+        git_name, "log", "--all", "--merges", "--no-show-signature", "--format=%H %T %P",
     });
     var buffer: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buffer);

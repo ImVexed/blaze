@@ -15,6 +15,12 @@ const StaticStringMap = std.StaticStringMap;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 
+const register_tool = "register_tool";
+const cfg_word = "cfg";
+const doc = "doc";
+const rustdoc_internals = "rustdoc_internals";
+const receiver_type = "receiver type";
+
 /// `feature` names the missing feature. Without one, `what` is not judged here.
 pub const Use = struct { place: defs.Place, what: Str, feature: bool };
 
@@ -53,9 +59,9 @@ const attributes = StaticStringMap(Str).initComptime([_]Gate{
     .{ "prelude_import", "prelude_import" },
     .{ "profiler_runtime", "profiler_runtime" },
     .{ "reexport_test_harness_main", "custom_test_frameworks" },
-    .{ "register_attribute_tool", "register_tool" },
-    .{ "register_lint_tool", "register_tool" },
-    .{ "register_tool", "register_tool" },
+    .{ "register_attribute_tool", register_tool },
+    .{ "register_lint_tool", register_tool },
+    .{ register_tool, register_tool },
     .{ "rustc_align", "fn_align" },
     .{ "rustc_align_static", "static_align" },
     .{ "rustc_always_gca", "gca_min_const_items" },
@@ -71,9 +77,9 @@ const attributes = StaticStringMap(Str).initComptime([_]Gate{
     .{ "unstable", "staged_api" },
 });
 const stable_attributes = StaticStringMap(void).initComptime(.{
-    .{"allow"},            .{"automatically_derived"}, .{"cfg"},                .{"cfg_attr"},
+    .{"allow"},            .{"automatically_derived"}, .{cfg_word},             .{"cfg_attr"},
     .{"cold"},             .{"crate_name"},            .{"crate_type"},         .{"debugger_visualizer"},
-    .{"deny"},             .{"deprecated"},            .{"derive"},             .{"doc"},
+    .{"deny"},             .{"deprecated"},            .{"derive"},             .{doc},
     .{"expect"},           .{"export_name"},           .{"feature"},            .{"forbid"},
     .{"global_allocator"}, .{"ignore"},                .{"inline"},             .{"instruction_set"},
     .{"link"},             .{"link_name"},             .{"link_ordinal"},       .{"link_section"},
@@ -87,12 +93,12 @@ const stable_attributes = StaticStringMap(void).initComptime(.{
 });
 /// Words inside the arguments of one attribute.
 const arguments = [_]struct { Str, Str, Str }{
-    .{ "repr", "simd", "repr_simd" },                 .{ "link", "cfg", "link_cfg" },
-    .{ "used", "linker", "used_with_arg" },           .{ "used", "compiler", "used_with_arg" },
-    .{ "doc", "cfg", "doc_cfg" },                     .{ "doc", "auto_cfg", "doc_cfg" },
-    .{ "doc", "notable_trait", "doc_notable_trait" }, .{ "doc", "masked", "doc_masked" },
-    .{ "doc", "fake_variadic", "rustdoc_internals" }, .{ "doc", "search_unbox", "rustdoc_internals" },
-    .{ "doc", "keyword", "rustdoc_internals" },       .{ "doc", "attribute", "rustdoc_internals" },
+    .{ "repr", "simd", "repr_simd" },               .{ "link", cfg_word, "link_cfg" },
+    .{ "used", "linker", "used_with_arg" },         .{ "used", "compiler", "used_with_arg" },
+    .{ doc, cfg_word, "doc_cfg" },                  .{ doc, "auto_cfg", "doc_cfg" },
+    .{ doc, "notable_trait", "doc_notable_trait" }, .{ doc, "masked", "doc_masked" },
+    .{ doc, "fake_variadic", rustdoc_internals },   .{ doc, "search_unbox", rustdoc_internals },
+    .{ doc, "keyword", rustdoc_internals },         .{ doc, "attribute", rustdoc_internals },
 };
 const abis = StaticStringMap(void).initComptime(.{ .{"Rust"}, .{"C"}, .{"C-unwind"}, .{"system"}, .{"system-unwind"} });
 const unstable_abis = StaticStringMap(Str).initComptime([_]Gate{
@@ -258,7 +264,7 @@ const Walk = struct {
             .ty_ref => |x| return w.receiver(x.ty),
             .ty_path => |x| {
                 const place: defs.Place = .{ .buffer = w.at.buffer, .node = x.path };
-                const r = w.c.path(place) orelse return w.unknown("receiver type");
+                const r = w.c.path(place) orelse return w.unknown(receiver_type);
                 if (r.res == .self_type and r.unresolved == 0) return;
                 if (r.res == .def and r.unresolved == 0) {
                     for (w.c.options.libraries) |h| {
@@ -271,9 +277,9 @@ const Walk = struct {
                             }
                             const segments = t.list(t.as(.path, x.path).segments);
                             const args = t.as(.segment, segments[segments.len - 1]).args;
-                            if (args == .none or t.tag(args) != .angle_args) return w.unknown("receiver type");
+                            if (args == .none or t.tag(args) != .angle_args) return w.unknown(receiver_type);
                             const list = t.list(t.as(.angle_args, args).args);
-                            if (list.len != 1) return w.unknown("receiver type");
+                            if (list.len != 1) return w.unknown(receiver_type);
                             return w.receiver(list[0]);
                         }
                     }
@@ -281,7 +287,7 @@ const Walk = struct {
             },
             else => {},
         }
-        try w.unknown("receiver type");
+        try w.unknown(receiver_type);
     }
 
     /// Only `F(A) -> B` is stable for the traits that have it, and only for them.
@@ -421,7 +427,7 @@ const Walk = struct {
             for (t.list(x.attrs)) |n| {
                 if (t.tag(n) != .attr) continue;
                 const path = t.list(t.as(.path, t.as(.attr, n).path).segments);
-                if (!mem.eql(u8, w.word(t.token(path[path.len - 1])), "cfg")) {
+                if (!mem.eql(u8, w.word(t.token(path[path.len - 1])), cfg_word)) {
                     return w.unknown("attribute of an expression");
                 }
             }

@@ -17,6 +17,7 @@ const mem = std.mem;
 const process = std.process;
 
 const added = "\n#[allow(dead_code)] fn blaze_added_line() -> u32 { 1 }\n";
+const check_command = "check";
 
 const Cost = struct { ms: u64 = 0, instructions: u64 = 0 };
 const Ran = struct { status: u8, text: S, cost: Cost };
@@ -72,8 +73,8 @@ pub fn run(a: A, io: Io, blaze: S, file: S, out: S, corpus: S, ranks: Ranks, w: 
 }
 
 fn judge(a: A, io: Io, blaze: S, dir: S, name: S, table: *const ledger.Table) !Package {
-    const cold = try timed(a, io, &.{ blaze, "check", dir });
-    const warm = try timed(a, io, &.{ blaze, "check", dir });
+    const cold = try timed(a, io, &.{ blaze, check_command, dir });
+    const warm = try timed(a, io, &.{ blaze, check_command, dir });
     var differs: ArrayList(S) = .empty;
     if (cold.status != warm.status or !mem.eql(u8, verdict(cold.text), verdict(warm.text))) {
         try differs.append(a, "the second check says something else than the first");
@@ -112,7 +113,7 @@ fn judge(a: A, io: Io, blaze: S, dir: S, name: S, table: *const ledger.Table) !P
         // The copy shares its blocks with the corpus and its mode can forbid writing.
         try Io.Dir.cwd().deleteFile(io, at);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = at, .data = try mem.concat(a, u8, &.{ text, added }) });
-        const edited = try timed(a, io, &.{ blaze, "check", dir });
+        const edited = try timed(a, io, &.{ blaze, check_command, dir });
         if (edited.status != warm.status) {
             try differs.append(a, try fmt.allocPrint(a, "after one more function: {s}", .{firstLine(edited)}));
         }
@@ -245,10 +246,10 @@ fn ownPackages(a: A, io: Io, blaze: S, base: S, w: *Io.Writer) !usize {
             try Io.Dir.cwd().createDirPath(io, path.dirname(to).?);
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = to, .data = try mem.replaceOwned(u8, a, f[1], "N", nonce) });
         }
-        const cold = try timed(a, io, &.{ blaze, "check", dir });
+        const cold = try timed(a, io, &.{ blaze, check_command, dir });
         var good = cold.status == p.status and mem.indexOf(u8, cold.text, p.says) != null;
         for (p.first) |text| good = good and mem.indexOf(u8, cold.text, text) != null;
-        const commands = [_]S{ "check", "build", "check", "edit", "check" };
+        const commands = [_]S{ check_command, "build", check_command, "edit", check_command };
         var last = cold;
         for (commands[0..if (p.program) commands.len else 1]) |command| {
             if (!good) break;

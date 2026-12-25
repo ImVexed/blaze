@@ -6,6 +6,8 @@ const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
 
+const unsatisfied_bound = "unsatisfied_bound";
+
 const header = mono.reduced[0..mem.indexOf(u8, mono.reduced, "#[lang=\"freeze\"]").?] ++
     \\#[lang="freeze"] pub unsafe auto trait Frozen {}
     \\#[lang="drop"] trait D { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
@@ -216,7 +218,7 @@ const refused = [_]Refused{
     .{ "GapMutableMemberLoop", "", "let mut x = Shape::Dot; inline for a in &mut x {} 0", "" },
     .{ "not_iterable", "", "inline for a in &p() {} 0", "" },
     .{
-        "unsatisfied_bound",
+        unsatisfied_bound,
         "fn weigh<T: Weigh>(t: &T) -> i32 { t.weigh() }",
         "let m = M { loud: 1, mute: Mute(2) }; let mut n = 0; inline for f in fields_of::<M>() { n += weigh(&m.[f]); } n",
         "mute",
@@ -229,8 +231,8 @@ const refused = [_]Refused{
     },
     // Only `Weigh` was asked for, so the body may not assume `i32`.
     .{ "mismatched_types", "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n = p.[f]; } n", "" },
-    .{ "unsatisfied_bound", "", "inline for _ in fields_of::<Hidden>() {} 0", "" },
-    .{ "unsatisfied_bound", "", "inline for _ in fields_of::<i32>() {} 0", "" },
+    .{ unsatisfied_bound, "", "inline for _ in fields_of::<Hidden>() {} 0", "" },
+    .{ unsatisfied_bound, "", "inline for _ in fields_of::<i32>() {} 0", "" },
     .{ "private", "", "inline for _ in (Fields::<Hidden> { t: Owns, p: Owns }) {} 0", "" },
     .{ "not_iterable", "", "inline for _ in p() {} 0", "" },
     .{ "no_field", "", "let p = p(); let i = 0; p.[i]; 0", "" },
@@ -239,13 +241,13 @@ const refused = [_]Refused{
     // A value of one member's type cannot outlive its iteration.
     .{ "member_escapes", "", "let p = p(); let v; inline for f in fields_of::<P>() { v = &p.[f]; } 0", "" },
     .{
-        "unsatisfied_bound",
+        unsatisfied_bound,
         "pub struct Two { pub p: P, pub n: i32 }",
         "let v = Two { p: p(), n: 1 }; inline for f in fields_of::<Two>() { inline for g in all(&v.[f]) {} } 0",
         "n",
     },
     .{
-        "unsatisfied_bound",
+        unsatisfied_bound,
         "",
         "let t = (1, Mute(2)); let mut n = 0; inline for f in all(&t) { n += t.[f].weigh(); } n",
         "1",
@@ -256,7 +258,7 @@ const refused = [_]Refused{
         "let e = E::A(1); let mut n = 0; inline for v in variants_of::<E>() { if let Maybe::Yes(x) = v.of(&e) { inline for f in v.fields() { n += x.[f].weigh(); } } } n",
         "mute",
     },
-    .{ "unsatisfied_bound", "", "inline for _ in variants_of::<P>() {} 0", "" },
+    .{ unsatisfied_bound, "", "inline for _ in variants_of::<P>() {} 0", "" },
     .{ "no_field", "", "let s = Shape::Dot; inline for v in variants_of::<Shape>() { s.[v]; } 0", "" },
     .{
         "GapExplicitDiscriminant",

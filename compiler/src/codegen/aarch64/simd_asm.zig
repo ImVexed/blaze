@@ -9,6 +9,8 @@ const need = arm.need;
 const mem = std.mem;
 const meta = std.meta;
 
+const blanks = " \t";
+
 /// Registers of one kind: a vector or a scalar in a vector register.
 const Kind = struct { size: u2, scalar: bool, q: bool };
 const Part = struct { n: u32, k: Kind };
@@ -497,11 +499,11 @@ const List = struct { first: arm.Reg, count: u32 };
 
 fn list(s: []const u8) Error!List {
     try need(s.len > 2 and s[0] == '{' and s[s.len - 1] == '}');
-    const inner = mem.trim(u8, s[1 .. s.len - 1], " \t");
+    const inner = mem.trim(u8, s[1 .. s.len - 1], blanks);
     var buffer: [5][]const u8 = undefined;
     if (mem.findScalar(u8, inner, '-')) |i| {
-        const from = arm.register(mem.trim(u8, inner[0..i], " \t")) orelse return error.InvalidOperands;
-        const to = arm.register(mem.trim(u8, inner[i + 1 ..], " \t")) orelse return error.InvalidOperands;
+        const from = arm.register(mem.trim(u8, inner[0..i], blanks)) orelse return error.InvalidOperands;
+        const to = arm.register(mem.trim(u8, inner[i + 1 ..], blanks)) orelse return error.InvalidOperands;
         const count = (@as(u32, to.n) + 32 - from.n & 31) + 1;
         try need(meta.eql(from.kind, to.kind) and count <= 4);
         return .{ .first = from, .count = count };
@@ -557,9 +559,9 @@ fn structures(name: []const u8, ops: []const []const u8) Error!?u32 {
     }
     const open = mem.findScalarLast(u8, ops[0], '[') orelse return null;
     try need(ops[0][ops[0].len - 1] == ']');
-    var registers = mem.trim(u8, ops[0][0..open], " \t");
+    var registers = mem.trim(u8, ops[0][0..open], blanks);
     try need(registers.len > 2 and registers[registers.len - 1] == '}');
-    registers = mem.trim(u8, registers[1 .. registers.len - 1], " \t");
+    registers = mem.trim(u8, registers[1 .. registers.len - 1], blanks);
     var buffer: [5][]const u8 = undefined;
     const all = try asmr.split(registers, &buffer);
     try need(all.len == each);

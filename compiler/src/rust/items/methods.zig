@@ -14,6 +14,8 @@ const Member = overlap.Member;
 const Members = overlap.Members;
 const ArrayList = std.ArrayList;
 
+const method_mismatch = "E0053";
+
 pub fn hasDefaults(q: anytype, member: Def) bool {
     const node = q.node(member);
     if (node != .item_fn) return false;
@@ -41,13 +43,13 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
         return q.fail(member, "the trait and the impl hide different parameters behind `using`");
     }
     if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) {
-        return q.fail(member, "E0053");
+        return q.fail(member, method_mismatch);
     }
     // The caller proves the hazards the trait names, and no others.
     const named = q.node(decl).item_fn;
     if (named.flags.names_hazard) {
         const own = q.node(member).item_fn;
-        if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, "E0053");
+        if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, method_mismatch);
     }
     try parameters(q, member, decl);
     var c: Compare(@TypeOf(q)) = .{
@@ -117,11 +119,11 @@ fn parameters(q: anytype, member: Def, decl: Def) Error!void {
     }
     if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
     for (g.own, required_g.own) |actual, formal| {
-        if (actual.sort != formal.sort) return q.fail(member, "E0053");
+        if (actual.sort != formal.sort) return q.fail(member, method_mismatch);
         if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
         // No parameter can stand in the type of a constant, so nothing is substituted.
         if (actual.sort == .const_ and try actual.constType(q) != try formal.constType(q)) {
-            return q.fail(member, "E0053");
+            return q.fail(member, method_mismatch);
         }
     }
 }
@@ -142,7 +144,7 @@ fn Compare(comptime Q: type) type {
         trait_args: ty.List,
         projections: *MethodTypes(Q),
         /// The code for types that differ in more than lifetimes.
-        mismatch: []const u8 = "E0053",
+        mismatch: []const u8 = method_mismatch,
 
         /// Null when the item can stand in for the trait's; otherwise rustc's code. `tys` are the types of the inputs
         /// and the result, the item's own and the trait's, and `bound` how many lifetimes each binds.

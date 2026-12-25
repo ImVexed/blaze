@@ -35,27 +35,23 @@ pub(crate) fn fmt_into<W: fmt::Write + Default>(args: fmt::Arguments<'_>) -> W {
 }
 
 use crate::handle::{
-    Dir, File, FileId, Flushed, HandleError, Lock as LockHandle, LockId, ReadOnly, ReadWrite,
-    Unflushed,
+    Dir, File, FileId, Flushed, HandleError, Lock as LockHandle, LockId, ReadOnly, ReadWrite, Unflushed,
 };
 use crate::{DirName, FileName, Listing, LockMode, Meta};
 
 pub use direct::{
-    DirectFsBackend, DirectFsHandler, DirectFsHandlerError, InMemoryDirectFs, NativeDirectFs,
-    PlannedSqe, SqeFlags, SqeOpcode, SqePlanPlant, UringSqePlan, plan_batch_stat,
-    plan_batch_stat_with, plan_chain_flush_sync_dir, plan_chain_flush_sync_dir_with,
-    plan_chain_rename_sync_dir, plan_chain_rename_sync_dir_with, plan_chain_write_flush,
-    plan_chain_write_flush_with, plan_flush, plan_flush_with, plan_read_into, plan_read_into_with,
-    plan_rename_flushed, plan_rename_flushed_with, plan_stat, plan_stat_with, plan_sync_dir,
+    DirectFsBackend, DirectFsHandler, DirectFsHandlerError, InMemoryDirectFs, NativeDirectFs, PlannedSqe, SqeFlags,
+    SqeOpcode, SqePlanPlant, UringSqePlan, plan_batch_stat, plan_batch_stat_with, plan_chain_flush_sync_dir,
+    plan_chain_flush_sync_dir_with, plan_chain_rename_sync_dir, plan_chain_rename_sync_dir_with,
+    plan_chain_write_flush, plan_chain_write_flush_with, plan_flush, plan_flush_with, plan_read_into,
+    plan_read_into_with, plan_rename_flushed, plan_rename_flushed_with, plan_stat, plan_stat_with, plan_sync_dir,
     plan_sync_dir_with, plan_write_from, plan_write_from_with,
 };
-pub use direct_net::{
-    DirectNetBackend, DirectNetHandler, DirectNetHandlerError, InMemoryDirectNet, NativeDirectNet,
-};
+pub use direct_net::{DirectNetBackend, DirectNetHandler, DirectNetHandlerError, InMemoryDirectNet, NativeDirectNet};
 pub use handler::{DriverHandler, DriverHandlerError, SimHandler, SimHandlerError};
 pub use net::{
-    Accept, CloseConn, Connect, ConnectOpts, Listen, ListenOpts, NetError, RecvInto, RecvIntoOpts,
-    SendFrom, SendFromOpts, Unlisten,
+    Accept, CloseConn, Connect, ConnectOpts, Listen, ListenOpts, NetError, RecvInto, RecvIntoOpts, SendFrom,
+    SendFromOpts, Unlisten,
 };
 
 // ---------------------------------------------------------------------------
@@ -125,7 +121,9 @@ impl<'a> DmaBuf<'a> {
     }
 
     fn append(&mut self, src: &[u8]) {
-        with alloc = self.alloc { self.bytes.extend_from_slice(src); }
+        with alloc = self.alloc {
+            self.bytes.extend_from_slice(src);
+        }
     }
 
     fn fill_from(&mut self, src: &[u8], requested: usize) -> Option<ByteLen> {
@@ -191,7 +189,9 @@ impl<'a> DmaBuf<'a> {
     #[inline]
     pub fn resize_zero(&mut self, len: usize) {
         self.bytes.clear();
-        with alloc = self.alloc { self.bytes.resize(len, 0); }
+        with alloc = self.alloc {
+            self.bytes.resize(len, 0);
+        }
     }
 
     /// Consumes this linear buffer explicitly (freeing through its named allocator).
@@ -968,6 +968,51 @@ pub enum FsAnswer<'io, 'a, 's> {
     WrittenDurable(Result<DmaBuf<'a>, BufError<'a, FsError>>),
 }
 
+impl<'io, 'a> FsAnswer<'io, 'a, '_> {
+    /// Lets go of what an answer brought that nobody will use: a buffer goes back at once, and an
+    /// open file or a held lock gives the request that ends it.
+    pub fn release(self) -> Option<FsRequest<'io, 'a>> {
+        match self {
+            FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
+            FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
+            FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
+            FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
+            FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
+            FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
+                filled.buf.release();
+                None
+            }
+            FsAnswer::ReadInto(Err(be))
+            | FsAnswer::ReadAll(Err(be))
+            | FsAnswer::Written(Err(be))
+            | FsAnswer::WrittenDurable(Err(be)) => {
+                be.buf.release();
+                None
+            }
+            FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
+                buf.release();
+                None
+            }
+            FsAnswer::OpenedWrite(Err(_))
+            | FsAnswer::OpenedRead(Err(_))
+            | FsAnswer::Closed(_)
+            | FsAnswer::Read(_)
+            | FsAnswer::Renamed(_)
+            | FsAnswer::SyncedDir(_)
+            | FsAnswer::Stat(_)
+            | FsAnswer::Listed(_)
+            | FsAnswer::Removed(_)
+            | FsAnswer::MadeDir(_)
+            | FsAnswer::RemovedDir(_)
+            | FsAnswer::Truncated(_)
+            | FsAnswer::Locked(Ok(LockOutcome::Contended))
+            | FsAnswer::Locked(Err(_))
+            | FsAnswer::Unlocked(_)
+            | FsAnswer::CopiedData(_) => None,
+        }
+    }
+}
+
 impl<'io, 'a> Request for FsRequest<'io, 'a> {
     type Answer<'s> = FsAnswer<'io, 'a, 's>;
 }
@@ -1115,10 +1160,7 @@ trait FileOps<'io> {
     fn exec_flush(
         &mut self,
         req: Flush<'io>,
-    ) -> Result<
-        Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-        Self::Failure,
-    >;
+    ) -> Result<Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>, Self::Failure>;
 
     fn exec_rename_flushed(&mut self, req: RenameFlushed<'io>) -> Result<Result<(), FsError>, Self::Failure>;
 
@@ -1176,10 +1218,7 @@ trait FileOps<'io> {
         &mut self,
         req: Chain<Flush<'io>, SyncDir<'io>>,
     ) -> Result<
-        ChainOutcome<
-            Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-            Result<(), FsError>,
-        >,
+        ChainOutcome<Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>, Result<(), FsError>>,
         Self::Failure,
     > {
         let (first, second) = req.split();

@@ -14,6 +14,12 @@ const fs = std.fs;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 
+const deploy = "deploy/";
+const ladder = "ladder/";
+const know = "know/";
+const cli = "cli/";
+const main_file = "main.zig";
+
 const Entry = struct {
     name: S,
     /// Where the writing starts.
@@ -33,8 +39,8 @@ const entries = [_]Entry{
         .writer = "project/library_names.zig",
         .apart = &.{
             "rust/types/",  "rust/items/", "rust/body/", "rust/flow/", "rust/code/", "rust/mono/",
-            "rust/layout/", "codegen/",    "ir/",        "deploy/",    "ladder/",    "know/",
-            "cli/",         "main.zig",
+            "rust/layout/", "codegen/",    "ir/",        deploy,       ladder,       know,
+            cli,            main_file,
         },
     },
     .{
@@ -43,8 +49,8 @@ const entries = [_]Entry{
         .apart = &.{
             "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig",
             "codegen/executable.zig",     "codegen/jit.zig",              "ir/opt/",
-            "deploy/",                    "ladder/",                      "know/",
-            "cli/",                       "main.zig",
+            deploy,                       ladder,                         know,
+            cli,                          main_file,
         },
     },
     .{
@@ -53,8 +59,8 @@ const entries = [_]Entry{
         .apart = &.{
             "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig",
             "codegen/executable.zig",     "codegen/jit.zig",              "ir/opt/",
-            "deploy/",                    "ladder/",                      "know/",
-            "cli/",                       "main.zig",
+            deploy,                       ladder,                         know,
+            cli,                          main_file,
         },
     },
     .{
@@ -63,14 +69,14 @@ const entries = [_]Entry{
         .apart = &.{
             "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig",
             "codegen/executable.zig",     "codegen/jit.zig",              "ir/opt/",
-            "deploy/",                    "ladder/",                      "know/",
-            "cli/",                       "main.zig",
+            deploy,                       ladder,                         know,
+            cli,                          main_file,
         },
     },
     .{
         .name = "probes",
         .writer = "project/prober.zig",
-        .apart = &.{ "deploy/", "ladder/", "know/", "cli/", "main.zig" },
+        .apart = &.{ deploy, ladder, know, cli, main_file },
     },
     // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
     .{
@@ -93,8 +99,8 @@ const entries = [_]Entry{
         .name = "code",
         .writer = "rust/mono/mod.zig",
         .apart = &.{
-            "rust/body/check/", "rust/body/lower/", "rust/flow/check/", "rust/flow/build/", "deploy/",
-            "ladder/",          "know/",            "cli/",             "main.zig",
+            "rust/body/check/", "rust/body/lower/", "rust/flow/check/", "rust/flow/build/", deploy,
+            ladder,             know,               cli,                main_file,
         },
         .leaves = &.{ "rust/flow/stored.zig", "rust/body/stored.zig" },
         .unseen = &.{ "rust/flow/mod.zig", "rust/body/mod.zig", "rust/flow/held.zig" },
@@ -108,16 +114,16 @@ const entries = [_]Entry{
         .name = "native",
         .writer = "codegen/native.zig",
         .apart = &.{
-            "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/",
-            "ladder/",           "know/",       "cli/",        "main.zig",
+            "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", deploy,
+            ladder,              know,          cli,           main_file,
         },
     },
 };
 
 const above_bodies = [_]S{
     "rust/mono/", "rust/code/", "rust/session.zig", "rust/front.zig", "codegen/",
-    "ir/",        "project/",   "deploy/",          "ladder/",        "know/",
-    "cli/",       "main.zig",
+    "ir/",        "project/",   deploy,             ladder,           know,
+    cli,          main_file,
 };
 
 const File = struct { digest: [32]u8, imports: []const S, errors: []const S };
@@ -382,7 +388,7 @@ pub fn main(init: std.process.Init) !u8 {
         const key = if (keep_bounds) hash(&("keep-bounds".* ++ d)) else d;
         try text.print(a, "pub const {s}: [32]u8 = .{any};\n", .{ e.name, key });
     }
-    const revision = try digest(&tree, .{ .name = "compiler", .writer = "main.zig", .apart = &.{} }) orelse return 1;
+    const revision = try digest(&tree, .{ .name = "compiler", .writer = main_file, .apart = &.{} }) orelse return 1;
     try text.print(a, "pub const revision = \"{x}\";\n", .{&revision});
     if (bad) return 1;
     var out = try Io.Dir.cwd().createFileAtomic(init.io, args[2], .{ .replace = true });

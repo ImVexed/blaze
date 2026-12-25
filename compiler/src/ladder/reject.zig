@@ -27,6 +27,8 @@ const heap = std.heap;
 const mem = std.mem;
 const posix = std.posix;
 
+const tests_folder = "tests";
+
 /// rustc gives this error no number: "lifetime may not live long enough".
 const lifetime = 1;
 
@@ -283,8 +285,8 @@ const Corpus = struct {
     fn add(c: *Corpus, a: A, io: Io, file: S) !void {
         const cwd = Io.Dir.cwd();
         const marker = fs.path.sep_str ++ "ui" ++ fs.path.sep_str;
-        const root = mem.indexOf(u8, file, "tests" ++ marker) orelse return error.ExpectedRustcUiTests;
-        const name = file[root + "tests".len + marker.len ..];
+        const root = mem.indexOf(u8, file, tests_folder ++ marker) orelse return error.ExpectedRustcUiTests;
+        const name = file[root + tests_folder.len + marker.len ..];
         if (decided.has(name)) {
             c.skipped.getPtr(.decided).* += 1;
             return;
@@ -716,7 +718,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
     const cases = corpus.cases.items;
     if (cases.len == 0) return error.EmptyCorpus;
     const library = try Library.load(a, a, io, .own, null);
-    const base = cases[0].file[0 .. mem.indexOf(u8, cases[0].file, "tests").? + "tests".len];
+    const base = cases[0].file[0 .. mem.indexOf(u8, cases[0].file, tests_folder).? + tests_folder.len];
     const answers = try a.alloc([]const Fault, cases.len);
     @memset(answers, &.{});
     try checkAll(a, &library, io, base, cases, answers, if (opts.jobs == 0) 4 else opts.jobs);

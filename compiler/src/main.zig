@@ -16,6 +16,8 @@ const heap = std.heap;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+
+const usage_mark = "usage: ";
 const Package = std.meta.Child(@TypeOf(packages));
 const Bytes = []const u8;
 pub const std_options: std.Options = if (@import("builtin").os.tag == .windows)
@@ -106,7 +108,7 @@ const run_usage =
     "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|audio|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]\n  --grant audio: to play sound. On macOS the program may ask you, under its own name, for the right to hear other programs. It has that only if you say yes, and macOS may remember the answer for the program's path, where a later build lies too.";
 
 fn pkgs(args: []const Bytes, stdout: *Io.Writer) !u8 {
-    if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
+    if (args.len > 1) return diagnose(usage_mark ++ pkgs_usage, .{});
     if (args.len == 0) {
         for (packages) |pkg| try stdout.print("{s}\t{s}\n", .{ pkg.name, pkg.summary });
     } else {
@@ -198,7 +200,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
     const io = init.io;
     if (eq(cmd, "migrate-limits")) return @import("project/migrate_limits.zig").run(io, args, stdout);
     if (eq(cmd, "merge-file") or eq(cmd, "merge-driver")) {
-        if (args.len < 3 or args.len > 4) return diagnose("usage: " ++ merge_usage, .{});
+        if (args.len < 3 or args.len > 4) return diagnose(usage_mark ++ merge_usage, .{});
         return mergeDriver(a, io, args) catch |err| {
             // Git treats statuses through 128 as completed merges with conflicts.
             try stderr.print("blaze merge-file: {s}: {t}\n", .{ args[1], err });
@@ -232,7 +234,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
     if (eq(cmd, "from-cargo")) {
         const compare = args.len != 0 and eq(args[0], "--compare");
         const given = args[@intFromBool(compare)..];
-        for (given) |arg| if (mem.startsWith(u8, arg, "-")) return diagnose("usage: " ++ from_cargo_usage, .{});
+        for (given) |arg| if (mem.startsWith(u8, arg, "-")) return diagnose(usage_mark ++ from_cargo_usage, .{});
         const dirs = try a.dupe(Bytes, if (given.len == 0) &.{"."} else given);
         for (dirs) |*dir| dir.* = try Io.Dir.cwd().realPathFileAlloc(io, dir.*, a);
         return @import("project/package.zig").fromCargo(a, io, dirs, compare, stdout);
@@ -248,7 +250,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
         const capture = args.len != 0 and eq(args[0], "--script-inputs");
         var o = commands.BuildOptions.parse(args[@intFromBool(capture)..]) orelse
-            return diagnose("usage: " ++ build_usage, .{});
+            return diagnose(usage_mark ++ build_usage, .{});
         var report: commands.ScriptInputs = .{ .a = a, .out = stdout };
         if (capture) o.script_inputs = &report;
         return projectCommand(a, io, .{ .build = o }, stderr, json, ci);
@@ -261,7 +263,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *Io.Writer, stde
     if (eq(cmd, "run")) {
         if (try @import("cli/call.zig").shell(a, io, args, stderr, null)) |status| return status;
         const end = beforeArguments(args);
-        var o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose("usage: " ++ run_usage, .{});
+        var o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose(usage_mark ++ run_usage, .{});
         const name = o.build.dir;
         if (o.saved and !catalogName(name)) {
             return diagnose("--use-grants requires a catalog name. See blaze pkgs.", .{});
@@ -535,7 +537,7 @@ fn question(
         if (eq(arg, "--json")) json = true;
     }
     if (eq(cmd, "check")) {
-        var o = commands.checkOptions(args) orelse return usageError(stderr, "usage: " ++ check_usage, .{});
+        var o = commands.checkOptions(args) orelse return usageError(stderr, usage_mark ++ check_usage, .{});
         o.stays = state != null;
         return projectCommand(a, io, .{ .check = o }, stderr, json, ci);
     }
@@ -551,7 +553,7 @@ fn question(
     if (eq(cmd, "test")) {
         const end = beforeArguments(args);
         var o = try commands.TestOptions.parse(a, args[0..end]) orelse
-            return usageError(stderr, "usage: " ++ test_usage, .{});
+            return usageError(stderr, usage_mark ++ test_usage, .{});
         o.build.stays = state != null;
         if (o.inventory or o.list) o.events = stdout;
         if (state != null) o.capture = if (o.events != null) stderr else stdout;

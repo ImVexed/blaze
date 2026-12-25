@@ -5,6 +5,9 @@ const S = @import("model.zig").S;
 const mem = std.mem;
 const testing = std.testing;
 
+const reliable_f16 = "target_has_reliable_f16";
+const reliable_f16_math = "target_has_reliable_f16_math";
+
 /// Build scripts, macro crates and what they use run while a crate is built.
 pub const Side = enum { host, target };
 
@@ -197,8 +200,8 @@ const apple = [_]S{
     "target_has_atomic=\"128\"",
     "target_has_atomic_load_store=\"128\"",
     "target_has_atomic_primitive_alignment=\"128\"",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
+    reliable_f16,
+    reliable_f16_math,
     "target_object_format=\"mach-o\"",
     "target_os=\"macos\"",
     "target_vendor=\"apple\"",
@@ -226,8 +229,8 @@ const windows = [_]S{
 };
 const linux = [_]S{
     "target_family=\"unix\"",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
+    reliable_f16,
+    reliable_f16_math,
     "target_object_format=\"elf\"",
     "target_os=\"linux\"",
     "target_vendor=\"unknown\"",
@@ -244,8 +247,8 @@ const wasm = [_]S{
     "target_feature=\"nontrapping-fptoint\"",
     "target_feature=\"reference-types\"",
     "target_feature=\"sign-ext\"",
-    "target_has_reliable_f16",
-    "target_has_reliable_f16_math",
+    reliable_f16,
+    reliable_f16_math,
     "target_object_format=\"wasm\"",
     "target_pointer_width=\"32\"",
     "target_vendor=\"unknown\"",
@@ -317,8 +320,8 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
     }) },
     .{ .triple = "x86_64-pc-windows-msvc", .cfg = &(common ++ aborts ++ native ++ intel ++ windows ++ [_]S{
         "target_env=\"msvc\"",
-        "target_has_reliable_f16",
-        "target_has_reliable_f16_math",
+        reliable_f16,
+        reliable_f16_math,
     }) },
     .{ .triple = "x86_64-pc-windows-gnu", .cfg = &(common ++ aborts ++ native ++ intel ++ windows ++ [_]S{
         "target_env=\"gnu\"",

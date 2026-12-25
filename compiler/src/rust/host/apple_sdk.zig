@@ -14,6 +14,8 @@ const join = path.join;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 
+const blanks = " \t";
+
 pub const Sdk = struct {
     /// Canonical.
     dir: S,
@@ -221,18 +223,18 @@ pub const Finder = struct {
         var list: ArrayList(Named) = .empty;
         var lines = mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| {
-            var rest = mem.trimStart(u8, line, " \t");
+            var rest = mem.trimStart(u8, line, blanks);
             if (rest.len == 0 or rest[0] != '#') continue;
-            rest = mem.trimStart(u8, rest[1..], " \t");
+            rest = mem.trimStart(u8, rest[1..], blanks);
             for ([_]S{ "include_next", "include", "import" }) |word| {
                 if (!mem.startsWith(u8, rest, word)) continue;
-                try add(keep, &list, mem.trimStart(u8, rest[word.len..], " \t"));
+                try add(keep, &list, mem.trimStart(u8, rest[word.len..], blanks));
                 break;
             } else {
                 const ask = "__has_include(";
                 while (mem.find(u8, rest, ask)) |start| {
                     rest = rest[start + ask.len ..];
-                    try add(keep, &list, mem.trimStart(u8, rest, " \t"));
+                    try add(keep, &list, mem.trimStart(u8, rest, blanks));
                 }
             }
         }

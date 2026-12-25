@@ -42,6 +42,9 @@ const debug = std.debug;
 const fs = std.fs;
 const heap = std.heap;
 const mem = std.mem;
+
+const cargo_toml = "Cargo.toml";
+const caller_name = "caller";
 const Digest = [32]u8;
 const Hash = std.crypto.hash.Blake3;
 const join = std.fs.path.join;
@@ -415,7 +418,7 @@ const Run = struct {
         } else narrow: {
             const text = Dir.cwd().readFileAlloc(
                 io,
-                try join(r.a, &.{ package, "Cargo.toml" }),
+                try join(r.a, &.{ package, cargo_toml }),
                 r.a,
                 .limited(4 << 20),
             ) catch |err| switch (err) {
@@ -423,13 +426,13 @@ const Run = struct {
                 else => return err,
             };
             var h = Hash.init(.{});
-            cache.add(&h, if (text == null) "none" else "Cargo.toml");
+            cache.add(&h, if (text == null) "none" else cargo_toml);
             cache.add(&h, text orelse "");
             const digest = cache.finish(&h);
             const dir = try join(r.a, &.{ r.caller.macros.home, "manifests", &std.fmt.bytesToHex(digest, .lower) });
             try Dir.cwd().createDirPath(io, dir);
             if (text) |bytes| {
-                const path = try join(r.a, &.{ dir, "Cargo.toml" });
+                const path = try join(r.a, &.{ dir, cargo_toml });
                 if (Dir.cwd().access(io, path, .{})) |_| {} else |err| switch (err) {
                     error.FileNotFound => {
                         var tmp = try Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
@@ -714,7 +717,7 @@ const Run = struct {
         defer Dir.cwd().deleteTree(m.io, out) catch |err| debug.print("{s}: {t}\n", .{ out, err });
         const manifest: []const Env = &.{.{
             .name = "CARGO_MANIFEST_PATH",
-            .value = try join(a, &.{ g.source, "Cargo.toml" }),
+            .value = try join(a, &.{ g.source, cargo_toml }),
         }};
         const seen = try mem.concat(a, Env, &.{ r.env, manifest });
         var reads: []const S = &.{};
@@ -1071,13 +1074,13 @@ const Fixture = struct {
         try Dir.cwd().writeFile(t.io, .{ .sub_path = path, .data = text });
         const units = [_]Unit{
             unit("m", dir, .proc_macro, &.{}),
-            unit("caller", dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}),
+            unit(caller_name, dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}),
         };
         const asks = try m.expander(a, &units, &.{ lib, null }, 1, &.{}, null);
         const c = try names.build(a, .{
             .symbols = syms,
             .id = @fromBackingInt(1),
-            .name = "caller",
+            .name = caller_name,
             .file = path,
             .read = read,
             .edition = .rust2021,
@@ -1121,7 +1124,7 @@ fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
         Unit,
         &.{
             Fixture.unit("m", dir, .proc_macro, &.{}),
-            Fixture.unit("caller", dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}),
+            Fixture.unit(caller_name, dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}),
         },
     );
     const built = try a.dupe(?*const Crate, &.{ lib, null });
@@ -1129,7 +1132,7 @@ fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
     c.* = try names.build(a, .{
         .symbols = syms,
         .id = @fromBackingInt(1),
-        .name = "caller",
+        .name = caller_name,
         .file = path,
         .read = Fixture.read,
         .edition = .rust2021,

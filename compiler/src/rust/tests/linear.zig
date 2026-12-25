@@ -7,6 +7,14 @@ const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
 
+const linear_drop = "linear_drop";
+const unhandled = "unhandled";
+const conflict = "conflict";
+const dangling = "dangling";
+const linear_context = "linear_context";
+const lifetime = "lifetime";
+const accepted = "accepted";
+
 const header = mono.reduced[0..mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
     \\#[lang="drop"] trait D { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="manually_drop"] struct Keep<T> { value: T }
@@ -42,29 +50,29 @@ const cases = [_]Case{
         "fn choose(t: Token, b: bool) { if b { consume(t); } else { consume(t); } }",
         "choose(Token(3), true); 0",
     },
-    .{ "linear_drop", "", "let _t = Token(1); 0" },
-    .{ "linear_drop", "", "let _ = open(); 0" },
-    .{ "linear_drop", "fn choose(t: Token, b: bool) { if b { consume(t); } }", "choose(Token(3), true); 0" },
-    .{ "linear_drop", "", "let mut t = Token(1); t = Token(2); consume(t); 0" },
+    .{ linear_drop, "", "let _t = Token(1); 0" },
+    .{ linear_drop, "", "let _ = open(); 0" },
+    .{ linear_drop, "fn choose(t: Token, b: bool) { if b { consume(t); } }", "choose(Token(3), true); 0" },
+    .{ linear_drop, "", "let mut t = Token(1); t = Token(2); consume(t); 0" },
     .{ null, "", "let mut t = Token(1); consume(t); t = Token(2); consume(t); 0" },
-    .{ "linear_drop", "", "let t = Token(1); let mut i = 0; loop { if i == 3 { return 0; } i += 1; }" },
+    .{ linear_drop, "", "let t = Token(1); let mut i = 0; loop { if i == 3 { return 0; } i += 1; }" },
     // Destructuring ends the value; only `..` leaves something unsaid.
     .{ null, "", "end(open())" },
     .{ null, "", "let Wrap { t, n } = Wrap { t: open(), n: 2 }; consume(t); n" },
-    .{ "linear_drop", "", "let Wrap { n, .. } = Wrap { t: open(), n: 2 }; n" },
-    .{ "linear_drop", "", "let Wrap { t: _, n } = Wrap { t: open(), n: 2 }; n" },
+    .{ linear_drop, "", "let Wrap { n, .. } = Wrap { t: open(), n: 2 }; n" },
+    .{ linear_drop, "", "let Wrap { t: _, n } = Wrap { t: open(), n: 2 }; n" },
     // Held in structs, tuples and arrays, and moved out in parts.
-    .{ "linear_drop", "", "let _w = Wrap { t: open(), n: 2 }; 0" },
+    .{ linear_drop, "", "let _w = Wrap { t: open(), n: 2 }; 0" },
     .{ null, "", "let w = Wrap { t: open(), n: 2 }; consume(w.t); w.n" },
-    .{ "linear_drop", "", "let p = Pair { a: open(), b: open() }; consume(p.a); 0" },
+    .{ linear_drop, "", "let p = Pair { a: open(), b: open() }; consume(p.a); 0" },
     .{ null, "", "let p = Pair { a: open(), b: open() }; consume(p.a); consume(p.b); 0" },
-    .{ "linear_drop", "", "let p = (open(), 3); p.1" },
+    .{ linear_drop, "", "let p = (open(), 3); p.1" },
     .{ null, "", "let p = (open(), 3); consume(p.0); p.1" },
-    .{ "linear_drop", "", "let _a = [open()]; 0" },
+    .{ linear_drop, "", "let _a = [open()]; 0" },
     // The variant decides what is owed.
     .{ null, "", "match Some(open()) { Some(t) => consume(t), None => {} } 0" },
-    .{ "linear_drop", "", "match Some(open()) { Some(_) => {}, None => {} } 0" },
-    .{ "linear_drop", "", "if let None = Some(open()) { 1 } else { 0 }" },
+    .{ linear_drop, "", "match Some(open()) { Some(_) => {}, None => {} } 0" },
+    .{ linear_drop, "", "if let None = Some(open()) { 1 } else { 0 }" },
     .{ null, "fn maybe(o: Option<Token>)->i32 { if let Some(t) = o { end(t) } else { 0 } }", "maybe(Some(open()))" },
     .{ null, "", "let _n: Option<Token> = None; 0" },
     .{ null, "", "let mut o: Option<Token> = None; o = Some(open()); match o { Some(t) => end(t), None => 0 }" },
@@ -75,7 +83,7 @@ const cases = [_]Case{
         "f(B::P(open(), false)) + f(B::P(open(), true)) + f(B::Q(open(), false))",
     },
     .{
-        "linear_drop",
+        linear_drop,
         either ++ "fn f(b: B)->i32 { if let B::P(t, true) | B::Q(t, _) = b { end(t) } else { 0 } }",
         "f(B::Q(open(), false))",
     },
@@ -92,7 +100,7 @@ const cases = [_]Case{
         "f((B::P(open(), true), B::Q(open(), true)))",
     },
     .{
-        "linear_drop",
+        linear_drop,
         either ++ "fn f(b: B)->i32 { match b { B::P(t, true) | B::Q(t, _) => end(t), B::P(_, _) => 0 } }",
         "f(B::P(open(), false))",
     },
@@ -113,11 +121,11 @@ const cases = [_]Case{
     .{ null, "", "match fails(true) { Ok(_) => 1, Err(E::Lost | E::Busy(_)) => 0 }" },
     .{ null, "", "match fails(true) { Ok(_) | Err(E::Busy(_)) => 1, Err(E::Lost) => 0 }" },
     .{ null, "", "match fails(true) { Err(E::Lost) | Err(E::Busy(_)) => 1, Ok(_) => 0 }" },
-    .{ "unhandled", "", "match fails(true) { Ok(_) => 1, Err(_) => 0 }" },
-    .{ "unhandled", "", "match fails(true) { Ok(_) => 1, Err(E::Lost) => 0, Err(_) => 1 }" },
-    .{ "unhandled", "", "match fails(true) { Ok(_) => 1, Err(E::Lost) | Err(_) => 1 }" },
-    .{ "unhandled", "", "let _ = fails(true); 0" },
-    .{ "unhandled", "", "fails(true); 0" },
+    .{ unhandled, "", "match fails(true) { Ok(_) => 1, Err(_) => 0 }" },
+    .{ unhandled, "", "match fails(true) { Ok(_) => 1, Err(E::Lost) => 0, Err(_) => 1 }" },
+    .{ unhandled, "", "match fails(true) { Ok(_) => 1, Err(E::Lost) | Err(_) => 1 }" },
+    .{ unhandled, "", "let _ = fails(true); 0" },
+    .{ unhandled, "", "fails(true); 0" },
     .{
         null,
         "fn up(b: bool)->Result<(), E> { match fails(b) { Ok(_) => {}, Err(e) => return Err(e) } Ok(()) }",
@@ -130,22 +138,22 @@ const cases = [_]Case{
         "match f(true) { Ok(_) => 1, Err(n) => n }",
     },
     .{
-        "linear_drop",
+        linear_drop,
         "fn f(b: bool)->Result<(), i32> { let g = Guard(1); if b { return Ok(()); } close(g); Ok(()) }",
         "match f(true) { Ok(_) => 1, Err(n) => n }",
     },
     .{
-        "linear_drop",
+        linear_drop,
         "fn f(b: bool)->Result<(), i32> { let g = Token(1); if b { return Err(1); } consume(g); Ok(()) }",
         "match f(true) { Ok(_) => 1, Err(n) => n }",
     },
     // A place that does not own its contents would lose the value.
-    .{ "linear_drop", "", "let _k = Keep { value: open() }; 0" },
+    .{ linear_drop, "", "let _k = Keep { value: open() }; 0" },
     .{ "linear_overwrite", "fn set(p: &mut Token) { *p = Token(2); }", "let mut t = open(); set(&mut t); end(t)" },
     .{ null, "fn peek(p: &Token)->i32 { p.0 }", "let t = open(); let n = peek(&t); consume(t); n" },
-    .{ "linear_drop", "struct V<T> { p: *const T, o: Owns<T> } fn ends(v: V<Token>)->i32 { 0 }", "0" },
+    .{ linear_drop, "struct V<T> { p: *const T, o: Owns<T> } fn ends(v: V<Token>)->i32 { 0 }", "0" },
     // A closure body is its own flow.
-    .{ "linear_drop", "", "let _f = |x: i32| { let _t = Token(x); 0 }; 0" },
+    .{ linear_drop, "", "let _f = |x: i32| { let _t = Token(x); 0 }; 0" },
     .{ null, "", "let _f = |x: i32| { consume(Token(x)); 0 }; 0" },
     .{ "LinearCopy", "#[blaze::linear] struct Bad(i32); impl Duplicable for Bad {}", "let _b = Bad(1); 0" },
 };
@@ -155,7 +163,7 @@ const instances = [_]Case{
     .{ null, "", "drop(1); 0" },
     // Only substitution reveals the exclusive borrow at the end of f.
     .{
-        "conflict",
+        conflict,
         contexts ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { &h.0 }",
         "let mut h = Heap(0); *f(&mut h, Buf(1))",
     },
@@ -168,7 +176,7 @@ const instances = [_]Case{
         "let x = 1; f(&Hd(&x), &Hd(&x))",
     },
     .{
-        "conflict",
+        conflict,
         contexts ++
             alike ++
             "fn f<'r, T, B: Al, V: Al>(h: &'r mut Heap, value: T, b: &B, v: &V) -> &'r i32 { let _e = Er::new(b); &h.0 }",
@@ -176,10 +184,10 @@ const instances = [_]Case{
     },
     // What ends the value is a local `Hd`, and the bound of `B` is about one that the caller has.
     .{ null, contexts ++ alike ++ "impl<'a> Long for Hd<'a> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
-    .{ "dangling", contexts ++ alike ++ "impl Long for Hd<'static> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
+    .{ dangling, contexts ++ alike ++ "impl Long for Hd<'static> {}" ++ ends, "f(Both(Hd(&1), 2), Slow(1))" },
     // The impl makes the local lifetime the caller's.
     .{
-        "dangling",
+        dangling,
         contexts ++
             alike ++
             pairs ++
@@ -200,7 +208,7 @@ const instances = [_]Case{
     },
     // Here the local one would have to outlive the caller's.
     .{
-        "dangling",
+        dangling,
         contexts ++
             alike ++
             pairs ++
@@ -212,7 +220,7 @@ const instances = [_]Case{
     // A loss: this one is right. The impl has a condition, so only the bound of `B` is asked, and it is about the
     // caller's lifetimes.
     .{
-        "dangling",
+        dangling,
         contexts ++
             alike ++
             pairs ++
@@ -247,14 +255,14 @@ const instances = [_]Case{
         contexts ++ walks ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { let mut w = h.walk(); w.step() }",
         "let mut h = Heap(0); *f(&mut h, Buf(1))",
     },
-    .{ "linear_drop", "", "drop(open()); 0" },
-    .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
-    .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
+    .{ linear_drop, "", "drop(open()); 0" },
+    .{ linear_drop, "", "drop(Wrap { t: open(), n: 1 }); 0" },
+    .{ linear_drop, "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
     // What a trait names is known only in each instance. The function that ends it says nothing of a linear value.
     .{ null, race ++ plain ++ "impl Branch for One { type Out = i32; fn poll(self)->i32 { 1 } }", "either(One, One)" },
     .{
-        "linear_drop",
+        linear_drop,
         race ++ plain ++ "impl Branch for One { type Out = Token; fn poll(self)->Token { open() } }",
         "either(One, One)",
     },
@@ -341,10 +349,10 @@ const teardowns = [_]Case{
     .{ null, "fn f(h: &mut Heap, b: bool) -> i32 { let x = Buf(1); if b { return 1; } free(x, h); 2 }", "0" },
     .{ null, "", "let h = Heap(0); let mut i = 0; loop { let _s = Slot(i); if i == 3 { return 0; } i += 1; }" },
     // Nothing in scope provides it, or it cannot be borrowed so.
-    .{ "linear_drop", "", "let _b = Buf(1); 0" },
-    .{ "linear_drop", "", "let _b = Buf(1); let mut h = Heap(0); 0" },
-    .{ "linear_drop", "", "let h = Heap(0); let _b = Buf(1); 0" },
-    .{ "linear_drop", "fn f(h: &Heap) { let _b = Buf(1); }", "0" },
+    .{ linear_drop, "", "let _b = Buf(1); 0" },
+    .{ linear_drop, "", "let _b = Buf(1); let mut h = Heap(0); 0" },
+    .{ linear_drop, "", "let h = Heap(0); let _b = Buf(1); 0" },
+    .{ linear_drop, "fn f(h: &Heap) { let _b = Buf(1); }", "0" },
     // A panic alone loses it. Its caller ends it otherwise.
     .{
         null,
@@ -356,14 +364,14 @@ const teardowns = [_]Case{
         "fn other() -> i32 { 1 } struct Two { a: Buf, n: i32 } fn f() -> Two { Two { a: Buf(1), n: other() } }",
         "let mut h = Heap(0); let t = f(); free(t.a, &mut h); 0",
     },
-    .{ "linear_drop", "fn other() {} fn f() { let b = Buf(1); other(); }", "f(); 0" },
+    .{ linear_drop, "fn other() {} fn f() { let b = Buf(1); other(); }", "f(); 0" },
     // Two could, and none is preferred.
-    .{ "linear_context", "", "let mut g = Heap(0); let mut h = Heap(0); let _b = Buf(1); 0" },
-    .{ "linear_context", "fn f(g: &Heap, h: &Heap) { let _s = Slot(1); }", "0" },
+    .{ linear_context, "", "let mut g = Heap(0); let mut h = Heap(0); let _b = Buf(1); 0" },
+    .{ linear_context, "fn f(g: &Heap, h: &Heap) { let _s = Slot(1); }", "0" },
     // A hidden binding is no second choice.
     .{ null, "fn f(h: &Heap) { let h = h; let _s = Slot(1); }", "f(&Heap(0)); 0" },
     .{ null, "", "let mut g = Heap(0); let mut g = Heap(0); let _b = Buf(1); 0" },
-    .{ "linear_context", "fn f(g: &Heap, h: &Heap, k: &Heap) { let g = h; let _s = Slot(1); }", "0" },
+    .{ linear_context, "fn f(g: &Heap, h: &Heap, k: &Heap) { let g = h; let _s = Slot(1); }", "0" },
     .{ null, "fn f(g: &Heap, h: &Heap) { let g = h; let _s = Slot(1); }", "0" },
     .{ null, "fn f(g: &mut Heap, h: &mut Heap) { let b = Buf(1); free(b, g); }", "0" },
     // The context is used where the value ends, and only if it is still owed.
@@ -386,7 +394,7 @@ const teardowns = [_]Case{
         "let mut h = Heap(0); let _b = Buf(1); other(); eat(h); other(); 0",
     },
     .{ null, "fn other() {} fn f(h: &mut Heap) -> &i32 { let b = Buf(1); other(); free(b, h); other(); &h.0 }", "0" },
-    .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); &h.0 }", "0" },
+    .{ conflict, "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); &h.0 }", "0" },
     .{ null, "fn f(h: &mut Heap) -> &i32 { let b = Buf(1); free(b, h); &h.0 }", "0" },
     // One with a teardown ends as a whole or is taken apart as a whole, also where the rest is only numbers.
     .{ null, both ++ "fn f(p: Both, h: &mut Heap) { let Both { a, b: _ } = p; free(a, h); }", "0" },
@@ -402,41 +410,41 @@ const teardowns = [_]Case{
     },
     .{ null, "struct Two { a: Buf, b: Buf } fn f(h: &mut Heap, t: Two) { let Two { a, .. } = t; }", "0" },
     .{
-        "linear_drop",
+        linear_drop,
         "struct Two { a: Buf, b: Token }",
         "let mut h = Heap(0); let _t = Two { a: Buf(1), b: Token(2) }; 0",
     },
     .{
-        "linear_context",
+        linear_context,
         "struct Two { a: Buf, b: i32 }",
         "let mut g = Heap(0); let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0",
     },
     // The author who marks the struct decides how it ends.
     .{
-        "linear_drop",
+        linear_drop,
         "#[blaze::linear] struct Two { a: Buf, b: i32 }",
         "let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0",
     },
     // Neither an element nor the payload of a variant has a drop of its own.
-    .{ "linear_drop", "", "let mut h = Heap(0); let _t = [Buf(1)]; 0" },
-    .{ "linear_drop", "", "let mut h = Heap(0); let _t = Some(Buf(1)); 0" },
+    .{ linear_drop, "", "let mut h = Heap(0); let _t = [Buf(1)]; 0" },
+    .{ linear_drop, "", "let mut h = Heap(0); let _t = Some(Buf(1)); 0" },
     .{
         null,
         "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}",
         "0",
     },
     .{ null, pool ++ "fn f<'a>(p: &mut Pool<&'a i32>, value: Own<&'a i32>) {}", "0" },
-    .{ "lifetime", pool ++ "fn f<'a, 'b>(p: &mut Pool<&'a i32>, value: Own<&'b i32>) {}", "0" },
+    .{ lifetime, pool ++ "fn f<'a, 'b>(p: &mut Pool<&'a i32>, value: Own<&'b i32>) {}", "0" },
     .{
-        "lifetime",
+        lifetime,
         brands ++
             "impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a, 'b>(d: &Dev<'a>, value: Mem<'b>) {}",
         "0",
     },
     .{ null, bounded ++ "fn f<'a: 'b, 'b>(d: &Dev<'b>, value: Mem<'a>) {}", "0" },
-    .{ "lifetime", bounded ++ "fn f<'a, 'b>(d: &Dev<'b>, value: Mem<'a>) {}", "0" },
+    .{ lifetime, bounded ++ "fn f<'a, 'b>(d: &Dev<'b>, value: Mem<'a>) {}", "0" },
     .{
-        "conflict",
+        conflict,
         "#[blaze::linear] struct Loan<'a>(&'a i32); impl<'a> With<&mut Heap> for Loan<'a> { fn end(self, _h: &mut Heap) { let Loan(_) = self; } } fn f(h: &mut Heap) { let value = Loan(&h.0); }",
         "0",
     },
@@ -446,16 +454,16 @@ const teardowns = [_]Case{
         "0",
     },
     .{
-        "lifetime",
+        lifetime,
         "#[blaze::linear] struct Block<A>(A); impl<A: Duplicable + 'static> With<A> for Block<A> { fn end(self, _a: A) { let Block(_) = self; } } fn f<A: Duplicable>(a: A, value: Block<A>) {}",
         "0",
     },
     .{
-        "linear_drop",
+        linear_drop,
         "#[blaze::linear] struct Mem(i32); impl With<&'static Heap> for Mem { fn end(self, _d: &'static Heap) { let Mem(_) = self; } } fn f(d: &Heap) { let _m = Mem(1); }",
         "0",
     },
-    .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); let r = &h.0; r }", "0" },
+    .{ conflict, "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); let r = &h.0; r }", "0" },
     .{ null, "fn f(h: &Heap) -> &i32 { let _s = Slot(1); &h.0 }", "0" },
     // A value that has moved holds no borrow at the end that it shares with another way out.
     .{
@@ -655,13 +663,13 @@ pub fn run(table: []const Case, comptime generic: bool) !void {
             if (c.faults().len != 0) break :blk @tagName(c.faults()[0].code);
             break :blk try bodies(a, &session, c);
         };
-        if (mem.eql(u8, case[0] orelse "accepted", actual orelse "accepted")) continue;
+        if (mem.eql(u8, case[0] orelse accepted, actual orelse accepted)) continue;
         failed += 1;
         debug.print("{s}\n{s}\n  want {s}, got {s}\n", .{
             case[1],
             case[2],
-            case[0] orelse "accepted",
-            actual orelse "accepted",
+            case[0] orelse accepted,
+            actual orelse accepted,
         });
     }
     try testing.expectEqual(0, failed);

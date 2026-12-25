@@ -13,15 +13,33 @@ pub struct AsciiSet {
 }
 
 impl AsciiSet {
+    const fn insert(&mut self, ascii: usize) {
+        self.columns[ascii & 15] |= 1 << (ascii >> 4);
+    }
+
+    /// Select ASCII bytes whose entry in a byte classification table is nonzero.
+    /// Missing entries and entries at indices 128 and above never match.
+    pub const fn from_table(table: &[u8]) -> Self {
+        let mut set = Self { columns: [0; 16] };
+        let mut i = 0usize;
+        while i < 128 && i < table.len() {
+            if table[i] != 0 {
+                set.insert(i);
+            }
+            i += 1;
+        }
+        set
+    }
+
     /// Ask about each ASCII byte once, in order.
     pub fn new(mut includes: impl FnMut(u8) -> bool) -> Self {
-        let mut columns = [0u8; 16];
+        let mut set = Self { columns: [0; 16] };
         for byte in 0..128u8 {
             if includes(byte) {
-                columns[usize::from(byte & 15)] |= 1 << (byte >> 4);
+                set.insert(usize::from(byte));
             }
         }
-        Self { columns }
+        set
     }
 
     /// One bit for each matching lane. Bit zero is the first byte.
@@ -116,8 +134,7 @@ impl ByteMask {
 
     #[inline]
     fn last(self, bits: u64) -> Option<usize> {
-        (bits != 0)
-            .then(|| (63 - bits.leading_zeros().widen_to::<usize>()) / usize::from(self.stride))
+        (bits != 0).then(|| (63 - bits.leading_zeros().widen_to::<usize>()) / usize::from(self.stride))
     }
 
     #[inline]
@@ -161,11 +178,7 @@ impl ByteMask {
 
     /// Visits set lanes in input order, stopping at the first error.
     #[inline]
-    pub fn try_for_each_set<E>(
-        self,
-        base: usize,
-        mut f: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<(), E> {
+    pub fn try_for_each_set<E>(self, base: usize, mut f: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
         let mut bits = self.bits;
         while let Some(lane) = self.first(bits) {
             if let Some(at) = base.checked_add(lane) {
@@ -263,6 +276,6 @@ pub const fn is_hardware_simd_active() -> bool {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod tests;

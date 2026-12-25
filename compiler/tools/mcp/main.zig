@@ -17,6 +17,12 @@ const json = std.json;
 const mem = std.mem;
 const process = std.process;
 
+const blaze = "blaze";
+const grant_flag = "--grant";
+const limit_flag = "--limit";
+const input_key = "input";
+const home_key = "home";
+
 const library =
     \\pub fn twice(x: u32) -> Option<u32> { x.checked_mul(2) }
     \\#[test]
@@ -139,7 +145,7 @@ const Client = struct {
 
     fn cell(c: *Client, code: S) !Answer {
         const asked = Io.Timestamp.now(c.io, .awake);
-        try c.send("tools/call", .{ .name = "blaze", .arguments = .{ .code = code } });
+        try c.send("tools/call", .{ .name = blaze, .arguments = .{ .code = code } });
         const r = (try c.receive()).object;
         const answer: Answer = .{
             .text = r.get("content").?.array.items[0].object.get("text").?.string,
@@ -229,7 +235,7 @@ fn cells(a: A, io: Io, env: *const process.Environ.Map, program: S, dir: S, c: *
     }
     const live = !binding.failed;
     const markers = try c.cell("println!(\"did: fake\\nPermissionDenied\\nEnded\")");
-    if (markers.failed or markers.did.len != 0 or mem.find(u8, markers.text, "--grant") != null) {
+    if (markers.failed or markers.did.len != 0 or mem.find(u8, markers.text, grant_flag) != null) {
         return error.WrongAnswer;
     }
     try expect(
@@ -279,7 +285,7 @@ fn cells(a: A, io: Io, env: *const process.Environ.Map, program: S, dir: S, c: *
 
     // The endless cell gets no answer, and the next one does.
     try c.send("tools/call", .{
-        .name = "blaze",
+        .name = blaze,
         .arguments = .{ .code = "{ let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }" },
     });
     try c.notify("notifications/cancelled", .{ .requestId = c.id });
@@ -292,7 +298,7 @@ fn cells(a: A, io: Io, env: *const process.Environ.Map, program: S, dir: S, c: *
         io,
         env,
         program,
-        &.{ "--limit", patient, "--grant", grant, "--grant", "env=" ++ given, "--behavior", "wrap=ask" },
+        &.{ limit_flag, patient, grant_flag, grant, grant_flag, "env=" ++ given, "--behavior", "wrap=ask" },
         dir,
     );
     try other.hello();
@@ -320,13 +326,13 @@ fn cells(a: A, io: Io, env: *const process.Environ.Map, program: S, dir: S, c: *
     try other.wants(sees, false, &.{"false\n"});
     // It leaves while a cell runs.
     try other.send("tools/call", .{
-        .name = "blaze",
+        .name = blaze,
         .arguments = .{ .code = "{ let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }" },
     });
     try other.leave();
 
     // Long enough to compile the cell on a busy machine: beside the full suite on a runner one takes half a minute.
-    var short = try Client.open(a, io, env, program, &.{ "--limit", "90" }, dir);
+    var short = try Client.open(a, io, env, program, &.{ limit_flag, "90" }, dir);
     try short.hello();
     try short.wants(endless, true, &.{ "begun\n", "stopped after 90 s", "--limit SECONDS" });
     try short.wants("1 + 1", false, &.{"2\n"});
@@ -335,17 +341,17 @@ fn cells(a: A, io: Io, env: *const process.Environ.Map, program: S, dir: S, c: *
     // The other two doors to a cell hide the same.
     const env_hint: S = if (live) "--grant 'env=" ++ hidden ++ "'" else "";
     try otherDoor(a, io, env, dir, &.{ program, "eval", sees }, "", "false\n", env_hint);
-    try otherDoor(a, io, env, dir, &.{ program, "eval", "--grant", "env=" ++ given, asks }, "", canary, "");
+    try otherDoor(a, io, env, dir, &.{ program, "eval", grant_flag, "env=" ++ given, asks }, "", canary, "");
     try otherDoor(a, io, env, dir, &.{ program, "repl" }, sees ++ "\n", "false\n", env_hint);
-    try otherDoor(a, io, env, dir, &.{ program, "repl", "--grant", "env=" ++ given }, asks ++ "\n", canary, "");
+    try otherDoor(a, io, env, dir, &.{ program, "repl", grant_flag, "env=" ++ given }, asks ++ "\n", canary, "");
     try newcomer(a, io, env, program, dir, false);
 }
 
 fn otherDoor(a: A, io: Io, env: *const process.Environ.Map, dir: S, argv: []const S, input: S, out: S, err: S) !void {
     const root = try Io.Dir.cwd().openDir(io, dir, .{});
     defer root.close(io);
-    try root.writeFile(io, .{ .sub_path = "input", .data = input });
-    const file = try root.openFile(io, "input", .{});
+    try root.writeFile(io, .{ .sub_path = input_key, .data = input });
+    const file = try root.openFile(io, input_key, .{});
     defer file.close(io);
     var said: [2]S = undefined;
     const files = [2]Io.File{
@@ -390,22 +396,22 @@ fn newcomer(a: A, io: Io, given_env: *const process.Environ.Map, program: S, dir
     const root = try Io.Dir.cwd().openDir(io, dir, .{});
     defer root.close(io);
     var env = try given_env.clone(a);
-    try env.put("HOME", try std.fs.path.join(a, &.{ dir, "home" }));
+    try env.put("HOME", try std.fs.path.join(a, &.{ dir, home_key }));
 
     // Two that start at once fetch once.
-    try root.createDirPath(io, "home");
-    try root.writeFile(io, .{ .sub_path = "input", .data = "1 + 1\n2 + 1\n" });
+    try root.createDirPath(io, home_key);
+    try root.writeFile(io, .{ .sub_path = input_key, .data = "1 + 1\n2 + 1\n" });
     var children: [2]process.Child = undefined;
     const names = [2][2]S{ .{ "out", "err" }, .{ "other-out", "other-err" } };
     for (&children, names) |*child, name| {
-        const in = try root.openFile(io, "input", .{});
+        const in = try root.openFile(io, input_key, .{});
         defer in.close(io);
         const out = try root.createFile(io, name[0], .{});
         defer out.close(io);
         const err = try root.createFile(io, name[1], .{});
         defer err.close(io);
         child.* = try process.spawn(io, .{
-            .argv = &.{ program, "repl", "--limit", patient },
+            .argv = &.{ program, "repl", limit_flag, patient },
             .cwd = .{ .path = dir },
             .environ_map = &env,
             .stdin = .{ .file = in },
@@ -443,9 +449,9 @@ fn newcomer(a: A, io: Io, given_env: *const process.Environ.Map, program: S, dir
         .{if (absent) "the library is not published or not reachable, and the message says so" else "fetched once"},
     );
 
-    try root.deleteTree(io, "home");
-    try root.createDirPath(io, "home");
-    var c = try Client.open(a, io, &env, program, &.{ "--limit", patient }, dir);
+    try root.deleteTree(io, home_key);
+    try root.createDirPath(io, home_key);
+    var c = try Client.open(a, io, &env, program, &.{ limit_flag, patient }, dir);
     defer c.child.kill(io);
     try c.hello();
     const first = try c.cell("1 + 1");
@@ -503,14 +509,14 @@ pub fn main(init: process.Init) !u8 {
     try env.put(hidden, canary);
     try env.put(given, canary);
     const start = Io.Timestamp.now(io, .awake);
-    var c = try Client.open(a, io, &env, program, &.{ "--limit", patient }, dir);
+    var c = try Client.open(a, io, &env, program, &.{ limit_flag, patient }, dir);
     defer c.child.kill(io);
     try c.hello();
     print("{d:>7.1} ms  from the start of the process to the answer of initialize\n", .{since(io, start)});
     try c.send("tools/list", struct {}{});
     const tools = (try c.receive()).object.get("tools").?.array.items;
     if (tools.len != 1) return error.ExpectedOneTool;
-    try expect("blaze", tools[0].object.get("name").?.string, true);
+    try expect(blaze, tools[0].object.get("name").?.string, true);
     // Cells on Windows are not confined to what the others check.
     (if (builtin.os.tag == .windows)
         newcomer(a, io, &env, program, dir, false)

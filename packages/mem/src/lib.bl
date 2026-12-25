@@ -56,17 +56,7 @@
     reason = "blaze's allocators: the kernel's virtual memory (`os`), racy copies of bytes an evictor may drop (`racy`), and the lines of each allocator that turn a committed address into a typed place, each block naming the invariant it relies on"
 )]
 
-/// Slot numbers are u32 even on hosts with a wider address space.
-#[inline]
-pub(crate) const fn index(value: u32) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    { usize::from_le_bytes(value.to_le_bytes()) }
-    #[cfg(target_pointer_width = "64")]
-    {
-        let [a, b, c, d] = value.to_le_bytes();
-        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
-}
+pub(crate) use blaze_int::idx as index;
 
 pub mod align;
 pub mod append;
@@ -96,8 +86,8 @@ mod stack;
 /// The SwissTable group probe, a crate of its own below this one (`blaze-swiss`), so the bottom
 /// of the tree (`blaze-ids`) reaches it without this crate's dependencies.
 pub use blaze_swiss as swiss;
-pub mod syscalls;
 mod sync;
+pub mod syscalls;
 pub mod tag;
 pub mod text;
 
@@ -112,16 +102,16 @@ pub use chunk_bump::ChunkBump;
 pub use column::{Block, Column};
 pub use error::{HugetlbStep, MemError, OsError, SettingText, SysCode};
 pub use frame::{Frame, Marker};
-pub use hardened::{
-    Corruption, CorruptionKind, GuardedSpan, HardenedConfig, HardenedError, QuarantineEntry,
-    QuarantineRing, QuarantineViolation, RedzoneLayout, zeroize_bytes, zeroize_slice,
-};
-pub use root::SharedBump;
-pub use host::HostMemory;
 pub use handle::{Handle, Slab};
+pub use hardened::{
+    Corruption, CorruptionKind, GuardedSpan, HardenedConfig, HardenedError, QuarantineEntry, QuarantineRing,
+    QuarantineViolation, RedzoneLayout, zeroize_bytes, zeroize_slice,
+};
+pub use host::HostMemory;
 pub use pool::{Cache, Pool, Pooled, Shared};
 pub use region::Region;
 pub use revision::{Built, Revisions};
+pub use root::SharedBump;
 pub use root::{LiveAtDrop, Root, RootOpts, RootUsed};
 pub use tag::Tag;
 pub use text::{FromUtf8Error, String};

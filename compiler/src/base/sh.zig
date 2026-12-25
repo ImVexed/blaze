@@ -17,6 +17,12 @@ const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
 
+const option_index = "OPTIND";
+const working_folder = "PWD";
+const exit_trap = "EXIT";
+const option_argument = "OPTARG";
+const separators_name = "IFS";
+
 pub const Stop = tool.Error || error{ Break, Continue, Return, Exit };
 
 const Var = struct { value: ?S, exported: bool = false, fixed: bool = false };
@@ -86,14 +92,18 @@ pub const Shell = struct {
     pub fn init(a: tool.A, env: *const tool.Env) error{OutOfMemory}!Shell {
         var sh: Shell = .{ .a = a, .pid = c.getpid() };
         for (env.keys(), env.values()) |k, v| if (k.len != 0 and ast.isName(k[0])) try sh.put(k, v, true);
-        for ([_][2]S{ .{ "IFS", " \t\n" }, .{ "PS4", "+ " }, .{ "OPTIND", "1" } }) |v| try sh.put(v[0], v[1], false);
+        for ([_][2]S{ .{ separators_name, " \t\n" }, .{ "PS4", "+ " }, .{ option_index, "1" } }) |v| {
+            try sh.put(v[0], v[1], false);
+        }
         // A name for this directory is kept, though it goes through a link.
-        const named = sh.get("PWD") orelse "";
+        const named = sh.get(working_folder) orelse "";
         const now = tool.stat(a, ".");
         const stays = named.len != 0 and
             named[0] == '/' and
             if (tool.stat(a, named)) |s| now != null and s.same(now.?) else false;
-        if (!stays) try sh.put("PWD", try directory(a), if (sh.vars.get("PWD")) |v| v.exported else false);
+        if (!stays) {
+            try sh.put(working_folder, try directory(a), if (sh.vars.get(working_folder)) |v| v.exported else false);
+        }
         return sh;
     }
 
@@ -236,7 +246,7 @@ pub const Shell = struct {
     /// Runs `script` and what it left for its end. The status is the program's.
     pub fn whole(sh: *Shell, script: S) u8 {
         sh.finish(sh.lines(script, true));
-        if (sh.traps.fetchSwapRemove("EXIT")) |t| {
+        if (sh.traps.fetchSwapRemove(exit_trap)) |t| {
             const code = sh.status;
             sh.finish(sh.source(t.value));
             if (sh.status == 0) sh.status = code;
@@ -362,7 +372,7 @@ pub const Shell = struct {
 
     fn leaveChild(sh: *Shell, result: Stop!void) noreturn {
         sh.finish(result);
-        if (sh.traps.fetchSwapRemove("EXIT")) |t| sh.finish(sh.source(t.value));
+        if (sh.traps.fetchSwapRemove(exit_trap)) |t| sh.finish(sh.source(t.value));
         c._exit(sh.status);
     }
 
@@ -977,7 +987,7 @@ pub const Shell = struct {
                 return;
             }
             if (!x.split) return x.quoted(bytes);
-            const ifs = x.sh.get("IFS") orelse " \t\n";
+            const ifs = x.sh.get(separators_name) orelse " \t\n";
             for (bytes) |b| {
                 if (mem.findScalar(u8, ifs, b) == null) {
                     if (b == '\\') try x.now.append(x.sh.a, '\\');
@@ -1153,7 +1163,7 @@ pub const Shell = struct {
     };
 
     fn joined(sh: *Shell) Stop!S {
-        const ifs = sh.get("IFS") orelse " ";
+        const ifs = sh.get(separators_name) orelse " ";
         return mem.join(sh.a, if (ifs.len == 0) "" else ifs[0..1], sh.args);
     }
 
@@ -1453,13 +1463,13 @@ fn cd(sh: *Shell, args: []const S) Stop!u8 {
     }
     try sh.set("OLDPWD", old);
     const now = try here(sh);
-    try sh.set("PWD", now);
+    try sh.set(working_folder, now);
     if (shows) try tool.put(1, try fmt.allocPrint(sh.a, "{s}\n", .{now}));
     return 0;
 }
 
 fn here(sh: *Shell) Stop!S {
-    return try directory(sh.a) orelse sh.get("PWD") orelse "";
+    return try directory(sh.a) orelse sh.get(working_folder) orelse "";
 }
 
 fn directory(a: tool.A) error{OutOfMemory}!?S {
@@ -1681,8 +1691,12 @@ fn trap(sh: *Shell, args: []const S) Stop!u8 {
     const drops = rest.len == 1 or eql(rest[0], "-") or rest[0].len != 0 and ascii.isDigit(rest[0][0]);
     for (if (drops and !eql(rest[0], "-")) rest else rest[1..]) |name| {
         // Nothing sends a script another signal.
-        if (!eql(name, "0") and !eql(name, "EXIT")) continue;
-        if (drops) _ = sh.traps.swapRemove("EXIT") else try sh.traps.put(keep, "EXIT", try keep.dupe(u8, rest[0]));
+        if (!eql(name, "0") and !eql(name, exit_trap)) continue;
+        if (drops) {
+            _ = sh.traps.swapRemove(exit_trap);
+        } else {
+            try sh.traps.put(keep, exit_trap, try keep.dupe(u8, rest[0]));
+        }
     }
     return 0;
 }
@@ -1785,7 +1799,7 @@ fn read(sh: *Shell, args: []const S) Stop!u8 {
             try kept.append(sh.a, false);
         }
     }
-    const ifs = sh.get("IFS") orelse " \t\n";
+    const ifs = sh.get(separators_name) orelse " \t\n";
     const Kind = enum { none, blank, mark };
     const kind = struct {
         fn of(sep: S, l: S, k: []const bool, i: usize) Kind {
@@ -1824,11 +1838,11 @@ fn getopts(sh: *Shell, args: []const S) Stop!u8 {
     if (args.len < 2) return 2;
     const words = if (args.len > 2) args[2..] else sh.args;
     const how = args[0];
-    var n = fmt.parseInt(usize, sh.get("OPTIND") orelse "1", 10) catch 1;
+    var n = fmt.parseInt(usize, sh.get(option_index) orelse "1", 10) catch 1;
     var at = fmt.parseInt(usize, sh.get(" at") orelse "1", 10) catch 1;
     if (n > words.len or words[n - 1].len < 2 or words[n - 1][0] != '-' or eql(words[n - 1], "--")) {
         if (n <= words.len and eql(words[n - 1], "--")) n += 1;
-        try sh.set("OPTIND", try fmt.allocPrint(sh.a, "{d}", .{n}));
+        try sh.set(option_index, try fmt.allocPrint(sh.a, "{d}", .{n}));
         try sh.set(args[1], "?");
         return 1;
     }
@@ -1837,16 +1851,20 @@ fn getopts(sh: *Shell, args: []const S) Stop!u8 {
     at += 1;
     const found = mem.findScalar(u8, how, x);
     var name: S = try sh.a.dupe(u8, &.{x});
-    try sh.forget("OPTARG");
+    try sh.forget(option_argument);
     if (found == null or x == ':') {
-        if (how[0] == ':') try sh.set("OPTARG", name) else sh.say("illegal option -- {s}", .{name});
+        if (how[0] == ':') try sh.set(option_argument, name) else sh.say("illegal option -- {s}", .{name});
         name = "?";
     } else if (found.? + 1 < how.len and how[found.? + 1] == ':') {
-        if (at < w.len) try sh.set("OPTARG", w[at..]) else if (n < words.len) {
+        if (at < w.len) try sh.set(option_argument, w[at..]) else if (n < words.len) {
             n += 1;
-            try sh.set("OPTARG", words[n - 1]);
+            try sh.set(option_argument, words[n - 1]);
         } else {
-            if (how[0] == ':') try sh.set("OPTARG", name) else sh.say("option requires an argument -- {s}", .{name});
+            if (how[0] == ':') {
+                try sh.set(option_argument, name);
+            } else {
+                sh.say("option requires an argument -- {s}", .{name});
+            }
             name = if (how[0] == ':') ":" else "?";
         }
         at = w.len;
@@ -1855,7 +1873,7 @@ fn getopts(sh: *Shell, args: []const S) Stop!u8 {
         n += 1;
         at = 1;
     }
-    try sh.set("OPTIND", try fmt.allocPrint(sh.a, "{d}", .{n}));
+    try sh.set(option_index, try fmt.allocPrint(sh.a, "{d}", .{n}));
     try sh.set(" at", try fmt.allocPrint(sh.a, "{d}", .{at}));
     try sh.set(args[1], name);
     return 0;

@@ -2,27 +2,14 @@
 #![no_std]
 #![deny(blaze::std_use)]
 
+use blaze_int::Int as _;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_spring_api::Spring;
 
 /// Round a row, column or glyph count to the nearest layout coordinate, ties to even.
 #[must_use]
 pub fn count_f32(count: usize) -> f32 {
-    if let Ok(small) = u16::try_from(count) {
-        return f32::from(small);
-    }
-    // Normalize the leading one to bit 63. Keep 24 significant bits and round
-    // once, letting a carry out of the significand increment the exponent.
-    let n = u64::try_from(count).unwrap_or(u64::MAX);
-    let zeros = n.leading_zeros();
-    let normalized = n << zeros;
-    let [hi, mid, lo, ..] = normalized.to_be_bytes();
-    let significant = u32::from_be_bytes([0, hi, mid, lo]);
-    let remainder = normalized & ((1 << 40) - 1);
-    let half = 1 << 39;
-    let round_up = remainder > half || (remainder == half && significant & 1 != 0);
-    let rounded = significant + u32::from(round_up);
-    f32::from_bits(((63 - zeros + 126) << 23) + rounded)
+    count.round_to()
 }
 
 /// Whole nonnegative items in a measured span. NaN and negatives yield zero,
@@ -396,7 +383,14 @@ pub fn overflows(view: [f32; 2], extent: [f32; 2], axis: ScrollAxis) -> bool {
 /// scrolls too; the knob is as long as the share of the content in view (at least `min`), shortened by the part a rubber
 /// band holds past an end (down to its thickness).
 #[must_use]
-pub fn scroller_axis(c: &Scroller, laid: [f32; 4], extent: [f32; 2], scroll: [f32; 2], wide: f32, axis: ScrollAxis) -> Option<ScrollerAxis> {
+pub fn scroller_axis(
+    c: &Scroller,
+    laid: [f32; 4],
+    extent: [f32; 2],
+    scroll: [f32; 2],
+    wide: f32,
+    axis: ScrollAxis,
+) -> Option<ScrollerAxis> {
     let [x, y, w, h] = laid;
     let view = [w, h];
     if !overflows(view, extent, axis) {
@@ -427,8 +421,12 @@ pub fn scroller_axis(c: &Scroller, laid: [f32; 4], extent: [f32; 2], scroll: [f3
         s / max * travel
     };
     let (track, knob) = match axis {
-        ScrollAxis::Y => ([x + w - strip, y, strip, h - corner], [x + w - c.inset - thick, start + at, thick, knob_len]),
-        ScrollAxis::X => ([x, y + h - strip, w - corner, strip], [start + at, y + h - c.inset - thick, knob_len, thick]),
+        ScrollAxis::Y => {
+            ([x + w - strip, y, strip, h - corner], [x + w - c.inset - thick, start + at, thick, knob_len])
+        }
+        ScrollAxis::X => {
+            ([x, y + h - strip, w - corner, strip], [start + at, y + h - c.inset - thick, knob_len, thick])
+        }
     };
     Some(ScrollerAxis { track, knob, start, travel, max, view: len })
 }
@@ -440,7 +438,9 @@ pub fn scroll_quietly(e: EntityView<'_>, s: ScrollState) {
     if e.try_cloned::<&ScrollState>() != Some(s) {
         e.set(s);
     }
-    if let Some(mut st) = e.try_cloned::<&ScrollerState>().filter(|st| st.started && (st.seen_x != s.x || st.seen_y != s.y)) {
+    if let Some(mut st) =
+        e.try_cloned::<&ScrollerState>().filter(|st| st.started && (st.seen_x != s.x || st.seen_y != s.y))
+    {
         st.seen_x = s.x;
         st.seen_y = s.y;
         e.set(st);

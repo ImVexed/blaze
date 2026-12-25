@@ -14,6 +14,7 @@ const fmt = std.fmt;
 const mem = std.mem;
 
 const name = "__test_main";
+const ignore = "ignore";
 /// What the text of `main` names, by paths in `test`. Each word stands for the item itself, whatever the crate calls
 /// it.
 const words = [_]struct { Str, defs.Namespace, []const Str }{
@@ -81,7 +82,7 @@ pub fn main(c: *Crate, walk: anytype) !void {
     for (cases.items, 0..) |case, i| {
         const f = try fmt.allocPrint(c.work, "__f{d}", .{i});
         try known.put(c.work, try c.intern(f), case.def);
-        const ignored = try message(c, case.def, "ignore", "__None", "__Some");
+        const ignored = try message(c, case.def, ignore, "__None", "__Some");
         const panics = try message(
             c,
             case.def,
@@ -92,10 +93,10 @@ pub fn main(c: *Crate, walk: anytype) !void {
         said[i] = .{
             .path = try c.a.dupe(u8, case.path),
             .how = try fmt.allocPrint(c.a, "{} {} {s} {s}", .{
-                case.bench, attribute(c, case.def, "ignore") != null,
+                case.bench, attribute(c, case.def, ignore) != null,
                 ignored,    panics,
             }),
-            .ignored = attribute(c, case.def, "ignore") != null,
+            .ignored = attribute(c, case.def, ignore) != null,
         };
         const at = try find(c, case.def);
         const where = stand(at);
@@ -106,7 +107,7 @@ pub fn main(c: *Crate, walk: anytype) !void {
             .{
                 i,
                 try builtin.quote(c.work, case.path, false),
-                attribute(c, case.def, "ignore") != null,
+                attribute(c, case.def, ignore) != null,
                 ignored,
                 try builtin.quote(c.work, file, false),
                 where[0],

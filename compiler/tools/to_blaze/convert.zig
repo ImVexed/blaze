@@ -23,6 +23,15 @@ const ascii = std.ascii;
 const mem = std.mem;
 const zig = std.zig;
 
+const compile_error = "compile_error!";
+const usize_word = "usize";
+const no_type = "type not resolved";
+const no_member = "member not resolved";
+const undefined_word = "undefined";
+const mut_word = "mut ";
+const mut_ref = "&mut ";
+const static_life = "'static";
+
 /// Rust's binding strength, tightest first.
 const Prec = struct {
     const atom = 20;
@@ -176,7 +185,7 @@ pub const Converter = struct {
     /// be bound around the whole function; else the binding this statement needs.
     fn handsOn(self: *Converter, s: *Scope, node: Node.Index, x: X) Error!bool {
         if (mem.eql(u8, x.text, self.alloc_name)) return true;
-        if (mem.indexOf(u8, x.text, "compile_error!") != null) return false;
+        if (mem.indexOf(u8, x.text, compile_error) != null) return false;
         if (self.alloc_name.len != 0) return false;
         // A path from a parameter means the same at the start of the function.
         const tree = &s.file.tree;
@@ -202,7 +211,7 @@ pub const Converter = struct {
             return null;
         }
         const o = other orelse return try self.unresolved(x, "call with a second allocator", arg);
-        if (mem.indexOf(u8, x.text, "compile_error!") != null) return x;
+        if (mem.indexOf(u8, x.text, compile_error) != null) return x;
         if (o.len != 0 and !mem.eql(u8, o.*, x.text)) return try self.gap("call with two other allocators", arg);
         o.* = x.text;
         return null;
@@ -391,7 +400,7 @@ pub const Converter = struct {
     }
 
     fn intText(self: *Converter, i: types.Int) Error![]const u8 {
-        if (i.bits == 0) return if (i.signed) "isize" else "usize";
+        if (i.bits == 0) return if (i.signed) "isize" else usize_word;
         return self.print("{c}{d}", .{ @as(u8, if (i.signed) 'i' else 'u'), i.bits });
     }
 
@@ -414,12 +423,12 @@ pub const Converter = struct {
     fn tyText(self: *Converter, t: Ty, life: []const u8, node: Node.Index) Error![]const u8 {
         const space: []const u8 = if (life.len == 0) "" else " ";
         switch (t) {
-            .unknown => return (try self.gap("type not resolved", node)).text,
+            .unknown => return (try self.gap(no_type, node)).text,
             .void => return "()",
             .noreturn => return "!",
             .bool => return "bool",
             .int => |i| return self.intText(i),
-            .comptime_int => return "usize",
+            .comptime_int => return usize_word,
             .comptime_float => return "f64",
             .float => |f| return self.print("f{d}", .{f}),
             .param => |p| return p.name,
@@ -444,8 +453,8 @@ pub const Converter = struct {
                 if (isText(t)) return self.print("&{s}{s}[u8]", .{ life, space });
                 const child = try self.tyText(p.child.*, life, node);
                 return switch (p.size) {
-                    .one => self.print("&{s}{s}{s}{s}", .{ life, space, if (p.is_const) "" else "mut ", child }),
-                    .slice => self.print("&{s}{s}{s}[{s}]", .{ life, space, if (p.is_const) "" else "mut ", child }),
+                    .one => self.print("&{s}{s}{s}{s}", .{ life, space, if (p.is_const) "" else mut_word, child }),
+                    .slice => self.print("&{s}{s}{s}[{s}]", .{ life, space, if (p.is_const) "" else mut_word, child }),
                     .many, .c => self.print("*{s} {s}", .{ if (p.is_const) "const" else "mut", child }),
                 };
             },
@@ -516,7 +525,7 @@ pub const Converter = struct {
                 if (args.items.len != 0) try out.print(self.a, "<{s}>", .{args.items});
                 return out.items;
             },
-            else => return (try self.gap("type not resolved", node)).text,
+            else => return (try self.gap(no_type, node)).text,
         }
     }
 
@@ -668,7 +677,7 @@ pub const Converter = struct {
                     };
                 if (p.size == .slice and isItems(x.ty)) {
                     return .{
-                        .text = try self.print("&{s}{s}", .{ if (p.is_const) "" else "mut ", x.text }),
+                        .text = try self.print("&{s}{s}", .{ if (p.is_const) "" else mut_word, x.text }),
                         .ty = want,
                         .prec = Prec.unary,
                     };
@@ -681,7 +690,7 @@ pub const Converter = struct {
 
     /// An unresolved operand already reported its own gap; do not count it twice.
     fn unresolved(self: *Converter, x: X, what: []const u8, node: Node.Index) Error!X {
-        return if (mem.indexOf(u8, x.text, "compile_error!") != null) x else self.gap(what, node);
+        return if (mem.indexOf(u8, x.text, compile_error) != null) x else self.gap(what, node);
     }
 
     fn expr(self: *Converter, s: *Scope, node: Node.Index, want: Ty) Error!X {
@@ -1174,7 +1183,7 @@ pub const Converter = struct {
                 return if (t == .meta)
                     .{ .text = try self.tyText(t.meta.*, "", node), .ty = t }
                 else
-                    self.gap("type not resolved", node);
+                    self.gap(no_type, node);
             },
             .@"asm", .asm_simple => return self.gap("inline assembly", node),
             else => return self.gap(try self.print("syntax {s}", .{@tagName(tag)}), node),
@@ -1203,7 +1212,7 @@ pub const Converter = struct {
             .ptr => |p| if (p.size == .slice)
                 (if (p.is_const) "&[]" else "&mut []")
             else
-                return self.gap("undefined", node),
+                return self.gap(undefined_word, node),
             .tuple => |items| blk: {
                 var out: ArrayList(u8) = .empty;
                 for (items) |i| try out.print(self.a, "{s}, ", .{(try self.zero(i, node)).text});
@@ -1212,13 +1221,15 @@ pub const Converter = struct {
             .inst => |inst| blk: {
                 const d = inst.decl;
                 if (try self.empty(t)) |x| break :blk x.text;
-                if (!d.file.ours or d.kind == .@"opaque" or d.fields.count() == 0) return self.gap("undefined", node);
+                if (!d.file.ours or d.kind == .@"opaque" or d.fields.count() == 0) {
+                    return self.gap(undefined_word, node);
+                }
                 if (d.open) break :blk try self.print("{s}(0)", .{try self.typePath(inst, node)});
                 const first = d.fields.keys()[0];
                 if (d.kind == .@"enum") break :blk try self.variant(inst, first, node);
                 if (d.kind == .@"union") {
                     const f = (try self.types.fieldType(inst, first)) orelse .unknown;
-                    if (!d.tagged) return self.gap("undefined", node);
+                    if (!d.tagged) return self.gap(undefined_word, node);
                     break :blk if (f == .void)
                         try self.variant(inst, first, node)
                     else
@@ -1238,7 +1249,7 @@ pub const Converter = struct {
                 }
                 break :blk try self.print("{s} {{{s} .. }}", .{ try self.typePath(inst, node), out.items });
             },
-            else => return self.gap("undefined", node),
+            else => return self.gap(undefined_word, node),
         };
         return .{ .text = text, .ty = t };
     }
@@ -1276,7 +1287,7 @@ pub const Converter = struct {
                     return self.memberValue(inst, m, name, node);
                 }
                 if (inst.decl.has(name)) return .{ .text = try self.variant(inst, name, node), .ty = bt.meta.* };
-                return self.gap("member not resolved", node);
+                return self.gap(no_member, node);
             },
             .err => return .{ .text = try self.errorValue(name), .ty = bt.meta.* },
             else => return self.gap("member of a type parameter", node),
@@ -1326,7 +1337,7 @@ pub const Converter = struct {
                     return .{ .text = try self.print("{s}.{s}", .{ text, try names.snake(self.a, name) }), .ty = f };
                 }
                 if (inst.decl.members.get(name)) |m| return self.memberValue(inst, m, name, node);
-                return self.gap("member not resolved", node);
+                return self.gap(no_member, node);
             },
             .array => {
                 if (mem.eql(u8, name, "len")) {
@@ -1353,7 +1364,7 @@ pub const Converter = struct {
                     usize,
                     if (mem.startsWith(u8, name, "@\"")) name[2 .. name.len - 1] else name,
                     10,
-                ) catch return self.gap("member not resolved", node);
+                ) catch return self.gap(no_member, node);
                 if (i < items.len) return .{ .text = try self.print("{s}.{d}", .{ text, i }), .ty = items[i] };
             },
             else => {},
@@ -1385,7 +1396,7 @@ pub const Converter = struct {
         // `&a[..][x..y]` borrows the same place.
         if (mem.startsWith(u8, left, "(&")) {
             left = left[2 .. left.len - 1];
-            if (mem.startsWith(u8, left, "mut ")) left = left[4..];
+            if (mem.startsWith(u8, left, mut_word)) left = left[4..];
         }
         if (mem.endsWith(u8, left, "[..]")) left = left[0 .. left.len - 4];
         const place = try self.print("{s}[{s}..{s}]", .{
@@ -1405,7 +1416,7 @@ pub const Converter = struct {
             };
         }
         return .{
-            .text = try self.print("&{s}{s}", .{ if (shared) "" else "mut ", place }),
+            .text = try self.print("&{s}{s}", .{ if (shared) "" else mut_word, place }),
             .prec = Prec.unary,
             .ty = .{ .ptr = .{ .child = try self.types.new(child), .size = .slice, .is_const = shared } },
         };
@@ -1431,7 +1442,7 @@ pub const Converter = struct {
         else
             try self.wrap(x, Prec.unary);
         return .{
-            .text = try self.print("&{s}{s}", .{ if (mutable) "mut " else "", text }),
+            .text = try self.print("&{s}{s}", .{ if (mutable) mut_word else "", text }),
             .prec = Prec.unary,
             .ty = .{ .ptr = .{
                 .child = try self.types.new(if (x.ty == .array and mem.eql(u8, x.ty.array.text, "list"))
@@ -2036,7 +2047,7 @@ pub const Converter = struct {
                     });
                 }
                 const to = try self.raw(s, l, .unknown);
-                if (tree.nodeTag(r) == .identifier and mem.eql(u8, file.text(r), "undefined")) {
+                if (tree.nodeTag(r) == .identifier and mem.eql(u8, file.text(r), undefined_word)) {
                     return self.print("// {s} = undefined;", .{file.text(l)});
                 }
                 if (!to.ty.known()) {
@@ -2132,7 +2143,7 @@ pub const Converter = struct {
                     const name = file.token(d.ast.mut_token + 1);
                     const mutable = tree.tokenTag(d.ast.mut_token) == .keyword_var;
                     try s.names.put(self.a, name, .{ .ty = t, .mutable = mutable });
-                    try out.print(self.a, "{s}{s}", .{ if (mutable) "mut " else "", try names.snake(self.a, name) });
+                    try out.print(self.a, "{s}{s}", .{ if (mutable) mut_word else "", try names.snake(self.a, name) });
                 }
                 return self.print("let ({s}) = {s};", .{ out.items, x.text });
             },
@@ -2230,7 +2241,7 @@ pub const Converter = struct {
                     // `}` before `else` does not parse.
                     const value = if (mem.endsWith(u8, x.text, "}")) try self.print("({s})", .{x.text}) else x.text;
                     break :blk try self.print("let Some({s}{s}) = {s} else {s};", .{
-                        if (mutable) "mut " else "", label, value,
+                        if (mutable) mut_word else "", label, value,
                         other,
                     });
                 }
@@ -2272,8 +2283,8 @@ pub const Converter = struct {
 
     fn numberType(t: Ty, value: ?i128) []const u8 {
         if (t == .comptime_float) return "f64";
-        const v = value orelse return "usize";
-        return if (v < 0) "i64" else if (v > std.math.maxInt(u64)) "u128" else "usize";
+        const v = value orelse return usize_word;
+        return if (v < 0) "i64" else if (v > std.math.maxInt(u64)) "u128" else usize_word;
     }
 
     /// Binds `|x|` of an optional or error union. Returns the pattern's name.
@@ -2344,7 +2355,7 @@ pub const Converter = struct {
                     const p = try self.capture(sc, token, child.*, by_ref);
                     head = try self.print("if let Some({s}) = {s}{s}{s}", .{
                         p,
-                        if (star) "&mut " else if (by_ref) "&" else "",
+                        if (star) mut_ref else if (by_ref) "&" else "",
                         try self.condition(x),
                         if (deref) ".as_deref_mut()" else "",
                     });
@@ -2437,7 +2448,7 @@ pub const Converter = struct {
             const star = tree.tokenTag(token) == .asterisk;
             head = try self.print("while let Some({s}) = {s}{s}", .{
                 try self.capture(sc, token, x.ty.optional.*, false),
-                if (star) "&mut " else "",
+                if (star) mut_ref else "",
                 try self.condition(x),
             });
         } else {
@@ -2560,7 +2571,7 @@ pub const Converter = struct {
                     const bare = mem.indexOfNone(u8, from, "0123456789") == null and
                         mem.indexOfNone(u8, to, "0123456789") == null and
                         !mem.eql(u8, name, "_");
-                    break :blk try self.print("{s}{s}..{s}", .{ from, if (bare) "usize" else "", to });
+                    break :blk try self.print("{s}{s}..{s}", .{ from, if (bare) usize_word else "", to });
                 } else try self.print("{s}..", .{from});
                 try sc.names.put(self.a, name, .{ .ty = Ty.usize_ });
             } else {
@@ -2571,8 +2582,8 @@ pub const Converter = struct {
                     return .{ .text = if (want == .void) try self.print("{s};", .{g.text}) else g.text };
                 }
                 var over = x.text;
-                if (over[0] == '&' and !star) over = if (mem.startsWith(u8, over, "&mut ")) over[5..] else over[1..];
-                if (star and mem.startsWith(u8, over, "&mut ")) over = over[5..];
+                if (over[0] == '&' and !star) over = if (mem.startsWith(u8, over, mut_ref)) over[5..] else over[1..];
+                if (star and mem.startsWith(u8, over, mut_ref)) over = over[5..];
                 // A method call reaches through references by itself.
                 if (x.prec == Prec.unary and over[0] == '*' and mem.indexOfScalar(u8, over, ' ') == null) {
                     over = over[1..];
@@ -2598,7 +2609,7 @@ pub const Converter = struct {
                 }
                 if (named) {
                     try given.print(self.a, "{s}{s}, ", .{
-                        if (x.ty == .ptr) "" else if (star) "&mut " else "&",
+                        if (x.ty == .ptr) "" else if (star) mut_ref else "&",
                         if (x.ty == .ptr) x.text else try self.wrap(x, Prec.unary),
                     });
                     try taken.print(self.a, "list{d}, ", .{i});
@@ -2719,7 +2730,7 @@ pub const Converter = struct {
         const scrutinee = if (label.len != 0)
             try self.print("{s}_at", .{state})
         else if (by_ref)
-            try self.print("&{s}{s}", .{ if (writes) "mut " else "", try self.wrap(x, Prec.unary) })
+            try self.print("&{s}{s}", .{ if (writes) mut_word else "", try self.wrap(x, Prec.unary) })
         else if (x.ty == .ptr)
             try self.print("*{s}", .{try self.wrap(x, Prec.unary)})
         else
@@ -2835,7 +2846,7 @@ pub const Converter = struct {
         if (t == .void and full.ast.fields.len == 0) return .{ .text = "()", .ty = .void };
         if (t == .ptr and full.ast.fields.len == 0) return .{ .text = "&[]", .ty = t };
         if (t != .inst) {
-            return self.gap(if (explicit == null) "struct literal of unresolved type" else "type not resolved", node);
+            return self.gap(if (explicit == null) "struct literal of unresolved type" else no_type, node);
         }
         const inst = t.inst;
         if (!inst.decl.file.ours) {
@@ -2846,8 +2857,8 @@ pub const Converter = struct {
             if (!inst.decl.tagged) return self.gap("literal of a bare union", node);
             const f = full.ast.fields[0];
             const name = s.file.token(tree.firstToken(f) - 2);
-            const ft = (try self.types.fieldType(inst, name)) orelse return self.gap("member not resolved", node);
-            if (!ft.known()) return self.gap("type not resolved", node);
+            const ft = (try self.types.fieldType(inst, name)) orelse return self.gap(no_member, node);
+            if (!ft.known()) return self.gap(no_type, node);
             const v = try self.variant(inst, name, node);
             const x = try self.expr(s, f, ft);
             if (ft == .void) return .{ .text = v, .ty = t };
@@ -2951,7 +2962,7 @@ pub const Converter = struct {
             const w = inner(want);
             const name = s.file.token(tree.nodeMainToken(callee));
             if (w != .inst) return self.gap("declaration literal of unresolved type", node);
-            const m = w.inst.decl.members.get(name) orelse return self.gap("member not resolved", node);
+            const m = w.inst.decl.members.get(name) orelse return self.gap(no_member, node);
             ct = try self.types.memberType(w.inst, m);
         }
         if (ct == .ptr and ct.ptr.child.* == .fn_ptr) ct = ct.ptr.child.*;
@@ -3280,7 +3291,7 @@ pub const Converter = struct {
                 try self.raw(s, arg, .unknown)
             else
                 try self.expr(s, arg, pt);
-            if (mem.indexOf(u8, x.text, "compile_error!") != null) return x;
+            if (mem.indexOf(u8, x.text, compile_error) != null) return x;
             if (self.options.released and x.ty == .meta and odd(x.ty.meta.*) and !mem.startsWith(u8, key, "mem.")) {
                 return self.gap("released: methods of odd-width integers", node);
             }
@@ -3313,7 +3324,7 @@ pub const Converter = struct {
             // `&a[..].len()` binds the wrong way, `a[..].len()` borrows by itself.
             if (next == '.' and mem.startsWith(u8, text, "(&")) {
                 text = text[2 .. text.len - 1];
-                if (mem.startsWith(u8, text, "mut ")) text = text[4..];
+                if (mem.startsWith(u8, text, mut_word)) text = text[4..];
             }
             try out.appendSlice(self.a, text);
         }
@@ -3336,7 +3347,7 @@ pub const Converter = struct {
         if (t == .meta) return .{ .text = try self.tyText(t.meta.*, "", node), .ty = t };
         if (eql(u8, name, "@as")) {
             const to = try self.types.eval(s, args[0]);
-            if (!to.known()) return self.gap("type not resolved", args[0]);
+            if (!to.known()) return self.gap(no_type, args[0]);
             const x = try self.raw(s, args[1], to);
             if (to == .int and x.ty == .comptime_int and !x.konst and x.prec == Prec.atom) {
                 return .{
@@ -3612,7 +3623,7 @@ pub const Converter = struct {
             const to = try self.raw(s, args[0], .unknown);
             const child = to.ty.element();
             if (!child.known()) return self.unresolved(to, "@memset of unresolved type", node);
-            if (eql(u8, s.file.text(args[1]), "undefined")) return .{ .text = "()", .ty = .void };
+            if (eql(u8, s.file.text(args[1]), undefined_word)) return .{ .text = "()", .ty = .void };
             const v = try self.expr(s, args[1], child);
             return .{ .text = try self.print("{s}.fill({s})", .{ try self.borrowed(to), v.text }), .ty = .void };
         }
@@ -3624,7 +3635,7 @@ pub const Converter = struct {
             // Overlap: `@memcpy` traps in safe builds, and two borrows of one list do not compile.
             const source = if (from.ty == .array)
                 try self.print("&{s}", .{try self.wrap(from, Prec.unary)})
-            else if (mem.startsWith(u8, from.text, "&mut "))
+            else if (mem.startsWith(u8, from.text, mut_ref))
                 try self.print("&{s}", .{from.text[5..]})
             else
                 from.text;
@@ -3658,7 +3669,7 @@ pub const Converter = struct {
         }
         if (eql(u8, name, "@sizeOf") or eql(u8, name, "@alignOf")) {
             const of = try self.types.eval(s, args[0]);
-            if (!of.known()) return self.gap("type not resolved", args[0]);
+            if (!of.known()) return self.gap(no_type, args[0]);
             return .{
                 .text = try self.print("core::mem::{s}::<{s}>()", .{
                     if (name[1] == 's') "size_of" else "align_of",
@@ -3692,7 +3703,7 @@ pub const Converter = struct {
 
     /// The place itself when a method borrows it anyway.
     fn borrowed(self: *Converter, x: X) Error![]const u8 {
-        if (mem.startsWith(u8, x.text, "&mut ")) return x.text[5..];
+        if (mem.startsWith(u8, x.text, mut_ref)) return x.text[5..];
         if (x.text[0] == '&') return x.text[1..];
         return self.wrap(x, Prec.atom);
     }
@@ -3899,7 +3910,7 @@ pub const Converter = struct {
         }
         const by_self = mode == .shared or mode == .unique;
         if (back_borrows and borrowed_params == 0 and !by_self) {
-            life = "'static";
+            life = static_life;
         } else if (back_borrows and borrowed_params > 1 and !by_self) {
             life = "'x";
         }
@@ -3916,7 +3927,7 @@ pub const Converter = struct {
                 continue;
             }
             if (p.is_comptime) {
-                const g = try self.tyText(l.ty, "'static", at);
+                const g = try self.tyText(l.ty, static_life, at);
                 if (l.ty != .int and l.ty != .bool and l.ty.known()) {
                     _ = try self.gap("comptime parameter that is not a number, bool or type", at);
                 }
@@ -4423,7 +4434,7 @@ pub const Converter = struct {
                 else => {
                     try free.print(self.a, "{s}type {s} = {s};\n", .{
                         if (isPub(file, node)) "pub " else "", try names.pascal(self.a, name),
-                        try self.tyText(m, "'static", node),
+                        try self.tyText(m, static_life, node),
                     });
                     return;
                 },
@@ -4455,7 +4466,7 @@ pub const Converter = struct {
         const type_text = if (ty == .comptime_int or ty == .comptime_float)
             numberType(ty, try self.types.int(inst.scope, init))
         else
-            try self.tyText(ty, "'static", node);
+            try self.tyText(ty, static_life, node);
         try out.print(self.a, "{s}{s}const {s}: {s} = {s};\n", .{
             t,                             if (isPub(file, node)) "pub " else "",
             try names.upper(self.a, name), type_text,

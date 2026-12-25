@@ -22,6 +22,8 @@ const Map = @import("../map.zig").Map;
 const Def = ids.Def;
 const Instance = types.select.Instance;
 const AutoArrayHashMapUnmanaged = std.AutoArrayHashMapUnmanaged;
+
+const args_key = ",\"args\":";
 const Destructor = struct { method: Def, body: Def };
 const Writer = std.Io.Writer;
 const A = std.mem.Allocator;
@@ -259,7 +261,7 @@ pub const Graphs = struct {
         try w.to.writeAll(",\"trait\":");
         if (x.trait) |tr| {
             try w.def(tr.def);
-            try w.to.writeAll(",\"args\":");
+            try w.to.writeAll(args_key);
             try w.list(tr.args);
         } else try w.to.writeAll("null");
         try w.to.writeAll(",\"for\":");
@@ -393,7 +395,7 @@ pub const Graphs = struct {
                 }
                 try to.writeAll("{\"adt\":");
                 try w.def(x.def);
-                try to.writeAll(",\"args\":");
+                try to.writeAll(args_key);
                 try w.list(x.args);
                 try to.writeByte('}');
             },
@@ -436,7 +438,7 @@ pub const Graphs = struct {
             .fn_def => |x| {
                 try to.writeAll("{\"fn\":");
                 try w.def(x.def);
-                try to.writeAll(",\"args\":");
+                try to.writeAll(args_key);
                 try w.list(x.args);
                 try w.selection(x.def, x.args);
                 try to.writeByte('}');
@@ -444,14 +446,14 @@ pub const Graphs = struct {
             .closure => |x| {
                 try to.writeAll("{\"closure\":");
                 try w.def(x.def);
-                try to.writeAll(",\"args\":");
+                try to.writeAll(args_key);
                 try w.list(x.args);
                 try to.writeByte('}');
             },
             .alias => |x| {
                 try to.print("{{\"alias\":\"{t}\",\"of\":", .{x.kind});
                 try w.def(x.def);
-                try to.writeAll(",\"args\":");
+                try to.writeAll(args_key);
                 try w.list(x.args);
                 try to.writeByte('}');
             },
@@ -471,7 +473,7 @@ pub const Graphs = struct {
                 if (try w.integer(x.def, x.args)) |n| try to.print("{{\"int\":\"{d}\",\"ty\":\"usize\"}}", .{n}) else {
                     try to.writeAll("{\"item\":");
                     try w.def(x.def);
-                    try to.writeAll(",\"args\":");
+                    try to.writeAll(args_key);
                     try w.list(x.args);
                     if (w.diagnostics != null) try w.selection(x.def, x.args);
                     try to.writeByte('}');
@@ -628,7 +630,7 @@ const View = struct {
                 try to.writeAll(",\"item\":");
                 try w.def(x.def);
                 if (x.promoted == null and w.diagnostics != null) {
-                    try to.writeAll(",\"args\":");
+                    try to.writeAll(args_key);
                     try w.list(x.args);
                     try w.selection(x.def, x.args);
                 }

@@ -12,6 +12,13 @@ const ArrayList = std.ArrayList;
 const ascii = std.ascii;
 const fmt = std.fmt;
 const mem = std.mem;
+
+const blanks = " \t";
+const white = " \t\n";
+const shell_name = "SHELL";
+const make_flags = "MAKEFLAGS";
+const bad_condition = "invalid syntax in conditional";
+const object_pattern = "%.o";
 const Error = tool.Error || error{Failed};
 const starts = std.mem.startsWith;
 
@@ -205,7 +212,7 @@ const Make = struct {
         if (n != 0 and n < body.len and (body[n] == ' ' or body[n] == '\t')) {
             for (functions) |f| {
                 if (eql(f[0], body[0..n])) {
-                    return m.function(f[0], try m.arguments(mem.trimStart(u8, body[n..], " \t"), f[1]));
+                    return m.function(f[0], try m.arguments(mem.trimStart(u8, body[n..], blanks), f[1]));
                 }
             }
             if (eql(body[0..n], "file") or
@@ -256,49 +263,49 @@ const Make = struct {
         return null;
     }
 
-    fn function(m: *Make, name: S, raw: []const S) Error!S {
-        const a = m.a;
+    fn function(make: *Make, name: S, raw: []const S) Error!S {
+        const a = make.a;
         if (eql(name, "if")) {
-            if (raw.len < 2) return m.fail("insufficient number of arguments to function 'if'", .{});
-            const cond = mem.trim(u8, try m.expand(mem.trim(u8, raw[0], " \t\n")), " \t\n");
-            return if (cond.len != 0) m.expand(raw[1]) else if (raw.len > 2) m.expand(raw[2]) else "";
+            if (raw.len < 2) return make.fail("insufficient number of arguments to function 'if'", .{});
+            const cond = mem.trim(u8, try make.expand(mem.trim(u8, raw[0], white)), white);
+            return if (cond.len != 0) make.expand(raw[1]) else if (raw.len > 2) make.expand(raw[2]) else "";
         }
         if (eql(name, "or") or eql(name, "and")) {
             var last: S = "";
             for (raw) |r| {
-                last = try m.expand(mem.trim(u8, r, " \t\n"));
+                last = try make.expand(mem.trim(u8, r, white));
                 if ((last.len != 0) == (name[0] == 'o')) return last;
             }
             return last;
         }
         if (eql(name, "foreach")) {
-            if (raw.len < 3) return m.fail("insufficient number of arguments to function 'foreach'", .{});
-            const variable = mem.trim(u8, try m.expand(raw[0]), " \t");
+            if (raw.len < 3) return make.fail("insufficient number of arguments to function 'foreach'", .{});
+            const variable = mem.trim(u8, try make.expand(raw[0]), blanks);
             var scope: Scope = .empty;
-            var it = words(try m.expand(raw[1]));
+            var it = words(try make.expand(raw[1]));
             var out: ArrayList(u8) = .empty;
             var first = true;
-            while (it.next()) |w| {
-                try scope.put(a, variable, .{ .text = w, .simple = true, .origin = .automatic });
-                try m.scopes.append(a, &scope);
-                defer _ = m.scopes.pop();
+            while (it.next()) |word| {
+                try scope.put(a, variable, .{ .text = word, .simple = true, .origin = .automatic });
+                try make.scopes.append(a, &scope);
+                defer _ = make.scopes.pop();
                 if (!first) try out.append(a, ' ');
                 first = false;
-                try out.appendSlice(a, try m.expand(raw[2]));
+                try out.appendSlice(a, try make.expand(raw[2]));
             }
             return out.items;
         }
         const args = try a.alloc(S, raw.len);
-        for (args, raw) |*to, r| to.* = try m.expand(r);
+        for (args, raw) |*to, r| to.* = try make.expand(r);
         const least: usize = for (functions) |f| {
             if (eql(f[0], name)) break if (f[1] == 99) 1 else f[1];
         } else unreachable;
         if (args.len < least) {
-            return m.fail("insufficient number of arguments ({d}) to function '{s}'", .{ args.len, name });
+            return make.fail("insufficient number of arguments ({d}) to function '{s}'", .{ args.len, name });
         }
         if (eql(name, "call")) {
-            const what = mem.trim(u8, args[0], " \t\n");
-            for (functions) |f| if (eql(f[0], what)) return m.function(what, raw[1..]);
+            const what = mem.trim(u8, args[0], white);
+            for (functions) |f| if (eql(f[0], what)) return make.function(what, raw[1..]);
             var scope: Scope = .empty;
             for (args, 0..) |arg, i| {
                 try scope.put(a, try fmt.allocPrint(a, "{d}", .{i}), .{
@@ -314,91 +321,95 @@ const Make = struct {
                     .origin = .automatic,
                 });
             }
-            const v = m.find(what) orelse return "";
-            try m.scopes.append(a, &scope);
-            defer _ = m.scopes.pop();
-            m.deep += 1;
-            defer m.deep -= 1;
-            if (m.deep > 200) return m.fail("'{s}' calls itself without end", .{what});
-            return if (v.simple) v.text else m.expand(v.text);
+            const definition = make.find(what) orelse return "";
+            try make.scopes.append(a, &scope);
+            defer _ = make.scopes.pop();
+            make.deep += 1;
+            defer make.deep -= 1;
+            if (make.deep > 200) return make.fail("'{s}' calls itself without end", .{what});
+            return if (definition.simple) definition.text else make.expand(definition.text);
         }
-        const x = args[args.len - 1];
+        const last_arg = args[args.len - 1];
         if (eql(name, "subst")) {
             return if (args[0].len == 0)
-                mem.concat(a, u8, &.{ x, args[1] })
+                mem.concat(a, u8, &.{ last_arg, args[1] })
             else
-                mem.replaceOwned(u8, a, x, args[0], args[1]);
+                mem.replaceOwned(u8, a, last_arg, args[0], args[1]);
         }
-        if (eql(name, "patsubst")) return m.replaced(mem.trim(u8, args[0], " \t"), mem.trim(u8, args[1], " \t"), x);
-        if (eql(name, "strip")) return m.each(x, same);
-        if (eql(name, "findstring")) return if (mem.find(u8, x, args[0]) != null) args[0] else "";
+        if (eql(name, "patsubst")) {
+            return make.replaced(mem.trim(u8, args[0], blanks), mem.trim(u8, args[1], blanks), last_arg);
+        }
+        if (eql(name, "strip")) return make.each(last_arg, same);
+        if (eql(name, "findstring")) return if (mem.find(u8, last_arg, args[0]) != null) args[0] else "";
         if (eql(name, "filter") or eql(name, "filter-out")) {
             var out: ArrayList(u8) = .empty;
-            var it = words(x);
-            while (it.next()) |w| {
+            var it = words(last_arg);
+            while (it.next()) |word| {
                 var ps = words(args[0]);
                 const hit = while (ps.next()) |p| {
-                    if (stem(p, w) != null) break true;
+                    if (stem(p, word) != null) break true;
                 } else false;
                 if (hit != (name.len == 6)) continue;
                 if (out.items.len != 0) try out.append(a, ' ');
-                try out.appendSlice(a, w);
+                try out.appendSlice(a, word);
             }
             return out.items;
         }
         if (eql(name, "sort")) {
-            const all = try m.split(x);
+            const all = try make.split(last_arg);
             mem.sortUnstable(S, all, {}, tool.less);
             var out: ArrayList(u8) = .empty;
-            for (all, 0..) |w, i| {
-                if (i != 0 and eql(all[i - 1], w)) continue;
+            for (all, 0..) |word, i| {
+                if (i != 0 and eql(all[i - 1], word)) continue;
                 if (i != 0) try out.append(a, ' ');
-                try out.appendSlice(a, w);
+                try out.appendSlice(a, word);
             }
             return out.items;
         }
         if (eql(name, "word") or eql(name, "wordlist")) {
-            const all = try m.split(x);
-            const from = fmt.parseInt(usize, mem.trim(u8, args[0], " \t"), 10) catch
-                return m.fail("non-numeric first argument to '{s}' function", .{name});
-            if (from == 0) return m.fail("first argument to '{s}' function must be greater than 0", .{name});
+            const all = try make.split(last_arg);
+            const from = fmt.parseInt(usize, mem.trim(u8, args[0], blanks), 10) catch
+                return make.fail("non-numeric first argument to '{s}' function", .{name});
+            if (from == 0) return make.fail("first argument to '{s}' function must be greater than 0", .{name});
             const to = if (args.len == 2)
                 from
             else
-                fmt.parseInt(usize, mem.trim(u8, args[1], " \t"), 10) catch
-                    return m.fail("non-numeric second argument to 'wordlist' function", .{});
+                fmt.parseInt(usize, mem.trim(u8, args[1], blanks), 10) catch
+                    return make.fail("non-numeric second argument to 'wordlist' function", .{});
             if (from > all.len or to < from) return "";
             return mem.join(a, " ", all[from - 1 .. @min(to, all.len)]);
         }
-        if (eql(name, "words")) return fmt.allocPrint(a, "{d}", .{(try m.split(x)).len});
+        if (eql(name, "words")) return fmt.allocPrint(a, "{d}", .{(try make.split(last_arg)).len});
         if (eql(name, "firstword") or eql(name, "lastword")) {
-            const all = try m.split(x);
+            const all = try make.split(last_arg);
             return if (all.len == 0) "" else if (name[0] == 'f') all[0] else all[all.len - 1];
         }
-        if (eql(name, "dir")) return m.each(x, struct {
-            fn f(_: A, w: S) Error!S {
-                return if (mem.findScalarLast(u8, w, '/')) |i| w[0 .. i + 1] else "./";
+        if (eql(name, "dir")) return make.each(last_arg, struct {
+            fn f(_: A, word: S) Error!S {
+                return if (mem.findScalarLast(u8, word, '/')) |i| word[0 .. i + 1] else "./";
             }
         }.f);
-        if (eql(name, "notdir")) return m.each(x, base);
-        if (eql(name, "suffix")) return m.each(try m.each(x, struct {
-            fn f(_: A, w: S) Error!S {
-                return w[dotOf(w) orelse w.len ..];
+        if (eql(name, "notdir")) return make.each(last_arg, base);
+        if (eql(name, "suffix")) return make.each(try make.each(last_arg, struct {
+            fn f(_: A, word: S) Error!S {
+                return word[dotOf(word) orelse word.len ..];
             }
         }.f), same);
-        if (eql(name, "basename")) return m.each(x, struct {
-            fn f(_: A, w: S) Error!S {
-                return w[0 .. dotOf(w) orelse w.len];
+        if (eql(name, "basename")) return make.each(last_arg, struct {
+            fn f(_: A, word: S) Error!S {
+                return word[0 .. dotOf(word) orelse word.len];
             }
         }.f);
         if (eql(name, "addsuffix") or eql(name, "addprefix")) {
-            const all = try m.split(x);
-            for (all) |*w| w.* = try mem.concat(a, u8, if (name[3] == 's') &.{ w.*, args[0] } else &.{ args[0], w.* });
+            const all = try make.split(last_arg);
+            for (all) |*word| {
+                word.* = try mem.concat(a, u8, if (name[3] == 's') &.{ word.*, args[0] } else &.{ args[0], word.* });
+            }
             return mem.join(a, " ", all);
         }
         if (eql(name, "join")) {
-            const l = try m.split(args[0]);
-            const r = try m.split(x);
+            const l = try make.split(args[0]);
+            const r = try make.split(last_arg);
             const out = try a.alloc(S, @max(l.len, r.len));
             for (out, 0..) |*to, i| {
                 to.* = try mem.concat(a, u8, &.{ if (i < l.len) l[i] else "", if (i < r.len) r[i] else "" });
@@ -407,34 +418,34 @@ const Make = struct {
         }
         if (eql(name, "wildcard")) {
             var out: ArrayList(S) = .empty;
-            var it = words(x);
-            while (it.next()) |w| try out.appendSlice(a, try glob.files(a, w));
+            var it = words(last_arg);
+            while (it.next()) |word| try out.appendSlice(a, try glob.files(a, word));
             return mem.join(a, " ", out.items);
         }
         if (eql(name, "realpath")) {
             var out: ArrayList(S) = .empty;
-            var it = words(x);
-            while (it.next()) |w| if (@import("files.zig").resolved(a, w)) |r| try out.append(a, r);
+            var it = words(last_arg);
+            while (it.next()) |word| if (@import("files.zig").resolved(a, word)) |r| try out.append(a, r);
             return mem.join(a, " ", out.items);
         }
         if (eql(name, "abspath")) {
-            const all = try m.split(x);
-            for (all) |*w| w.* = try std.fs.path.resolvePosix(a, &.{ try m.value("CURDIR"), w.* });
+            const all = try make.split(last_arg);
+            for (all) |*word| word.* = try std.fs.path.resolvePosix(a, &.{ try make.value("CURDIR"), word.* });
             return mem.join(a, " ", all);
         }
-        if (eql(name, "error")) return m.fail("{s}", .{x});
+        if (eql(name, "error")) return make.fail("{s}", .{last_arg});
         if (eql(name, "warning")) {
-            tool.put(2, try fmt.allocPrint(a, "{s}:{d}: {s}\n", .{ m.file, m.line, x })) catch {};
+            tool.put(2, try fmt.allocPrint(a, "{s}:{d}: {s}\n", .{ make.file, make.line, last_arg })) catch {};
             return "";
         }
         if (eql(name, "info")) {
-            try m.t.out.print(a, "{s}\n", .{x});
+            try make.t.out.print(a, "{s}\n", .{last_arg});
             return "";
         }
-        if (eql(name, "shell")) return m.shell(x);
+        if (eql(name, "shell")) return make.shell(last_arg);
         if (eql(name, "origin")) {
-            const v = m.find(x) orelse return "undefined";
-            return switch (v.origin) {
+            const definition = make.find(last_arg) orelse return "undefined";
+            return switch (definition.origin) {
                 .default => "default",
                 .environment => "environment",
                 .file => "file",
@@ -442,11 +453,16 @@ const Make = struct {
                 .automatic => "automatic",
             };
         }
-        if (eql(name, "flavor")) return if (m.find(x)) |v| (if (v.simple) "simple" else "recursive") else "undefined";
-        if (eql(name, "value")) return if (m.find(x)) |v| v.text else "";
-        const line = m.line;
-        defer m.line = line;
-        try m.parse(x);
+        if (eql(name, "flavor")) {
+            return if (make.find(last_arg)) |definition|
+                (if (definition.simple) "simple" else "recursive")
+            else
+                "undefined";
+        }
+        if (eql(name, "value")) return if (make.find(last_arg)) |definition| definition.text else "";
+        const line = make.line;
+        defer make.line = line;
+        try make.parse(last_arg);
         return "";
     }
 
@@ -503,7 +519,7 @@ const Make = struct {
                 for (scope.keys(), scope.values()) |k, v| {
                     const was = mm.t.env.contains(k);
                     if (!(v.exported or was or mm.export_all and v.origin == .file or v.origin == .line)) continue;
-                    if (eql(k, "SHELL") or eql(k, "MAKEFLAGS")) continue;
+                    if (eql(k, shell_name) or eql(k, make_flags)) continue;
                     try e.put(mm.a, k, try mm.value(k));
                 }
             }
@@ -522,12 +538,12 @@ const Make = struct {
                 try flags.append(m.a, x);
             }
         }
-        try env.put(m.a, "MAKEFLAGS", flags.items);
+        try env.put(m.a, make_flags, flags.items);
         return env;
     }
 
     fn start(m: *Make, line: S, wants: ?*S) Error!u8 {
-        const with = mem.trim(u8, try m.value("SHELL"), " \t");
+        const with = mem.trim(u8, try m.value(shell_name), blanks);
         const name = std.fs.path.basenamePosix(with);
         if (!eql(name, "sh") and !eql(name, "bash") and !eql(name, "dash")) {
             return m.t.unsupported("SHELL = {s}", .{with});
@@ -621,11 +637,11 @@ const Make = struct {
                 }
                 continue;
             }
-            const joined = mem.trim(u8, try m.uncommented(try unfolded(a, raw)), " \t");
+            const joined = mem.trim(u8, try m.uncommented(try unfolded(a, raw)), blanks);
             if (joined.len == 0) continue;
             var it = words(joined);
             const first = it.next().?;
-            const rest = mem.trim(u8, joined[first.len..], " \t");
+            const rest = mem.trim(u8, joined[first.len..], blanks);
             if (eql(first, "endif")) {
                 if (conds.pop() == null) return m.fail("extraneous 'endif'", .{});
                 continue;
@@ -649,7 +665,7 @@ const Make = struct {
             const defines = eql(first, "define") or (eql(first, "override") and starts(u8, rest, "define "));
             if (defines) {
                 // Its lines are read whole, also where the conditional is off.
-                const title = mem.trim(u8, if (eql(first, "define")) rest else rest["define".len..], " \t");
+                const title = mem.trim(u8, if (eql(first, "define")) rest else rest["define".len..], blanks);
                 const begin = i;
                 var deep: usize = 1;
                 var stop = i;
@@ -708,7 +724,7 @@ const Make = struct {
             while (true) {
                 var ws = words(line_);
                 const w = ws.next() orelse "";
-                const after = mem.trim(u8, line_[w.len..], " \t");
+                const after = mem.trim(u8, line_[w.len..], blanks);
                 if (after.len != 0 and (after[0] == '=' or starts(u8, after, ":=") or after[0] == ':')) break;
                 if (eql(w, "override")) {
                     origin = .line;
@@ -728,7 +744,7 @@ const Make = struct {
             }
             if (assignment(line_)) |x| {
                 const name = try m.expand(x.name);
-                if (mem.findAny(u8, name, " \t") != null) return m.fail("missing separator", .{});
+                if (mem.findAny(u8, name, blanks) != null) return m.fail("missing separator", .{});
                 try m.assign(&m.vars, name, x.op, x.text, origin);
                 if (exports) |e| {
                     if (m.vars.getPtr(name)) |v| {
@@ -764,36 +780,36 @@ const Make = struct {
         var out: ArrayList(u8) = .empty;
         var rest = raw;
         while (mem.find(u8, rest, "\\\n")) |at| {
-            try out.appendSlice(a, mem.trimEnd(u8, rest[0..at], " \t"));
+            try out.appendSlice(a, mem.trimEnd(u8, rest[0..at], blanks));
             try out.append(a, ' ');
-            rest = mem.trimStart(u8, rest[at + 2 ..], " \t");
+            rest = mem.trimStart(u8, rest[at + 2 ..], blanks);
         }
         try out.appendSlice(a, rest);
         return out.items;
     }
 
     fn holds(m: *Make, word: S, text: S) Error!bool {
-        const t = mem.trim(u8, text, " \t");
+        const t = mem.trim(u8, text, blanks);
         if (eql(word, "ifdef") or eql(word, "ifndef")) {
-            const v = m.find(mem.trim(u8, try m.expand(t), " \t"));
+            const v = m.find(mem.trim(u8, try m.expand(t), blanks));
             return (v != null and v.?.text.len != 0) == (word.len == 5);
         }
         var l: S = undefined;
         var r: S = undefined;
         if (t.len != 0 and t[0] == '(') {
-            const end = closing(t, 0) orelse return m.fail("invalid syntax in conditional", .{});
+            const end = closing(t, 0) orelse return m.fail(bad_condition, .{});
             const inner = t[1..end];
-            const at = top(inner, ',') orelse return m.fail("invalid syntax in conditional", .{});
-            l = mem.trimEnd(u8, inner[0..at], " \t");
-            r = mem.trimStart(u8, inner[at + 1 ..], " \t");
+            const at = top(inner, ',') orelse return m.fail(bad_condition, .{});
+            l = mem.trimEnd(u8, inner[0..at], blanks);
+            r = mem.trimStart(u8, inner[at + 1 ..], blanks);
         } else {
-            if (t.len == 0 or (t[0] != '"' and t[0] != '\'')) return m.fail("invalid syntax in conditional", .{});
-            const end = mem.findScalarPos(u8, t, 1, t[0]) orelse return m.fail("invalid syntax in conditional", .{});
+            if (t.len == 0 or (t[0] != '"' and t[0] != '\'')) return m.fail(bad_condition, .{});
+            const end = mem.findScalarPos(u8, t, 1, t[0]) orelse return m.fail(bad_condition, .{});
             l = t[1..end];
-            const second = mem.trim(u8, t[end + 1 ..], " \t");
-            if (second.len < 2) return m.fail("invalid syntax in conditional", .{});
+            const second = mem.trim(u8, t[end + 1 ..], blanks);
+            if (second.len < 2) return m.fail(bad_condition, .{});
             r = second[1 .. mem.findScalarPos(u8, second, 1, second[0]) orelse
-                return m.fail("invalid syntax in conditional", .{})];
+                return m.fail(bad_condition, .{})];
         }
         return eql(try m.expand(l), try m.expand(r)) == (word.len == 4);
     }
@@ -812,9 +828,9 @@ const Make = struct {
                 if (x == ':' or x == ';') return null;
                 continue;
             };
-            const name = mem.trim(u8, line[0..i], " \t");
+            const name = mem.trim(u8, line[0..i], blanks);
             if (name.len == 0) return null;
-            return .{ .name = name, .op = op, .text = mem.trimStart(u8, rest[op.len..], " \t") };
+            return .{ .name = name, .op = op, .text = mem.trimStart(u8, rest[op.len..], blanks) };
         }
         return null;
     }
@@ -835,7 +851,7 @@ const Make = struct {
         const text = line[0 .. semi orelse line.len];
         const at = top(text, ':') orelse {
             // An expansion may give the whole rule.
-            const all = mem.trim(u8, try m.expand(text), " \t\n");
+            const all = mem.trim(u8, try m.expand(text), white);
             if (all.len == 0) return null;
             if (mem.findScalar(u8, all, ':') != null and !eql(all, text)) {
                 try m.parse(all);
@@ -846,7 +862,7 @@ const Make = struct {
         const names = try m.split(try m.expand(text[0..at]));
         for (names) |*n| n.* = short(n.*);
         const double = at + 1 < text.len and text[at + 1] == ':';
-        const rest = mem.trim(u8, text[at + 1 + @as(usize, @intFromBool(double)) ..], " \t");
+        const rest = mem.trim(u8, text[at + 1 + @as(usize, @intFromBool(double)) ..], blanks);
         const plain = if (starts(u8, rest, "private "))
             rest[8..]
         else if (starts(u8, rest, "export "))
@@ -856,7 +872,7 @@ const Make = struct {
         if (assignment(line[at + 1 ..]) != null) {
             if (assignment(plain)) |x| {
                 var y = x;
-                y.text = mem.trimStart(u8, line[mem.find(u8, line, x.op).?..][x.op.len..], " \t");
+                y.text = mem.trimStart(u8, line[mem.find(u8, line, x.op).?..][x.op.len..], blanks);
                 y.name = try m.expand(x.name);
                 if (x.op.len > 1 and x.op[0] == ':') y.text = try m.expand(y.text);
                 for (names) |n| {
@@ -870,10 +886,10 @@ const Make = struct {
             }
         }
         var out: Rule = .{ .targets = names, .double = double };
-        if (semi) |s| out.inline_ = mem.trimStart(u8, line[s + 1 ..], " \t");
+        if (semi) |s| out.inline_ = mem.trimStart(u8, line[s + 1 ..], blanks);
         var needs = try m.expand(rest);
         if (top(needs, ':')) |mid| {
-            out.pattern = mem.trim(u8, needs[0..mid], " \t");
+            out.pattern = mem.trim(u8, needs[0..mid], blanks);
             needs = needs[mid + 1 ..];
         }
         if (mem.findScalar(u8, needs, '|')) |bar| {
@@ -1240,11 +1256,11 @@ const Make = struct {
                     continue;
                 }
                 defer pending = .empty;
-                var line: S = mem.trimStart(u8, pending.items, " \t");
+                var line: S = mem.trimStart(u8, pending.items, blanks);
                 var quiet = m.silent;
                 var skip = m.ignore;
                 var must = false;
-                while (line.len != 0) : (line = mem.trimStart(u8, line[1..], " \t")) switch (line[0]) {
+                while (line.len != 0) : (line = mem.trimStart(u8, line[1..], blanks)) switch (line[0]) {
                     '@' => quiet = true,
                     '-' => skip = true,
                     '+' => must = true,
@@ -1291,18 +1307,18 @@ const defaults = [_][2]S{
     .{ "LINK.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)" },
     .{ "LINK.cc", "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)" },
     .{ "OUTPUT_OPTION", "-o $@" },
-    .{ "SHELL", "/bin/sh" },
+    .{ shell_name, "/bin/sh" },
     .{ "MAKE_VERSION", "4.4.1" },
     .{ "MAKE_COMMAND", "make" },
 };
 
 const rules = [_][3]S{
-    .{ "%.o", "%.c", "$(COMPILE.c) $(OUTPUT_OPTION) $<" },
-    .{ "%.o", "%.cc", "$(COMPILE.cc) $(OUTPUT_OPTION) $<" },
-    .{ "%.o", "%.cpp", "$(COMPILE.cpp) $(OUTPUT_OPTION) $<" },
-    .{ "%.o", "%.S", "$(COMPILE.S) -o $@ $<" },
-    .{ "%.o", "%.s", "$(COMPILE.s) -o $@ $<" },
-    .{ "%", "%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@" },
+    .{ object_pattern, "%.c", "$(COMPILE.c) $(OUTPUT_OPTION) $<" },
+    .{ object_pattern, "%.cc", "$(COMPILE.cc) $(OUTPUT_OPTION) $<" },
+    .{ object_pattern, "%.cpp", "$(COMPILE.cpp) $(OUTPUT_OPTION) $<" },
+    .{ object_pattern, "%.S", "$(COMPILE.S) -o $@ $<" },
+    .{ object_pattern, "%.s", "$(COMPILE.s) -o $@ $<" },
+    .{ "%", object_pattern, "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@" },
     .{ "%", "%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@" },
     .{ "%", "%.cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@" },
 };
@@ -1400,7 +1416,7 @@ pub fn run(t: *tool.Tool) tool.Error!u8 {
 fn go(t: *tool.Tool) Error!u8 {
     const a = t.a;
     var o: Options = .{};
-    if (t.env.get("MAKEFLAGS")) |flags| {
+    if (t.env.get(make_flags)) |flags| {
         var all: ArrayList(S) = .empty;
         var i: usize = 0;
         while (i < flags.len) {
@@ -1443,7 +1459,7 @@ fn go(t: *tool.Tool) Error!u8 {
         for (defaults) |d| try m.vars.put(a, d[0], .{ .text = d[1], .origin = .default });
         try m.vars.put(a, "MAKELEVEL", .{ .text = "0", .origin = .environment });
         for (t.env.keys(), t.env.values()) |k, v| {
-            if (!eql(k, "SHELL") and !eql(k, "MAKEFLAGS")) {
+            if (!eql(k, shell_name) and !eql(k, make_flags)) {
                 try m.vars.put(a, k, .{ .text = v, .origin = .environment, .exported = true });
             }
         }
@@ -1454,7 +1470,7 @@ fn go(t: *tool.Tool) Error!u8 {
                 .simple = true,
             });
         }
-        try m.vars.put(a, "MAKEFLAGS", .{ .text = o.shape.items, .simple = true });
+        try m.vars.put(a, make_flags, .{ .text = o.shape.items, .simple = true });
         try m.vars.put(a, "MAKECMDGOALS", .{ .text = try mem.join(a, " ", o.goals.items), .simple = true });
         for (o.given.items) |v| try m.vars.put(a, v[0], .{ .text = v[1], .origin = .line });
         if (!m.no_rules) {
@@ -1494,7 +1510,7 @@ fn go(t: *tool.Tool) Error!u8 {
         if (again and turn < 3) continue;
         if (again) return t.unsupported("a makefile that is made again each time", .{});
         const goals = if (o.goals.items.len != 0) o.goals.items else blk: {
-            const all = mem.trim(u8, try m.value(".DEFAULT_GOAL"), " \t");
+            const all = mem.trim(u8, try m.value(".DEFAULT_GOAL"), blanks);
             const goal = if (all.len != 0) all else m.goal orelse return m.fail("No targets", .{});
             break :blk try a.dupe(S, &.{goal});
         };

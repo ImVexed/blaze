@@ -8,6 +8,8 @@ const solve = @import("../types/solve/root.zig");
 const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
 
+const bad_receiver = "E0307";
+
 /// Which types a program can step through, by the features of its crate.
 const Steps = enum { listed, any, raw };
 
@@ -72,20 +74,20 @@ fn Walk(comptime Q: type) type {
                 if (steps == .listed and
                     !try w.holds(w.q.lang(.legacy_receiver) orelse return error.GapReceiverTrait, at))
                 {
-                    return "E0307";
+                    return bad_receiver;
                 }
                 at = switch (k) {
                     .ref => |x| x.ty,
-                    .ptr => |x| if (steps == .raw) x.ty else return "E0307",
+                    .ptr => |x| if (steps == .raw) x.ty else return bad_receiver,
                     else => next: {
                         const tr, const target = if (steps == .listed)
                             .{ w.q.lang(.deref), w.q.lang(.deref_target) }
                         else
                             .{ w.q.lang(.receiver), w.q.lang(.receiver_target) };
-                        if (!try w.holds(tr orelse return "E0307", at)) return "E0307";
+                        if (!try w.holds(tr orelse return bad_receiver, at)) return bad_receiver;
                         break :next try w.bare(try w.ts.make(.{ .alias = .{
                             .kind = .projection,
-                            .def = target orelse return "E0307",
+                            .def = target orelse return bad_receiver,
                             .args = try w.ts.list(&.{.of(.ty, at)}),
                         } }));
                     },

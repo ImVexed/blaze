@@ -7,6 +7,8 @@ const tt = @import("../tt.zig");
 const Str = []const u8;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+
+const self_word = "self";
 const Kind = enum { clone, default, equal, hash, order, check, debug };
 
 pub const SourceMap = ArrayList(struct { offset: usize, token: tree.Token });
@@ -183,7 +185,7 @@ const Writer = struct {
                 .hash, .order, .check, .debug => unreachable,
                 .equal => {
                     if (i != 0) try w.put(" && ");
-                    if (name != null) try w.binding("a", i) else try w.access(field, "self", i);
+                    if (name != null) try w.binding("a", i) else try w.access(field, self_word, i);
                     try w.put(" == ");
                     if (name != null) try w.binding("b", i) else try w.access(field, "other", i);
                 },
@@ -203,7 +205,7 @@ const Writer = struct {
                             try w.binding("a", i);
                         } else {
                             try w.put("&");
-                            try w.access(field, "self", i);
+                            try w.access(field, self_word, i);
                         }
                     }
                     try w.put("),");
@@ -239,7 +241,7 @@ const Writer = struct {
         for (data.fields) |n| {
             if (!w.c.active(w.place(n))) continue;
             try w.put("&");
-            try w.reference(name, w.t.as(.field, n).name.unwrap(), "self", i);
+            try w.reference(name, w.t.as(.field, n).name.unwrap(), self_word, i);
             try w.put(",");
             i += 1;
         }
@@ -247,7 +249,7 @@ const Writer = struct {
     }
 
     fn reference(w: Writer, name: ?tree.Token, field: ?tree.Token, side: Str, i: usize) !void {
-        if (name != null) return w.binding(if (mem.eql(u8, side, "self")) "a" else "b", i);
+        if (name != null) return w.binding(if (mem.eql(u8, side, self_word)) "a" else "b", i);
         try w.put("&");
         try w.access(field, side, i);
     }
@@ -260,7 +262,7 @@ const Writer = struct {
             const field = w.t.as(.field, n).name.unwrap();
             if (w.kind == .order) try w.put("let __r=");
             if (w.kind == .check) try w.put("__is(") else try w.out.print(w.c.work, "__Trait::{s}(", .{w.method});
-            try w.reference(name, field, "self", i);
+            try w.reference(name, field, self_word, i);
             if (w.kind == .hash) try w.put(",__state");
             if (w.kind == .order) {
                 try w.put(",");

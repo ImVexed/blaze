@@ -16,6 +16,8 @@ const propagate = @import("coherence.zig").propagate;
 const hasAttribute = @import("data.zig").hasAttribute;
 const Term = ty.Term;
 
+const overflows = "E0275";
+
 pub fn check(q: anytype, d: Def) query.Error!void {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
     defer arena.deinit();
@@ -517,7 +519,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .overflow => {},
                 .ambiguous => if (solver.cycles == 0) return error.GapWellFormedAmbiguous,
             }
-            try c.refuse("E0275");
+            try c.refuse(overflows);
             return false;
         }
 
@@ -659,7 +661,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                             .def = x.def,
                             .args = x.args,
                         } })) {
-                            return c.refuse("E0275");
+                            return c.refuse(overflows);
                         }
                         try c.type_(x.term.term());
                     }
@@ -708,7 +710,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .alias => |x| {
                     if (Body == void and c.ts.flags(t).outer == 0) {
                         if (c.giving and x.kind == .projection and try c.gives(x.def, x.args)) {
-                            try c.refuse("E0275");
+                            try c.refuse(overflows);
                             return t;
                         }
                         if (!try c.ends(t)) return t;
@@ -846,10 +848,10 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     else => c.code,
                 },
                 // Nothing here is unknown, so only a goal that rests on itself is left without an answer.
-                .ambiguous => if (solver.cycles != 0) "E0275" else return error.GapWellFormedAmbiguous,
+                .ambiguous => if (solver.cycles != 0) overflows else return error.GapWellFormedAmbiguous,
                 // Work that ran out says nothing about the program: what is kept of earlier goals decides how much it
                 // takes.
-                .overflow => if (solver.remaining == 0) return error.GapWellFormedAmbiguous else "E0275",
+                .overflow => if (solver.remaining == 0) return error.GapWellFormedAmbiguous else overflows,
             };
             try c.refuse(text);
         }

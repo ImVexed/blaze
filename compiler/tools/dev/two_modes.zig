@@ -7,6 +7,8 @@ const Dev = r.Dev;
 const S = []const u8;
 const mem = std.mem;
 
+const home_folder = ".blaze";
+
 pub const usage =
     \\dev two-modes LADDER LADDER   each reads what the other wrote: the ones of `zig build ladder-dev` and `ladder-score`
     \\
@@ -25,11 +27,11 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         // A store of its own, so that nothing is there yet. A compiler reads only below its home, so links do not do.
         const home = try d.path(&.{ tmp, writer });
         for ([_][2]S{ .{ "library", library }, .{ "corpus/src", "hex-0.4.3" }, .{ "corpus/index", "hex" } }) |part| {
-            const to = try d.makeDir(try d.path(&.{ home, ".blaze", part[0] }));
+            const to = try d.makeDir(try d.path(&.{ home, home_folder, part[0] }));
             const clone: S = if (builtin.os.tag == .macos) "-cR" else "-R";
-            try d.run(.{ .argv = &.{ "cp", clone, try d.path(&.{ d.home, ".blaze", part[0], part[1] }), to } });
+            try d.run(.{ .argv = &.{ "cp", clone, try d.path(&.{ d.home, home_folder, part[0], part[1] }), to } });
         }
-        try std.Io.Dir.cwd().createDirPath(d.io, try d.path(&.{ home, ".blaze", "store" }));
+        try std.Io.Dir.cwd().createDirPath(d.io, try d.path(&.{ home, home_folder, "store" }));
         const wrote = try score(d, tmp, home, order[0]);
         const read = try score(d, tmp, home, order[1]);
         const again = try score(d, tmp, home, order[0]);
@@ -43,7 +45,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         });
         // The modes share a store, so the writer finds nothing left to do, whatever the reader added.
         if (again * 3 >= wrote) return bad(d, "nothing was read back");
-        if (try images(d, try d.path(&.{ home, ".blaze", "store", "images-1" })) != 1) {
+        if (try images(d, try d.path(&.{ home, home_folder, "store", "images-1" })) != 1) {
             return bad(d, "each has an image of its own");
         }
     }

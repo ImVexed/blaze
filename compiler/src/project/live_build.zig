@@ -18,9 +18,11 @@ const ArrayList = std.ArrayList;
 const Io = std.Io;
 const mem = std.mem;
 
+const session_name = "session";
+
 // The session root cannot open files. Only dependency modules have this reader.
 fn embedded(_: A, path: S) !S {
-    inline for (.{ "channel", "rows", "session" }) |name| {
+    inline for (.{ "channel", "rows", session_name }) |name| {
         if (mem.cutPrefix(u8, path, "blaze-" ++ name ++ "/src/")) |relative| {
             for (@field(sources, name)) |file| {
                 if (!mem.eql(u8, relative, file.name)) continue;
@@ -262,8 +264,8 @@ pub fn build(
     const config: cfg.Set = .{ .flags = flags.items, .values = values.items };
     const first = front.crates.items.len;
     var deps: []const names.Dependency = &.{};
-    inline for (.{ "channel", "rows", "session" }) |name| {
-        const sampling = comptime mem.eql(u8, name, "session");
+    inline for (.{ "channel", "rows", session_name }) |name| {
+        const sampling = comptime mem.eql(u8, name, session_name);
         if (cli or sampling) {
             const imports = deps;
             const dep = try front.add(.{
@@ -286,7 +288,7 @@ pub fn build(
         .symbols = front.symbols,
         .libraries = try front.preludes(deps),
         .deps = deps,
-        .name = "session",
+        .name = session_name,
         .file = "src/main.bl",
         .source = source,
         .read = noFile,

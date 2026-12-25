@@ -329,21 +329,13 @@ fn buildBlaze(b: *Build) void {
     structure.dependOn(&lists.step);
     // main runs the tests after the merge, so a change waits only for this.
     const quick_all = b.step("quick", "Run every pull request check");
-    const quick = b.step("quick-native", "Format, layers, native type checks and cache and generated smoke tests");
+    const quick = b.step("quick-native", "Layers, native type checks and cache and generated smoke tests");
     const cross = b.step("quick-cross", "Typecheck the compiler, tests and tools for every other system");
     for ([_]*Build.Step{ quick, tools_check, cross }) |part| quick_all.dependOn(part);
     quick.dependOn(check);
     quick.dependOn(&b.addRunArtifact(converter_tests).step);
     const gate = b.step("gate", "Everything that quick checks, and the correctness tests");
     gate.dependOn(quick_all);
-    quick.dependOn(&b.addFmt(.{
-        .check = true,
-        .paths = &.{
-            b.path("src"),         b.path("tools/mcp"),   b.path("tools/works"),     b.path("tools/to_blaze"),
-            b.path("tools/dev"),   b.path("build.zig"),   b.path("layers.zig"),      b.path("lists.zig"),
-            b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig"),
-        },
-    }).step);
     const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
@@ -543,6 +535,20 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
     // A program that runs cannot be replaced there, and no build waits for a slot.
     put.addCopyFileToSource(exe.getEmittedBin(), if (windows) "tools/bin/dev.exe" else "tools/bin/dev");
     if (!windows) put.addCopyFileToSource(exe.getEmittedBin(), "tools/bin/zig");
+    if (b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64) {
+        // `dev asm-diff --run` has the system load it into the program that it measures.
+        const sampler = b.addLibrary(.{
+            .name = "dev-sampler",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/dev/asm_sampler.zig"),
+                .target = b.graph.host,
+                .optimize = .fast,
+                .link_libc = true,
+            }),
+        });
+        put.addCopyFileToSource(sampler.getEmittedBin(), "tools/bin/libdev-sampler.dylib");
+    }
     b.step("dev", "Install the maintainer's tools in compiler/tools/bin").dependOn(&put.step);
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
@@ -562,6 +568,12 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
     // It reads the whole checkout.
     rules.has_side_effects = true;
     tests.step.dependOn(&rules.step);
+    // What it accepts, `zig fmt --check` accepts too.
+    const tidy = b.addRunArtifact(exe);
+    tidy.addPrefixedDirectoryArg("--root=", b.path(".."));
+    tidy.addArgs(&.{ "tidy", "--check" });
+    tidy.has_side_effects = true;
+    tests.step.dependOn(&tidy.step);
     return &tests.step;
 }
 

@@ -2,6 +2,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
+
+const long_string = "\"\"\"";
+const long_literal = "'''";
 pub const ParseError = Allocator.Error || error{InvalidEscape};
 
 pub const TomlCursor = struct {
@@ -86,7 +89,7 @@ pub const TomlCursor = struct {
 
     pub fn readStringValue(self: *TomlCursor, gpa: Allocator) ParseError![]const u8 {
         const basic = self.peek() == '"';
-        const multiline = self.startsWith("\"\"\"");
+        const multiline = self.startsWith(long_string);
         const raw = self.readRawValue();
         if (!basic or mem.indexOfScalar(u8, raw, '\\') == null) return raw;
 
@@ -167,26 +170,26 @@ pub const TomlCursor = struct {
     }
 
     fn readRawValue(self: *TomlCursor) []const u8 {
-        if (self.startsWith("\"\"\"")) {
+        if (self.startsWith(long_string)) {
             self.pos += 3;
             if (self.peek() == '\r') self.pos += 1;
             if (self.peek() == '\n') self.pos += 1;
             const start = self.pos;
-            while (!self.eof() and !self.startsWith("\"\"\"")) : (self.pos += 1) {
+            while (!self.eof() and !self.startsWith(long_string)) : (self.pos += 1) {
                 if (self.peek() == '\\' and self.peekAt(1) != 0) self.pos += 1;
             }
             const end = self.pos;
-            if (self.startsWith("\"\"\"")) self.pos += 3;
+            if (self.startsWith(long_string)) self.pos += 3;
             return self.src[start..end];
         }
-        if (self.startsWith("'''")) {
+        if (self.startsWith(long_literal)) {
             self.pos += 3;
             if (self.peek() == '\r') self.pos += 1;
             if (self.peek() == '\n') self.pos += 1;
             const start = self.pos;
-            while (!self.eof() and !self.startsWith("'''")) : (self.pos += 1) {}
+            while (!self.eof() and !self.startsWith(long_literal)) : (self.pos += 1) {}
             const end = self.pos;
-            if (self.startsWith("'''")) self.pos += 3;
+            if (self.startsWith(long_literal)) self.pos += 3;
             return self.src[start..end];
         }
         if (self.peek() == '"') {
@@ -271,7 +274,11 @@ pub const TomlCursor = struct {
     }
 
     pub fn skipValue(self: *TomlCursor) void {
-        if (self.startsWith("\"\"\"") or self.startsWith("'''") or self.peek() == '"' or self.peek() == '\'') {
+        if (self.startsWith(long_string) or
+            self.startsWith(long_literal) or
+            self.peek() == '"' or
+            self.peek() == '\'')
+        {
             _ = self.readRawValue();
             return;
         }

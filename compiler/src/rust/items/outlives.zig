@@ -18,6 +18,10 @@ const Term = ty.Term;
 const coherence = @import("coherence.zig");
 const ArrayList = std.ArrayList;
 
+const bound_too_long = "E0478";
+const type_too_short = "E0477";
+const quantified = "quantified outlives bound";
+
 pub fn inferred(q: anytype, d: Def) query.Error![]const ty.Pred {
     return outlives.inferred(q, d) catch |err| return coherence.propagate(q, d, err);
 }
@@ -64,10 +68,10 @@ pub fn check(q: anytype, d: Def) !void {
             if (imp.trait) |tr| if (tr.polarity == .negative) return;
             try c.clauses(try q.predicates(d));
             const tr = imp.trait orelse return finish(c);
-            for (try q.predicates(tr.def)) |p| try c.declared(p, tr.args, "E0478");
+            for (try q.predicates(tr.def)) |p| try c.declared(p, tr.args, bound_too_long);
             // An impl of a trait above can hold only because of this one, so nothing else asks for what that trait
             // says.
-            for (try q.superOutlives(tr.def)) |p| try c.declared(p, tr.args, "E0478");
+            for (try q.superOutlives(tr.def)) |p| try c.declared(p, tr.args, bound_too_long);
             for ((try q.trait(tr.def)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 const item = imp.provides(q, decl) orelse continue;
@@ -127,7 +131,7 @@ pub fn owes(q: anytype, ts: ty.Types, d: Def, preds: []const ty.Pred) !?Reason {
     defer c.facts.deinit(ts.allocator());
     for (preds) |p| {
         const x = try outlives.read(ts, p);
-        if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
+        if (x.binder) return .{ .state = .gap, .text = quantified };
         if (try c.holds(x.subject, x.bound, "E0367")) |r| return r;
     }
     return null;
@@ -177,7 +181,7 @@ fn Checker(comptime Q: type) type {
                         (try outlives.declared(c.q, debt.def))[i],
                         try table.resolve(debt.args),
                     ),
-                    .header => try walk.need(try table.resolve(debt.subject), .re_static, "E0477"),
+                    .header => try walk.need(try table.resolve(debt.subject), .re_static, type_too_short),
                     // Only a table that erases lifetimes owes these.
                     .goal, .result => return error.UnexpectedDebt,
                 };
@@ -217,15 +221,15 @@ fn Checker(comptime Q: type) type {
             for (try c.q.predicates(decl)) |p| {
                 if (!outlives.is(c.ts, p)) continue;
                 const x = try outlives.instance(c.ts, p, args);
-                if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
-                try c.say(try c.holds(x.subject, x.bound, if (c.region(x.subject)) "E0478" else "E0477"));
+                if (x.binder) return c.say(.{ .state = .gap, .text = quantified });
+                try c.say(try c.holds(x.subject, x.bound, if (c.region(x.subject)) bound_too_long else type_too_short));
             }
             for (try c.q.itemBounds(decl)) |p| {
                 if (!outlives.is(c.ts, p)) continue;
                 const x = try outlives.instance(c.ts, p, args);
-                if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
+                if (x.binder) return c.say(.{ .state = .gap, .text = quantified });
                 const itself = c.ts.tag(x.subject) == .alias and c.ts.field(x.subject, .alias, .def) == decl;
-                try c.say(try c.holds(if (itself) value else x.subject, x.bound, "E0477"));
+                try c.say(try c.holds(if (itself) value else x.subject, x.bound, type_too_short));
             }
         }
 
@@ -235,7 +239,7 @@ fn Checker(comptime Q: type) type {
         }
 
         fn owed(c: *Self, x: outlives.Said, code: []const u8) anyerror!void {
-            if (x.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
+            if (x.binder) return c.say(.{ .state = .gap, .text = quantified });
             try c.say(try c.holds(x.subject, x.bound, code));
         }
 
@@ -309,7 +313,7 @@ fn Checker(comptime Q: type) type {
                         .outlives_ty => |x| if (x.regions == 0 and x.ty == Term.err) {
                             // The object's own binder is around `said`.
                             const bound = (try outlives.read(ts, said)).bound;
-                            if (ts.flags(bound).outer == 0) try w.need(r, bound, "E0478");
+                            if (ts.flags(bound).outer == 0) try w.need(r, bound, bound_too_long);
                         },
                         else => {},
                     }
@@ -319,8 +323,10 @@ fn Checker(comptime Q: type) type {
             fn declared(w: *Needs, p: Term, args: Term) anyerror!void {
                 if (w.code != null or !outlives.is(w.c.ts, p)) return;
                 const x = try outlives.instance(w.c.ts, p, args);
-                if (!x.binder) return w.need(x.subject, x.bound, if (w.c.region(x.subject)) "E0478" else "E0477");
-                if (!w.learn) w.code = .{ .state = .gap, .text = "quantified outlives bound" };
+                if (!x.binder) {
+                    return w.need(x.subject, x.bound, if (w.c.region(x.subject)) bound_too_long else type_too_short);
+                }
+                if (!w.learn) w.code = .{ .state = .gap, .text = quantified };
             }
 
             fn need(w: *Needs, subject: Term, bound: Term, code: []const u8) anyerror!void {
@@ -480,11 +486,11 @@ fn Checker(comptime Q: type) type {
                     // Only a table that erases lifetimes owes these.
                     .goal, .result => return error.SignatureOutlives,
                 };
-                if (said.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
+                if (said.binder) return c.say(.{ .state = .gap, .text = quantified });
                 // A lifetime that a function pointer in the signature binds.
                 const open = c.ts.flags(try c.ts.list(&.{ .of(.ty, said.subject), .of(.region, said.bound) }));
                 if (open.has_placeholder or open.has_infer or open.outer != 0) continue;
-                try c.say(try c.holds(said.subject, said.bound, if (debt.need == .header) "E0478" else "E0623"));
+                try c.say(try c.holds(said.subject, said.bound, if (debt.need == .header) bound_too_long else "E0623"));
             }
         }
 
@@ -509,7 +515,7 @@ fn Checker(comptime Q: type) type {
                             if (!outlives.is(c.ts, p)) continue;
                             const said = try outlives.instance(c.ts, p, x.args);
                             w.code = if (said.binder)
-                                .{ .state = .gap, .text = "quantified outlives bound" }
+                                .{ .state = .gap, .text = quantified }
                             else
                                 try c.holds(said.subject, said.bound, "E0623");
                             if (w.code != null) return t;

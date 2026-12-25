@@ -7,6 +7,10 @@ const S = []const u8;
 const Writer = std.Io.Writer;
 const mem = std.mem;
 
+const zig_name = "zig";
+const target_flag = "-target";
+const leaf_file = "leaf.s";
+
 pub const usage =
     \\dev c-oracle [CONVENTION..]   our calls into C code that clang made, on Apple silicon; or x86_tests
     \\  apple_arm64, aapcs64, sysv and win64, or only those that are named. The x86_64 ones run under Rosetta. aapcs64 is
@@ -68,7 +72,7 @@ fn x86Tests(d: *Dev, dir: S) !void {
     try d.run(.{
         .cwd = dir,
         .argv = &.{
-            "zig",          "test",           "-j2",                 "-target",
+            zig_name,       "test",           "-j2",                 target_flag,
             "x86_64-macos", "--test-no-exec", "-femit-bin=x86-test", "x86.zig",
             "-lc",          "--test-filter",  "rust.code",
         },
@@ -271,7 +275,7 @@ fn oracle(d: *Dev, dir: S, convention: Convention) !void {
     try sources.appendSlice(
         d.a,
         &.{
-            "zig",      "test",           "-j2",                    "-target",
+            zig_name,   "test",           "-j2",                    target_flag,
             target,     "--test-no-exec", "-femit-bin=oracle-test", "oracle.zig",
             "oracle.o",
         },
@@ -280,14 +284,17 @@ fn oracle(d: *Dev, dir: S, convention: Convention) !void {
     const body = if (convention == .aapcs64) &h else &c;
     if (convention == .aapcs64) {
         try aapcs(d, dir, c.written(), files.count);
-        try sources.append(d.a, "leaf.s");
+        try sources.append(d.a, leaf_file);
     }
     try body.writer.writeAll("U callee(U i) { static const U table[] = {");
     for (0..files.count) |i| try body.writer.print("(U)&probe{d},", .{i});
     try body.writer.writeAll("}; return table[i]; }\n");
     try d.write(try d.path(&.{ dir, "oracle.c" }), body.written());
     try d.write(try d.path(&.{ dir, "oracle.zig" }), zig.written());
-    try d.run(.{ .cwd = dir, .argv = &.{ "zig", "cc", "-target", target, "-O2", "-c", "oracle.c", "-o", "oracle.o" } });
+    try d.run(.{
+        .cwd = dir,
+        .argv = &.{ zig_name, "cc", target_flag, target, "-O2", "-c", "oracle.c", "-o", "oracle.o" },
+    });
     try sources.appendSlice(d.a, &.{ "-lc", "--test-filter", "rust.code generated C signatures" });
     try d.run(.{ .cwd = dir, .argv = sources.items });
     try d.run(.{ .cwd = dir, .argv = &.{try d.path(&.{ dir, "oracle-test" })} });
@@ -341,13 +348,13 @@ fn aapcs(d: *Dev, dir: S, source: S, count: usize) !void {
     try d.run(.{
         .cwd = dir,
         .argv = &.{
-            "zig",            "cc",                 "-target",              "aarch64-linux-gnu",
+            zig_name,         "cc",                 target_flag,            "aarch64-linux-gnu",
             "-O2",            "-S",                 "-g0",                  "-ffixed-x18",
             "-fno-vectorize", "-fno-slp-vectorize", "-fno-stack-protector", "leaf.c",
-            "-o",             "leaf.s",
+            "-o",             leaf_file,
         },
     });
-    const assembly = try d.read(try d.path(&.{ dir, "leaf.s" }));
+    const assembly = try d.read(try d.path(&.{ dir, leaf_file }));
     var out: Writer.Allocating = .init(d.a);
     try out.writer.writeAll(".text\n.p2align 2\n");
     for (0..count + 1) |i| {
@@ -357,7 +364,7 @@ fn aapcs(d: *Dev, dir: S, source: S, count: usize) !void {
         try out.writer.print(".globl _{s}\n_{s}:\n", .{ name, name });
         try leaf(d, &out.writer, body, i == count);
     }
-    try d.write(try d.path(&.{ dir, "leaf.s" }), out.written());
+    try d.write(try d.path(&.{ dir, leaf_file }), out.written());
 }
 
 /// The instructions and the local labels of one function, which calls nothing, or one pointer if `calls`.

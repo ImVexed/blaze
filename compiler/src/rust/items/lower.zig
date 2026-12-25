@@ -15,6 +15,8 @@ const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
 
+const mismatched_types = "E0308";
+
 pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
     var c: Context = .{};
     var header: u32 = 0;
@@ -446,7 +448,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     const path = tr.as(.pat_path, n).path;
     const p = try paths.resolved(q, d, path, "unresolved range pattern endpoint");
     if (p.unresolved == 0 and p.res == .def and q.kind(p.res.def) == .const_) {
-        if (try q.typeOf(p.res.def) != base) return q.fail(d, "E0308");
+        if (try q.typeOf(p.res.def) != base) return q.fail(d, mismatched_types);
         return constant(q, d, c, path, base);
     }
     if (p.unresolved != 1 or p.res != .prim or !q.db.indexed) return q.gap(d, "associated range pattern endpoint");
@@ -461,7 +463,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     }
     const target = found orelse return q.fail(d, "unresolved associated range pattern endpoint");
     if ((try q.generics(target)).count() != 0) return q.gap(d, "generic associated range pattern endpoint");
-    if (try q.typeOf(target) != base) return q.fail(d, "E0308");
+    if (try q.typeOf(target) != base) return q.fail(d, mismatched_types);
     return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = .no_args } });
 }
 
@@ -539,15 +541,15 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
         .int_lit => number(text, q.types.get(expected)) catch |err| return q.fail(d, switch (err) {
             error.Overflow => "overflowing integer constant",
             error.InvalidCharacter => "invalid integer constant",
-            error.Mismatch => "E0308",
+            error.Mismatch => mismatched_types,
         }),
         .char_lit, .byte_lit => @import("../syntax/lexer.zig").charValue(text) orelse
             return q.fail(d, "invalid character literal"),
         else => return q.gap(d, "non-scalar const literal"),
     };
-    if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, "E0308");
-    if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, "E0308");
-    if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, "E0308");
+    if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, mismatched_types);
+    if (tag == .char_lit and expected != ty.Term.prim(.char)) return q.fail(d, mismatched_types);
+    if (tag == .byte_lit and expected != ty.Term.prim(.u8)) return q.fail(d, mismatched_types);
     if (tag == .int_lit or scaled != null) {
         const kind = q.types.get(expected);
         if (kind != .prim) return q.fail(d, "unresolved integer constant type");
@@ -558,7 +560,7 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
             .u64, .i64 => 64,
             .u128, .i128 => 128,
             .usize, .isize => 0,
-            else => return q.fail(d, "E0308"),
+            else => return q.fail(d, mismatched_types),
         };
         const signed = @tagName(kind.prim)[0] == 'i';
         if (negative and !signed) return q.fail(d, "E0600");

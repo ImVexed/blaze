@@ -4,6 +4,7 @@
 //! and uses Blaze's deterministic `blaze_math` functions so audio synthesis, vocoder inference, and
 //! WAV quantization are bit-for-bit identical across machines.
 
+use blaze_int::Int as _;
 use blaze_math::{expf, roundf, sqrtf};
 
 /// Mathematical constant `pi` in `f32`.
@@ -34,29 +35,19 @@ pub const fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
 #[inline]
 pub const fn f32_sanitize(x: f32) -> f32 {
     let exponent = x.to_bits() & 0x7f80_0000;
-    if exponent == 0 || exponent == 0x7f80_0000 {
-        0.0
-    } else {
-        x
-    }
+    if exponent == 0 || exponent == 0x7f80_0000 { 0.0 } else { x }
 }
 
 /// Converts a `u32` to `f32` without any `as` cast.
 #[inline]
 pub fn u32_to_f32(v: u32) -> f32 {
-    let hi = u16::try_from(v >> 16).unwrap_or(0);
-    let lo = u16::try_from(v & 0xFFFF).unwrap_or(0);
-    f32::from(hi) * 65_536.0 + f32::from(lo)
+    v.round_to()
 }
 
 /// Converts an `i32` to `f32` without any `as` cast.
 #[inline]
 pub fn i32_to_f32(v: i32) -> f32 {
-    if v >= 0 {
-        u32_to_f32(v.unsigned_abs())
-    } else {
-        -u32_to_f32(v.unsigned_abs())
-    }
+    v.round_to()
 }
 
 /// Converts a `usize` (saturated to `u32::MAX`) to `f32` without any `as` cast.
@@ -110,11 +101,7 @@ pub fn f32_to_u32_floor(x: f32, max_val: u32) -> u32 {
         return max_val;
     }
     let mant = (bits & 0x007F_FFFF) | 0x0080_0000;
-    let val = if shift <= 23 {
-        mant >> (23 - shift)
-    } else {
-        mant << (shift - 23)
-    };
+    let val = if shift <= 23 { mant >> (23 - shift) } else { mant << (shift - 23) };
     val.min(max_val)
 }
 
@@ -138,11 +125,7 @@ pub fn f32_to_i16_pcm(sample: f32) -> i16 {
     let mag_u32 = mant >> (23 - shift);
     let clamped_u32 = mag_u32.min(32_767);
     let mag_i16 = i16::try_from(clamped_u32).unwrap_or(32_767);
-    if sign {
-        -mag_i16
-    } else {
-        mag_i16
-    }
+    if sign { -mag_i16 } else { mag_i16 }
 }
 
 /// Deterministic `tanh(x)` in `f32` computed via `blaze_math::expf`, saturating smoothly to
@@ -192,11 +175,7 @@ pub fn gelu_f32(x: f32) -> f32 {
 /// Deterministic `sqrt(x)` returning `0.0` unless the input is positive and normal.
 #[inline]
 pub fn safe_sqrt_f32(x: f32) -> f32 {
-    if !x.is_normal() || x <= 0.0 {
-        0.0
-    } else {
-        sqrtf(x)
-    }
+    if !x.is_normal() || x <= 0.0 { 0.0 } else { sqrtf(x) }
 }
 
 /// Deterministic xorshift32 PRNG (explicitly seeded — Rule 75 `nothing-ambient`) producing

@@ -16,6 +16,8 @@ const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
 
+const blanks = " \t";
+
 const triple = @tagName(builtin.cpu.arch) ++ "-linux-gnu";
 /// pkg-config's own default `pc_path` on Debian and its children, and on Fedora, Enterprise Linux and openSUSE, whose
 /// 64-bit libraries are in `lib64` while `lib` has the 32-bit ones.
@@ -125,7 +127,7 @@ fn isFileName(name: S) bool {
 /// by its own path. A variable that a `.pc` never sets is empty, and what is left of `-I${dir}/` is then the root.
 pub fn headers(a: A, io: Io, lib: Library) ![]const S {
     var dirs: ArrayList(S) = .empty;
-    var flags = mem.tokenizeAny(u8, lib.cflags, " \t");
+    var flags = mem.tokenizeAny(u8, lib.cflags, blanks);
     while (flags.next()) |flag| {
         if (mem.startsWith(u8, flag, "-I")) {
             const dir = flag[2..];
@@ -175,8 +177,8 @@ fn load(a: A, io: Io, dirs: []const S, name: S, h: *std.crypto.hash.Blake3, dept
     while (lines.next()) |raw| {
         const line = mem.trim(u8, raw[0 .. mem.findScalar(u8, raw, '#') orelse raw.len], " \t\r");
         const at = mem.findAny(u8, line, "=:") orelse continue;
-        const key = mem.trim(u8, line[0..at], " \t");
-        const value = try expand(a, &vars, mem.trim(u8, line[at + 1 ..], " \t"));
+        const key = mem.trim(u8, line[0..at], blanks);
+        const value = try expand(a, &vars, mem.trim(u8, line[at + 1 ..], blanks));
         if (line[at] == '=') {
             try vars.put(a, key, value);
         } else if (mem.eql(u8, key, "Version")) {
@@ -224,7 +226,7 @@ fn expand(a: A, vars: *const std.StringHashMapUnmanaged(S), text: S) !S {
 /// Without `-Ldir` or `-Idir` for the directories that every compile or link has.
 fn drop(a: A, flags: S, prefix: S, dirs: []const S) !S {
     var kept: ArrayList(S) = .empty;
-    var it = mem.tokenizeAny(u8, flags, " \t");
+    var it = mem.tokenizeAny(u8, flags, blanks);
     next: while (it.next()) |flag| {
         if (mem.startsWith(u8, flag, prefix)) for (dirs) |dir| if (mem.eql(u8, flag[prefix.len..], dir)) continue :next;
         try kept.append(a, flag);

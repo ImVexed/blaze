@@ -64,33 +64,14 @@ pub(crate) const MAX_PATH_DEPTH: usize = 128;
 /// Git byte offsets cover the entire address space on both supported word sizes.
 #[inline]
 const fn offset(value: usize) -> u64 {
-    #[cfg(target_pointer_width = "64")]
-    { u64::from_le_bytes(value.to_le_bytes()) }
-    #[cfg(target_pointer_width = "32")]
-    {
-        let [a, b, c, d] = value.to_le_bytes();
-        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
+    blaze_int::Cast::<usize, u64>::widen(value)
 }
 
-/// A 32-bit Git table index always fits a native slice index.
-#[inline]
-const fn index32(value: u32) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    { usize::from_le_bytes(value.to_le_bytes()) }
-    #[cfg(target_pointer_width = "64")]
-    {
-        let [a, b, c, d] = value.to_le_bytes();
-        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
-    }
-}
+use blaze_int::idx as index32;
 
 /// Integer conversion errors carry no payload. Keep the field and offset at the call site.
 #[inline]
-fn narrow<T, U: TryFrom<T, Error = core::num::TryFromIntError>>(
-    value: T,
-    overflow: GitError,
-) -> Result<U, GitError> {
+fn narrow<T, U: TryFrom<T, Error = core::num::TryFromIntError>>(value: T, overflow: GitError) -> Result<U, GitError> {
     match U::try_from(value) {
         Ok(number) => Ok(number),
         Err(_) => Err(overflow),
@@ -131,8 +112,8 @@ pub fn valid_worktree_path(path: &[u8]) -> bool {
 
 /// Check path constraints with the supplied leaf mode and directory ancestors.
 pub fn valid_entry_path(path: &[u8], mode: u32) -> bool {
-    path.len() <= MAX_PATH_BYTES && path.rsplit(|&b| b == b'/').enumerate()
-        .all(|(depth, part)| {
+    path.len() <= MAX_PATH_BYTES
+        && path.rsplit(|&b| b == b'/').enumerate().all(|(depth, part)| {
             depth < MAX_PATH_DEPTH && valid_git_entry(part, if depth == 0 { mode } else { 0o040000 })
         })
 }
@@ -191,12 +172,10 @@ pub use blaze_git_fetch::{Kind as ObjectKind, Oid};
 use guarded::{Scratch, Text};
 
 pub use crate::{
-    format::{
-        PromptStyle, format_long_status, format_porcelain_v1, format_short_status, format_status,
-    },
+    format::{PromptStyle, format_long_status, format_porcelain_v1, format_short_status, format_status},
     machine::{
-        DirEntry, DirListing, FileData, Got, IncrementalPlan, RangeData, RangeRead, Snapshot,
-        StatEntry, StatusMachine, Step, Want,
+        DirEntry, DirListing, FileData, Got, IncrementalPlan, RangeData, RangeRead, Snapshot, StatEntry, StatusMachine,
+        Step, Want,
     },
     plant::GitStatusPlant,
 };
@@ -582,7 +561,8 @@ impl StatusCounts {
     /// Total staged changes (`+`).
     #[inline]
     pub const fn staged(self) -> u32 {
-        self.staged_added.saturating_add(self.staged_modified)
+        self.staged_added
+            .saturating_add(self.staged_modified)
             .saturating_add(self.staged_deleted)
             .saturating_add(self.staged_typechanged)
     }
@@ -702,9 +682,7 @@ impl GitError {
         Self {
             file,
             at: offset(at),
-            kind: ErrorKind::ObjectStore(blaze_git_fetch::store::StoreWhy::Entry(
-                blaze_git_fetch::PackWhy::Alloc(why),
-            )),
+            kind: ErrorKind::ObjectStore(blaze_git_fetch::store::StoreWhy::Entry(blaze_git_fetch::PackWhy::Alloc(why))),
         }
     }
 }

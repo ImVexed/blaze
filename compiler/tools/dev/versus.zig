@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const r = @import("run.zig");
 const table = @import("versus_rows.zig");
+const input_files = @import("versus_inputs.zig");
 const Code = @import("versus_code.zig").Index;
 const Dev = r.Dev;
 const S = []const u8;
@@ -12,6 +13,8 @@ const Io = std.Io;
 const fmt = std.fmt;
 const mem = std.mem;
 const testing = std.testing;
+
+const src = "src";
 
 pub const usage =
     \\dev versus [SUITE[/ROW]...] [--blood DIR] [--blaze EXE] [--runs N] [--tsv FILE] [--artifacts DIR]
@@ -23,7 +26,7 @@ pub const usage =
     \\  --blaze EXE   default compiler/zig-out/bin/blaze
     \\  --runs N      timed runs for each side, alternating. Default 5. With fewer nothing counts as won.
     \\  --tsv FILE    every number behind the table, including the measured scale
-    \\  --artifacts DIR   save binaries, listings, ARM64 mnemonic counts, backward branches and row reports
+    \\  --artifacts DIR   save binaries, inputs, listings, ARM64 mnemonic counts and row reports
     \\                    in a new directory
     \\  Exit 0: every workload was measured and Blaze won each. Otherwise 1.
     \\
@@ -204,7 +207,10 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         try d.note("{s} {s}\n", .{ row.suite, row.name });
         const result = try bench.compare(row);
         try results.append(d.a, result);
-        if (bench.artifacts) |dir| try saveResult(d, dir, ordinal, result, &code);
+        if (bench.artifacts) |dir| {
+            try saveResult(&bench, dir, ordinal, result, &code);
+            try bench.keepInputs(dir, result.row);
+        }
     }
     mem.sort(Result, results.items, {}, Result.worse);
     const score = standings(results.items);
@@ -222,7 +228,7 @@ fn blood(d: *Dev, home: S, given: ?S) !S {
     };
     const compiler = try d.path(&.{ dir, "x", "blood" });
     try checksum(d, compiler, pin.compiler_sha256);
-    const commit = try d.text(.{ .argv = &.{ "git", "-C", try d.path(&.{ dir, "src" }), "rev-parse", "HEAD" } });
+    const commit = try d.text(.{ .argv = &.{ "git", "-C", try d.path(&.{ dir, src }), "rev-parse", "HEAD" } });
     if (!r.eql(commit, pin.commit)) {
         try d.note("{s}/src is at {s}, not at {s}\n", .{ dir, commit, pin.commit });
         return error.Refused;
@@ -241,7 +247,7 @@ fn fetch(d: *Dev, dir: S) !void {
     try d.run(.{ .argv = &.{
         "git",              "clone",    "-q",
         "--depth",          "1",        "--branch",
-        "v" ++ pin.version, pin.source, try d.path(&.{ part, "src" }),
+        "v" ++ pin.version, pin.source, try d.path(&.{ part, src }),
     } });
     try Io.Dir.cwd().rename(part, Io.Dir.cwd(), dir, d.io);
 }
@@ -260,7 +266,7 @@ fn digest(_: *Dev, parts: []const S) ![64]u8 {
 }
 
 /// Reads anything and writes only what it is told to. A rival's code is somebody else's, and ours is under test.
-const profile =
+pub const profile =
     "(version 1)(deny default)(allow file-read* process* sysctl-read mach-lookup)(allow file-write* (subpath (param \"MAY\")) (literal \"/dev/null\"))";
 
 const Bench = struct {
@@ -274,6 +280,7 @@ const Bench = struct {
     space: ?S = null,
     generator: ?S = null,
     artifacts: ?S = null,
+    inputs: input_files.Index = .{},
     /// By the text that `key` gives a program. Null: it did not build, and has said why.
     built: std.StringHashMapUnmanaged(?S),
 
@@ -300,7 +307,7 @@ const Bench = struct {
         errdefer d.discard(space);
         for ([_]S{ "std", "pkg", "apps", "bench" }) |part| {
             const to = try d.path(&.{ space, part });
-            try d.run(.{ .argv = &.{ "/bin/cp", "-c", "-R", try d.path(&.{ b.blood, "src", part }), to } });
+            try d.run(.{ .argv = &.{ "/bin/cp", "-c", "-R", try d.path(&.{ b.blood, src, part }), to } });
         }
         var members: S = "Workspace { members: [\"std\", \"pkg/**\", \"apps/*\", \"jobs/*\"";
         for (table.members) |member| {
@@ -424,7 +431,7 @@ const Bench = struct {
     /// One directory for each scale, with the same names in it: both sides get the same arguments at every scale.
     fn input(b: *Bench, scale: u64, names: []const S) !S {
         const d = b.d;
-        const dir = try d.makeDir(try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) }));
+        const dir = try d.makeDir(try input_files.directory(d, b.work, scale));
         for (names) |name| {
             const file = try d.path(&.{ dir, name });
             if (try d.exists(file)) continue;
@@ -433,9 +440,9 @@ const Bench = struct {
                 try checksum(d, file, one.sha256);
             } else if (r.eql(name, "paths100k.txt")) {
                 const paths = try d.text(.{ .argv = &.{
-                    "git",                            "-C",
-                    try d.path(&.{ b.blood, "src" }), "ls-tree",
-                    "-r",                             "--name-only",
+                    "git",                          "-C",
+                    try d.path(&.{ b.blood, src }), "ls-tree",
+                    "-r",                           "--name-only",
                     pin.commit,
                 } });
                 const corpus = try cyclePaths(d.a, paths, 100_000);
@@ -448,6 +455,20 @@ const Bench = struct {
             }
         }
         return dir;
+    }
+
+    /// `DIR/x7/NAME`, so that a saved row can run again.
+    fn keepInputs(b: *Bench, dir: S, row: table.Row) !void {
+        const d = b.d;
+        const scaled = try d.fmt("x{d}", .{row.scale});
+        const kept = try d.makeDir(try d.path(&.{ dir, scaled }));
+        for (row.inputs) |name| {
+            const to = try d.path(&.{ kept, name });
+            const from = try d.path(&.{ b.work, scaled, name });
+            // A row that stopped early has none, and rows share theirs.
+            if (try d.exists(to) or !try d.exists(from)) continue;
+            try d.copy(from, to);
+        }
     }
 
     fn compare(b: *Bench, requested: table.Row) !Result {
@@ -519,7 +540,7 @@ const Bench = struct {
 
     fn has(b: *Bench, program_: table.Program) !bool {
         return switch (program_) {
-            .package => |name| b.d.exists(try b.d.path(&.{ b.d.root, "packages", name, "src", "main.bl" })),
+            .package => |name| b.d.exists(try b.d.path(&.{ b.d.root, "packages", name, src, "main.bl" })),
             else => true,
         };
     }
@@ -628,13 +649,14 @@ const Bench = struct {
 
     fn measure(b: *Bench, row: table.Row, programs: [2]S) ![2]Side {
         const d = b.d;
-        const scales = [3]u64{ 0, row.scale, 2 * row.scale };
+        const scales = input_files.scales(row.scale);
         var args: [3][2][]const S = undefined;
         for (scales, &args) |scale, *of| {
             of.* = .{ try b.given(row.our_args orelse row.args, scale), try b.given(row.args, scale) };
         }
-        // The answers first. No time counts before both sides give the same one.
-        for (scales, args) |scale, both| {
+        // The empty input can have a different answer from the measured inputs.
+        var verified: [scales.len]u8 = undefined;
+        for (scales, args, &verified) |scale, both, *exit| {
             const dir = try b.input(scale, row.inputs);
             var outputs: [2]S = undefined;
             var codes: [2]u8 = undefined;
@@ -647,6 +669,7 @@ const Bench = struct {
                 try d.note("{s} at {d}: exit {d}, the rival {d}\n", .{ row.name, scale, codes[0], codes[1] });
                 return error.WrongExit;
             }
+            exit.* = codes[0];
             if (!try b.same(outputs, if (row.any_order) .lines else .bytes)) {
                 try d.note("{s} at {d}: another output than the rival\n", .{ row.name, scale });
                 return error.WrongOutput;
@@ -674,10 +697,16 @@ const Bench = struct {
         }
         for (0..b.runs) |round| {
             for (scales, 0..) |scale, at| {
-                const dir = try d.path(&.{ b.work, try d.fmt("x{d}", .{scale}) });
+                const dir = try input_files.directory(d, b.work, scale);
                 for (0..2) |slot| {
                     const side = slot ^ (round % 2);
-                    samples[side][at][round] = try b.sample(programs[side], args[at][side], row, dir, "/dev/null");
+                    const timed = try b.sample(programs[side], args[at][side], row, dir, "/dev/null");
+                    recordSample(&samples[side][at][round], timed, verified[at]) catch |err| {
+                        try d.note("{s} at {d}: {s} exited {d} during timing, verified {d}\n", .{
+                            row.name, scale, programs[side], timed.code, verified[at],
+                        });
+                        return err;
+                    };
                 }
             }
         }
@@ -813,6 +842,11 @@ fn grown(side: Side) f64 {
     return if (once <= 0) 0 else twice / once;
 }
 
+fn recordSample(slot: *Sample, timed: Sample, verified: u8) error{WrongExit}!void {
+    if (timed.code != verified) return error.WrongExit;
+    slot.* = timed;
+}
+
 /// Of each counter by itself. Alternating sides share what else the machine does.
 fn median(samples: []const Sample) Sample {
     var middle = samples[0];
@@ -843,7 +877,7 @@ pub fn counter(log: S, label: S) !u64 {
 }
 
 /// `        1.25 real         1.20 user         0.05 sys`: 125.
-fn hundredths(log: S) !u64 {
+pub fn hundredths(log: S) !u64 {
     const at = mem.find(u8, log, " real") orelse return error.MissingCounter;
     const line = log[if (mem.findScalarLast(u8, log[0..at], '\n')) |start| start + 1 else 0..at];
     var it = mem.splitScalar(u8, mem.trim(u8, line, " \t"), '.');
@@ -956,7 +990,8 @@ fn print(d: *Dev, results: []const Result, s: Standings, runs: usize, compiler: 
 
 /// Save finished rows even when the run stops before the final table. The same executable
 /// often answers several questions, so record both the workload and the two program keys.
-fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result, code: *Code) !void {
+fn saveResult(bench: *Bench, dir: S, ordinal: usize, result: Result, code: *Code) !void {
+    const d = bench.d;
     const row = result.row;
     const label = try d.fmt("row-{d:0>3}", .{ordinal});
     const base = try d.path(&.{ dir, label });
@@ -973,6 +1008,10 @@ fn saveResult(d: *Dev, dir: S, ordinal: usize, result: Result, code: *Code) !voi
         .check_args = row.check_args,
         .rival_args = row.args,
         .inputs = row.inputs,
+        .inputs_sha256 = if (result.outcome == .sides)
+            try bench.inputs.digest(d, bench.work, row.scale, row.inputs)
+        else
+            null,
         .stdin = if (row.stdin) row.inputs[0] else null,
         .locale = row.locale,
     };
@@ -1013,6 +1052,20 @@ fn example(start: u64, once: u64, twice: u64) Side {
 
 test {
     _ = Bench;
+    _ = input_files;
+}
+
+test "versus rejects a timed exit that differs from the answer at that scale" {
+    const zero = example(10, 200, 400).start;
+    var one = example(10, 200, 400).once;
+    one.code = 1;
+    var saved: Sample = undefined;
+    try recordSample(&saved, zero, 0);
+    try testing.expectError(error.WrongExit, recordSample(&saved, one, 0));
+    try testing.expectEqual(zero, saved);
+    try recordSample(&saved, one, 1);
+    try testing.expectError(error.WrongExit, recordSample(&saved, zero, 1));
+    try testing.expectEqual(one, saved);
 }
 
 test "versus refuses a run that measures the start of a program or a constant" {

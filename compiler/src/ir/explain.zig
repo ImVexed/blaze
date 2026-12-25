@@ -8,6 +8,10 @@ const F = ssa.Function;
 const W = std.Io.Writer;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+
+const unknown = "unknown";
+const same = "same";
+const scalar_kind = "scalar";
 const Id = i64;
 
 pub const Explanation = struct {
@@ -89,12 +93,12 @@ pub const Scalar = struct {
     pub fn finish(log: *Scalar, t: *Trace, f: *const F, added: anytype, canonical: []const u32) !void {
         const n = f.insts.len;
         const prev = t.states.items.len;
-        try t.record(f, "scalar");
+        try t.record(f, scalar_kind);
         if (prev == t.states.items.len) {
             for (canonical[0..n], 0..) |v, i| {
                 if (v != i) break;
             } else if (added.len == 0 and log.events.items.len == 0) return;
-            try t.append(f, "scalar");
+            try t.append(f, scalar_kind);
         }
         const s = &t.states.items[t.states.items.len - 1];
         log.canonical = try log.a.dupe(u32, canonical[0..n]);
@@ -117,39 +121,39 @@ pub const Scalar = struct {
             const memory = from.op.accessWidth() != 0 or from.op == .nop;
             if (memory and (!std.meta.eql(from, to) or log.canonical[i] != i)) {
                 try comma(w, first);
-                try json(w, .{ left, y.id(i), .{ "unknown", "memory" } });
+                try json(w, .{ left, y.id(i), .{ unknown, "memory" } });
                 if (log.canonical[i] != i) {
                     try comma(w, first);
-                    try json(w, .{ y.id(i), y.id(log.canonical[i]), .{ "unknown", "memory" } });
+                    try json(w, .{ y.id(i), y.id(log.canonical[i]), .{ unknown, "memory" } });
                 }
                 continue;
             }
             var alias = false;
             if (start != k) {
                 try comma(w, first);
-                try json(w, .{ left, y.id(base + start), .{"same"} });
+                try json(w, .{ left, y.id(base + start), .{same} });
                 for (start..k) |j| {
                     const ev = log.events.items[j];
                     left = y.id(base + j);
                     const right = if (ev.alias) |v| y.id(v) else if (j + 1 < k) y.id(base + j + 1) else y.id(i);
                     try comma(w, first);
                     try w.print("[{d},{d},", .{ left, right });
-                    if (ev.proof) |proof| try proof.emit(w, y) else try json(w, .{ "unknown", "scalar" });
+                    if (ev.proof) |proof| try proof.emit(w, y) else try json(w, .{ unknown, scalar_kind });
                     try w.writeByte(']');
                     if (ev.alias != null) {
                         try comma(w, first);
-                        try json(w, .{ left, y.id(i), .{"same"} });
+                        try json(w, .{ left, y.id(i), .{same} });
                         alias = true;
                     }
                 }
             } else {
                 try comma(w, first);
                 if (from.op == to.op) {
-                    try json(w, .{ left, y.id(i), .{"same"} });
+                    try json(w, .{ left, y.id(i), .{same} });
                 } else if (to.op == .const_u64 and from.op.isPureValue()) {
                     try json(w, .{ left, y.id(i), .{"fold"} });
                 } else {
-                    try json(w, .{ left, y.id(i), .{ "unknown", "scalar" } });
+                    try json(w, .{ left, y.id(i), .{ unknown, scalar_kind } });
                 }
             }
             if (log.canonical[i] != i and !alias) {
@@ -158,9 +162,9 @@ pub const Scalar = struct {
                 if (from.op == .phi) {
                     try json(w, .{ y.id(i), y.id(v), .{"phi"} });
                 } else if (from.op == .copy or std.meta.eql(to, y.f.insts.get(v))) {
-                    try json(w, .{ y.id(i), y.id(v), .{"same"} });
+                    try json(w, .{ y.id(i), y.id(v), .{same} });
                 } else {
-                    try json(w, .{ y.id(i), y.id(v), .{ "unknown", "scalar" } });
+                    try json(w, .{ y.id(i), y.id(v), .{ unknown, scalar_kind } });
                 }
             }
         }
@@ -407,9 +411,9 @@ fn transition(
                 if (leaf(m, callee) != null) {
                     try json(w, .{ x.id(i), y.id(i), .{ "no_unwind", callee } });
                 } else {
-                    try json(w, .{ x.id(i), y.id(i), .{ "unknown", "unwind" } });
+                    try json(w, .{ x.id(i), y.id(i), .{ unknown, "unwind" } });
                 }
-            } else try json(w, .{ x.id(i), y.id(i), .{"same"} });
+            } else try json(w, .{ x.id(i), y.id(i), .{same} });
         }
         return;
     }
@@ -426,10 +430,10 @@ fn transition(
                     if (site.known) {
                         try json(w, .{ x.id(i), result, .{ "inline", j } });
                     } else {
-                        try json(w, .{ x.id(i), result, .{ "unknown", "inline" } });
+                        try json(w, .{ x.id(i), result, .{ unknown, "inline" } });
                     }
                     j += 1;
-                } else try json(w, .{ x.id(i), y.id(if (y.remap.len == 0) i else y.remap[i]), .{"same"} });
+                } else try json(w, .{ x.id(i), y.id(if (y.remap.len == 0) i else y.remap[i]), .{same} });
             }
             return;
         }
@@ -448,7 +452,7 @@ fn transition(
             if (dst == ssa.NONE) {
                 if (!cfg and op.isSideEffecting()) {
                     try comma(w, first);
-                    try json(w, .{ x.id(i), null, .{ "unknown", if (op == .call) "effects" else "memory" } });
+                    try json(w, .{ x.id(i), null, .{ unknown, if (op == .call) "effects" else "memory" } });
                 }
                 continue;
             }
@@ -456,7 +460,7 @@ fn transition(
             if (cfg and (op.isTerminator() or op == .phi)) {
                 try json(w, .{ x.id(i), y.id(dst), .{ "cfg", stage } });
             } else {
-                try json(w, .{ x.id(i), y.id(dst), .{"same"} });
+                try json(w, .{ x.id(i), y.id(dst), .{same} });
             }
         }
         return;
@@ -469,9 +473,9 @@ fn transition(
         if (!l and !r) continue;
         try comma(w, first);
         if (unchanged) {
-            try json(w, .{ x.id(i), y.id(i), .{"same"} });
+            try json(w, .{ x.id(i), y.id(i), .{same} });
         } else {
-            try json(w, .{ if (l) x.id(i) else null, if (r) y.id(i) else null, .{ "unknown", y.pass } });
+            try json(w, .{ if (l) x.id(i) else null, if (r) y.id(i) else null, .{ unknown, y.pass } });
         }
     }
 }

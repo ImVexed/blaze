@@ -8,6 +8,9 @@ const Table = toml.Table;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 const testing = std.testing;
+
+const workspace_key = "workspace";
+const package_key = "package";
 const Kind = @FieldType(m.Dep, "kind");
 
 fn eq(x: S, y: S) bool {
@@ -61,7 +64,7 @@ const DepError = A.Error || error{
 
 fn readDep(a: A, t: Table, dir: S, inherited: ?*const Inherited) DepError!m.Dep {
     const name = t.path[t.path.len - 1];
-    const from_workspace = try boolean(t, "workspace") orelse false;
+    const from_workspace = try boolean(t, workspace_key) orelse false;
     var d: m.Dep = if (from_workspace)
         try (inherited orelse return error.NeedWorkspace).get(a, name)
     else
@@ -70,8 +73,7 @@ fn readDep(a: A, t: Table, dir: S, inherited: ?*const Inherited) DepError!m.Dep 
         if (from_workspace or
             t.field("path") != null or
             !url.quoted or
-            url.value.len == 0 or
-            mem.indexOfAny(u8, url.value, "?#") != null)
+            !@import("package_source.zig").isGitUrl(url.value))
         {
             return error.InvalidGitDependency;
         }
@@ -93,7 +95,7 @@ fn readDep(a: A, t: Table, dir: S, inherited: ?*const Inherited) DepError!m.Dep 
     }
     if (t.get("registry") != null or t.get("registry-index") != null) return error.AlternateRegistry;
     if (t.field("artifact") != null) return error.ArtifactDependency;
-    if (t.get("package")) |s| {
+    if (t.get(package_key)) |s| {
         d.package = s;
         d.renamed = true;
     }
@@ -121,7 +123,7 @@ fn shorthand(f: toml.Field) !m.Dep {
 fn defaults(a: A, tables: []const Table, dir: S) !Inherited {
     var out: Inherited = .{ .dir = dir };
     for (tables) |t| {
-        if (t.path.len < 2 or !eq(t.path[0], "workspace") or !eq(t.path[1], "dependencies")) continue;
+        if (t.path.len < 2 or !eq(t.path[0], workspace_key) or !eq(t.path[1], "dependencies")) continue;
         if (t.path.len == 2) {
             for (t.fields) |f| try out.map.put(a, f.key, .{ .short = f });
         } else if (t.path.len == 3) {
@@ -135,15 +137,15 @@ fn packageTable(a: A, tables: []const Table, workspace: []const Table) !Table {
     var base: ?Table = null;
     var inherited: Table = .{ .path = &.{} };
     for (workspace) |t| {
-        if (t.path.len == 2 and eq(t.path[0], "workspace") and eq(t.path[1], "package")) inherited = t;
+        if (t.path.len == 2 and eq(t.path[0], workspace_key) and eq(t.path[1], package_key)) inherited = t;
     }
     var fields: ArrayList(toml.Field) = .empty;
     for (tables) |t| {
-        if (t.is("package") or t.is("project")) base = t;
+        if (t.is(package_key) or t.is("project")) base = t;
         if (t.path.len == 2 and
-            eq(t.path[0], "package") and
+            eq(t.path[0], package_key) and
             !eq(t.path[1], "metadata") and
-            (try boolean(t, "workspace") orelse false))
+            (try boolean(t, workspace_key) orelse false))
         {
             try fields.append(a, inherited.field(t.path[1]) orelse return error.MissingWorkspaceField);
         }
@@ -200,7 +202,7 @@ pub fn environment(a: A, p: m.Package, t: Table) ![]const m.Env {
 
 /// Whether the package has the lints of its workspace.
 fn inherits(tables: []const Table) bool {
-    for (tables) |t| if (t.is("lints")) if (t.get("workspace")) |x| return eq(x, "true");
+    for (tables) |t| if (t.is("lints")) if (t.get(workspace_key)) |x| return eq(x, "true");
     return false;
 }
 
@@ -208,7 +210,7 @@ fn inherits(tables: []const Table) bool {
 fn lints(p: *m.Package, tables: []const Table, of_workspace: bool) void {
     for (tables) |t| {
         const path = if (of_workspace)
-            (if (t.path.len != 0 and eq(t.path[0], "workspace")) t.path[1..] else continue)
+            (if (t.path.len != 0 and eq(t.path[0], workspace_key)) t.path[1..] else continue)
         else
             t.path;
         if (path.len < 2 or !eq(path[0], "lints") or !eq(path[1], "rust")) continue;
@@ -242,7 +244,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     };
     var resolver = pkg.get("resolver");
     for (ws) |t| {
-        if (t.is("workspace")) {
+        if (t.is(workspace_key)) {
             resolver = t.get("resolver") orelse resolver;
         }
     }
@@ -266,7 +268,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
             continue;
         }
         if (t.is("replace")) return error.DependencyReplace;
-        if (t.path.len == 3 and eq(t.path[0], "package") and eq(t.path[1], "metadata") and eq(t.path[2], "blaze")) {
+        if (t.path.len == 3 and eq(t.path[0], package_key) and eq(t.path[1], "metadata") and eq(t.path[2], "blaze")) {
             if (t.field("build-reads")) |f| p.wanted_reads = f.array orelse return error.InvalidBuildReads;
             if (t.field("test-writes")) |f| p.wanted_test_writes = f.array orelse return error.InvalidTestWrites;
             continue;
@@ -285,7 +287,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
                 try deps.append(a, d);
             }
         } else if (t.path.len == i + 2) {
-            if (t.field("workspace") != null and inherited == null) inherited = try defaults(a, ws, workspace_dir);
+            if (t.field(workspace_key) != null and inherited == null) inherited = try defaults(a, ws, workspace_dir);
             var d = try readDep(a, t, dir, if (inherited) |*map| map else null);
             d.kind = kind;
             d.target = target;

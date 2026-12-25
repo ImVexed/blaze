@@ -8,6 +8,8 @@ const Code = @import("defs.zig").Code;
 const eq = std.mem.eql;
 const mem = std.mem;
 
+const feature = "feature";
+
 const Value = union(enum) {
     none,
     text,
@@ -77,9 +79,9 @@ const link = [_]Key{
     .{ "wasm_import_module", .text },
     .{ "import_name_type", .text },
 };
-const stable = [_]Key{ .{ "feature", .text }, .{ "since", .text } };
+const stable = [_]Key{ .{ feature, .text }, .{ "since", .text } };
 const unstable = [_]Key{
-    .{ "feature", .text },  .{ "issue", .text }, .{ "reason", .text }, .{ "implied_by", .text },
+    .{ feature, .text },    .{ "issue", .text }, .{ "reason", .text }, .{ "implied_by", .text },
     .{ "old_name", .text },
 };
 
@@ -146,7 +148,7 @@ const shapes = std.StaticStringMap(Shape).initComptime(blk: {
         .{
             "unstable_removed",
             .{ .list = .{
-                .keys = &.{ .{ "feature", .text }, .{ "reason", .text }, .{ "link", .text }, .{ "since", .text } },
+                .keys = &.{ .{ feature, .text }, .{ "reason", .text }, .{ "link", .text }, .{ "since", .text } },
                 .least = 4,
             } },
         },
@@ -155,7 +157,7 @@ const shapes = std.StaticStringMap(Shape).initComptime(blk: {
             .{ .list = .{ .keys = words(&.{ "array", "boxed_slice" }), .least = 1 } },
         },
         .{ "rustc_must_implement_one_of", .{ .list = .{ .least = 2, .extra = .malformed_attribute } } },
-        .{ "feature", .{ .list = .{} } },
+        .{ feature, .{ .list = .{} } },
         .{ "register_tool", .{ .list = .{} } },
         .{ "macro_use", .{ .list = .{ .bare = .{ .word = true } } } },
         .{ "macro_export", .loose },

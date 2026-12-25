@@ -6,6 +6,8 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const mem = std.mem;
 
+const read_effect = "Read";
+
 fn wrap(a: A, src: *S, comptime signature: S, comptime body: S) !void {
     const head = signature ++ " {";
     if (mem.count(u8, src.*, head) != 1) return error.LiveLibraryMismatch;
@@ -39,15 +41,15 @@ pub fn source(a: A, path: S, input: S) !S {
         );
     } else if (mem.endsWith(u8, file, "/std/src/sys/fs/mod.rs")) {
         inline for (.{
-            .{ "read_dir", "ReadDir", "Read" },
+            .{ "read_dir", "ReadDir", read_effect },
             .{ "remove_file", "()", "Remove" },
             .{ "remove_dir", "()", "Remove" },
             .{ "remove_dir_all", "()", "Remove" },
-            .{ "read_link", "PathBuf", "Read" },
-            .{ "metadata", "FileAttr", "Read" },
-            .{ "symlink_metadata", "FileAttr", "Read" },
-            .{ "exists", "bool", "Read" },
-            .{ "canonicalize", "PathBuf", "Read" },
+            .{ "read_link", "PathBuf", read_effect },
+            .{ "metadata", "FileAttr", read_effect },
+            .{ "symlink_metadata", "FileAttr", read_effect },
+            .{ "exists", "bool", read_effect },
+            .{ "canonicalize", "PathBuf", read_effect },
         }) |op| {
             try wrap(
                 a,

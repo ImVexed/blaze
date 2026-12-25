@@ -11,6 +11,8 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const mem = std.mem;
 
+const no_option = "the option -{c}";
+
 fn fault(t: *Tool, file: S) u8 {
     t.say("{s}: {s}", .{ file, tool.reason() });
     return 1;
@@ -121,7 +123,7 @@ pub fn cp(t: *Tool) Error!u8 {
         'P', 'd' => o.links = true,
         'L', 'H' => o.links = false,
         'X', 'c' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     if (o.deep) o.links = !hasLetter(t.args, 'L');
     return into(t, l.left(), copy, o);
@@ -140,7 +142,7 @@ fn move(t: *Tool, _: void, from: S, to: S) Error!u8 {
 
 pub fn mv(t: *Tool) Error!u8 {
     var l: tool.Letters = .{ .args = t.args };
-    while (l.next()) |x| if (x != 'f') return t.unsupported("the option -{c}", .{x});
+    while (l.next()) |x| if (x != 'f') return t.unsupported(no_option, .{x});
     return into(t, l.left(), move, {});
 }
 
@@ -165,7 +167,7 @@ pub fn rm(t: *Tool) Error!u8 {
         'r', 'R' => deep = true,
         'f' => force = true,
         'd' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     if (l.left().len == 0 and !force) return error.Usage;
     var code: u8 = 0;
@@ -192,7 +194,7 @@ pub fn mkdir(t: *Tool) Error!u8 {
     while (l.next()) |x| switch (x) {
         'p' => all = true,
         'm' => mode = changed(try l.value(), 0o777) orelse return error.Usage,
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     if (l.left().len == 0) return error.Usage;
     var code: u8 = 0;
@@ -205,7 +207,7 @@ pub fn mkdir(t: *Tool) Error!u8 {
 
 pub fn rmdir(t: *Tool) Error!u8 {
     var l: tool.Letters = .{ .args = t.args };
-    while (l.next()) |x| return t.unsupported("the option -{c}", .{x});
+    while (l.next()) |x| return t.unsupported(no_option, .{x});
     var code: u8 = 0;
     for (l.left()) |dir| {
         if (c.rmdir(tool.z(t.a, dir)) != 0) {
@@ -287,7 +289,7 @@ pub fn ln(t: *Tool) Error!u8 {
         's' => o.soft = true,
         'f' => o.force = true,
         'n', 'h' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     const names = if (l.left().len == 1) try mem.concat(t.a, S, &.{ l.left(), &.{"."} }) else l.left();
     return into(t, names, struct {
@@ -317,7 +319,7 @@ pub fn touch(t: *Tool) Error!u8 {
             const word = try l.value();
             when = moment(word) orelse return t.unsupported("the time {s}", .{word});
         },
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     var code: u8 = 0;
     for (l.left()) |file| {
@@ -372,7 +374,7 @@ pub fn install(t: *Tool) Error!u8 {
         'd' => dirs = true,
         'p' => o.times = true,
         'm' => o.mode = changed(try l.value(), 0) orelse return error.Usage,
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     if (!dirs) return into(t, l.left(), copy, o);
     var code: u8 = 0;
@@ -392,7 +394,7 @@ pub fn mktemp(t: *Tool) Error!u8 {
     while (l.next()) |x| switch (x) {
         'd' => dir = true,
         'q' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     const pattern = if (l.left().len != 0)
         l.left()[0]
@@ -493,7 +495,7 @@ pub fn ls(t: *Tool) Error!u8 {
         'R' => deep = true,
         'L' => follow = true,
         '1', 'C' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     var code: u8 = 0;
     var files: ArrayList(Seen) = .empty;
@@ -794,7 +796,7 @@ pub fn xargs(t: *Tool) Error!u8 {
         '0' => zero = true,
         'r' => empty = false,
         'I' => put = try l.value(),
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     const text = try t.read("-") orelse return 1;
     var words: ArrayList(S) = .empty;

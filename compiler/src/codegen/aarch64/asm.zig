@@ -12,6 +12,11 @@ const math = std.math;
 const mem = std.mem;
 const meta = std.meta;
 
+const zero_64 = "xzr";
+const zero_32 = "wzr";
+const blanks = " \t";
+const tlbi = "tlbi";
+
 const Width = enum { w, x };
 /// Element size and count of a vector: `v0.4s` is 4 elements of size 2.
 pub const Shape = struct { size: u2, q: bool };
@@ -62,9 +67,9 @@ fn cond(s: []const u8) Error!u32 {
 
 pub fn register(s: []const u8) ?Reg {
     const fixed = [_]struct { []const u8, Reg }{
-        .{ "sp", .{ .n = 31, .kind = .{ .sp = .x } } },  .{ "wsp", .{ .n = 31, .kind = .{ .sp = .w } } },
-        .{ "xzr", .{ .n = 31, .kind = .{ .gp = .x } } }, .{ "wzr", .{ .n = 31, .kind = .{ .gp = .w } } },
-        .{ "lr", .{ .n = 30, .kind = .{ .gp = .x } } },  .{ "fp", .{ .n = 29, .kind = .{ .gp = .x } } },
+        .{ "sp", .{ .n = 31, .kind = .{ .sp = .x } } },    .{ "wsp", .{ .n = 31, .kind = .{ .sp = .w } } },
+        .{ zero_64, .{ .n = 31, .kind = .{ .gp = .x } } }, .{ zero_32, .{ .n = 31, .kind = .{ .gp = .w } } },
+        .{ "lr", .{ .n = 30, .kind = .{ .gp = .x } } },    .{ "fp", .{ .n = 29, .kind = .{ .gp = .x } } },
     };
     for (fixed) |f| if (eql(u8, s, f[0])) return f[1];
     if (s.len < 2) return null;
@@ -165,7 +170,7 @@ const Extension = struct { kind: union(enum) { shift: u2, extend: u3 }, amount: 
 
 fn extension(s: []const u8) Error!Extension {
     const end = mem.findAny(u8, s, " \t#") orelse s.len;
-    const rest = mem.trim(u8, s[end..], " \t");
+    const rest = mem.trim(u8, s[end..], blanks);
     const amount: ?u8 = if (rest.len == 0) null else @intCast(try unsigned(rest, 6));
     for ([_][]const u8{ "lsl", "lsr", "asr", "ror" }, 0..) |name, i| {
         if (eql(u8, s[0..end], name)) {
@@ -205,10 +210,10 @@ fn memory(ops: []const []const u8) Error!Memory {
     if (ops.len == 0 or ops.len > 2) return error.InvalidOperands;
     var s = ops[0];
     const pre = s.len != 0 and s[s.len - 1] == '!';
-    if (pre) s = mem.trim(u8, s[0 .. s.len - 1], " \t");
+    if (pre) s = mem.trim(u8, s[0 .. s.len - 1], blanks);
     if (s.len < 3 or s[0] != '[' or s[s.len - 1] != ']') return error.InvalidOperands;
     var buffer: [4][]const u8 = undefined;
-    const parts = try asmr.split(mem.trim(u8, s[1 .. s.len - 1], " \t"), &buffer);
+    const parts = try asmr.split(mem.trim(u8, s[1 .. s.len - 1], blanks), &buffer);
     if (parts.len == 0) return error.InvalidOperands;
     const b = try gpSp(parts[0]);
     try need(b.width().? == .x);
@@ -379,7 +384,7 @@ pub const Target = struct {
     fn label(o: *Output, base: u32, kind: @FieldType(asmr.Fix, "kind"), written: []const u8) Error!void {
         // The name keeps its case.
         const at = if (mem.findScalarLast(u8, written, ',')) |i| i + 1 else 0;
-        const name = mem.trim(u8, written[at..], " \t");
+        const name = mem.trim(u8, written[at..], blanks);
         if (!asmr.isLabel(name)) return error.InvalidOperands;
         try o.fixes.append(o.a, .{ .at = o.here(), .label = name, .kind = kind });
         try o.word(base);
@@ -574,14 +579,14 @@ fn control(name: []const u8, ops: []const []const u8) Error!?u32 {
         .{ "at", "s1e1w", 0, 8, 1, true },
         .{ "at", "s1e0r", 0, 8, 2, true },
         .{ "at", "s1e0w", 0, 8, 3, true },
-        .{ "tlbi", "vmalle1is", 0, 0x13, 0, false },
-        .{ "tlbi", "vae1is", 0, 0x13, 1, true },
-        .{ "tlbi", "aside1is", 0, 0x13, 2, true },
-        .{ "tlbi", "vaae1is", 0, 0x13, 3, true },
-        .{ "tlbi", "vmalle1", 0, 0x17, 0, false },
-        .{ "tlbi", "vae1", 0, 0x17, 1, true },
-        .{ "tlbi", "aside1", 0, 0x17, 2, true },
-        .{ "tlbi", "vaae1", 0, 0x17, 3, true },
+        .{ tlbi, "vmalle1is", 0, 0x13, 0, false },
+        .{ tlbi, "vae1is", 0, 0x13, 1, true },
+        .{ tlbi, "aside1is", 0, 0x13, 2, true },
+        .{ tlbi, "vaae1is", 0, 0x13, 3, true },
+        .{ tlbi, "vmalle1", 0, 0x17, 0, false },
+        .{ tlbi, "vae1", 0, 0x17, 1, true },
+        .{ tlbi, "aside1", 0, 0x17, 2, true },
+        .{ tlbi, "vaae1", 0, 0x17, 3, true },
     };
     for (caches) |c| {
         if (eql(u8, name, c[0]) and eql(u8, ops[0], c[1])) {
@@ -621,7 +626,7 @@ fn logical(name: []const u8, ops: []const []const u8) Error!?u32 {
     if (eql(u8, name, "tst")) {
         try need(ops.len >= 2 and ops.len <= 3);
         n = "ands";
-        list[0] = if ((try gp(ops[0])).kind.gp == .x) "xzr" else "wzr";
+        list[0] = if ((try gp(ops[0])).kind.gp == .x) zero_64 else zero_32;
         @memcpy(list[1..][0..ops.len], ops);
         args = list[0 .. ops.len + 1];
     } else if (eql(u8, name, "mvn")) {
@@ -630,7 +635,7 @@ fn logical(name: []const u8, ops: []const []const u8) Error!?u32 {
         try need(ops.len >= 2 and ops.len <= 3);
         n = "orn";
         list[0] = ops[0];
-        list[1] = if (r.kind.gp == .x) "xzr" else "wzr";
+        list[1] = if (r.kind.gp == .x) zero_64 else zero_32;
         @memcpy(list[2..][0 .. ops.len - 1], ops[1..]);
         args = list[0 .. ops.len + 1];
     }
@@ -686,7 +691,7 @@ fn arithmetic(name: []const u8, ops: []const []const u8) Error!?u32 {
     var args = ops;
     const first = register(ops[0]) orelse return null;
     const w = first.width() orelse return null;
-    const zero: []const u8 = if (w == .x) "xzr" else "wzr";
+    const zero: []const u8 = if (w == .x) zero_64 else zero_32;
     if (eql(u8, name, "cmp") or eql(u8, name, "cmn")) {
         try need(ops.len >= 2 and ops.len <= 3);
         n = if (name[2] == 'p') "subs" else "adds";
@@ -1532,7 +1537,7 @@ fn vectors(name: []const u8, ops: []const []const u8) Error!?u32 {
             if (ops.len == 3) {
                 const ones = mem.startsWith(u8, ops[2], "msl ");
                 try need(ones or mem.startsWith(u8, ops[2], "lsl "));
-                const by = try unsigned(mem.trim(u8, ops[2][4..], " \t"), 5);
+                const by = try unsigned(mem.trim(u8, ops[2][4..], blanks), 5);
                 try need(by % 8 == 0 and
                     if (ones) d.v.size == 2 and (by == 8 or by == 16) else by < @as(u32, 8) << d.v.size);
                 mode = if (ones) 12 | by / 16 else mode | by / 4;
@@ -1702,15 +1707,15 @@ fn structures(name: []const u8, ops: []const []const u8) Error!?u32 {
     // One element of a register comes as `{v0.s}[1]`, which is another form.
     try need(ops[0][ops[0].len - 1] == '}' and ops.len >= 2);
     var buffer: [5][]const u8 = undefined;
-    var list = try asmr.split(mem.trim(u8, ops[0][1 .. ops[0].len - 1], " \t"), &buffer);
+    var list = try asmr.split(mem.trim(u8, ops[0][1 .. ops[0].len - 1], blanks), &buffer);
     const v = shape(if (list.len == 1)
-        mem.trim(u8, if (mem.findScalar(u8, list[0], '-')) |i| list[0][0..i] else list[0], " \t")
+        mem.trim(u8, if (mem.findScalar(u8, list[0], '-')) |i| list[0][0..i] else list[0], blanks)
     else
         list[0]) orelse return error.InvalidOperands;
     var count: u32 = @intCast(list.len);
     if (list.len == 1) {
         if (mem.findScalar(u8, list[0], '-')) |i| {
-            const last = shape(mem.trim(u8, list[0][i + 1 ..], " \t")) orelse return error.InvalidOperands;
+            const last = shape(mem.trim(u8, list[0][i + 1 ..], blanks)) orelse return error.InvalidOperands;
             try need(meta.eql(last.v, v.v));
             count = ((last.n + 32 - v.n) & 31) + 1;
         }

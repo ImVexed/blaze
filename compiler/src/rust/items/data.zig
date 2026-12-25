@@ -12,6 +12,8 @@ const Error = query.Error;
 const Adt = query.Adt;
 const mem = std.mem;
 
+const feature_word = "feature";
+
 const Group = enum {
     fields,
     associated,
@@ -344,7 +346,7 @@ pub fn hiddenDefault(q: anytype, d: Def, user: Def) Error!bool {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (!attr.is("rustc_default_body_unstable")) continue;
         while (attr.at < attr.end) {
-            if (mem.eql(u8, attr.word(q).?, "feature")) {
+            if (mem.eql(u8, attr.word(q).?, feature_word)) {
                 if (!attr.eat(.eq)) return true;
                 const written = attr.word(q) orelse return true;
                 return !try q.enables(user, mem.trim(u8, written, "\""));
@@ -415,7 +417,7 @@ pub fn feature(q: anytype, d: Def, comptime name: @import("../names/attrs.zig").
         var attr = Attribute.get(q, d, p) orelse continue;
         if (!attr.is(@tagName(name))) continue;
         while (attr.word(q)) |word| {
-            if (mem.eql(u8, word, "feature") and attr.eat(.eq)) {
+            if (mem.eql(u8, word, feature_word) and attr.eat(.eq)) {
                 return mem.trim(u8, attr.word(q) orelse return null, "\"");
             }
         }
@@ -469,7 +471,7 @@ pub const FeatureSet = std.StringArrayHashMapUnmanaged(void);
 pub fn enabledFeatures(q: anytype, a: mem.Allocator, root: Def, out: *FeatureSet) !void {
     for (q.attrs(root)) |p| {
         var attr = Attribute.get(q, root, p) orelse continue;
-        if (!attr.is("feature") or !attr.eat(.l_paren)) continue;
+        if (!attr.is(feature_word) or !attr.eat(.l_paren)) continue;
         while (!attr.eat(.r_paren)) {
             try out.put(a, attr.word(q) orelse break, {});
             _ = attr.eat(.comma);
@@ -483,7 +485,7 @@ pub fn declaredFeatures(q: anytype, d: Def, missing: *FeatureSet) void {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (attr.is("cfg") or attr.is("cfg_attr")) continue;
         while (attr.word(q)) |word| {
-            if (!mem.eql(u8, word, "feature") or !attr.eat(.eq)) continue;
+            if (!mem.eql(u8, word, feature_word) or !attr.eat(.eq)) continue;
             _ = missing.swapRemove(mem.trim(u8, attr.word(q) orelse continue, "\""));
         }
     }

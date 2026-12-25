@@ -40,6 +40,9 @@ const crypto = std.crypto;
 const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
+
+const worker_name = "worker";
+const bin_folder = "bin";
 const Digest = [32]u8;
 const Dir = std.Io.Dir;
 const join = std.fs.path.join;
@@ -192,7 +195,7 @@ pub const Store = struct {
         var lines = mem.splitScalar(u8, raw, '\n');
         var tools = host.tool_broker.Tools{
             .zig = lines.first(),
-            .shims = try self.tool(a, "bin"),
+            .shims = try self.tool(a, bin_folder),
             .digest = undefined,
         };
         const digest = lines.next() orelse return error.CorruptHostStore;
@@ -294,7 +297,7 @@ pub const Store = struct {
     /// Names the two files that run a macro. The shim is not one of them.
     pub fn expanding(self: Store, a: A) !S {
         var h = crypto.hash.Blake3.init(.{});
-        for ([_]S{ try self.tool(a, "worker"), try self.macroLibrary(a) }) |path| {
+        for ([_]S{ try self.tool(a, worker_name), try self.macroLibrary(a) }) |path| {
             cache.add(&h, &try Known.file(self.known, self.io, Dir.cwd(), path));
         }
         return hex(a, cache.finish(&h));
@@ -309,7 +312,7 @@ pub const Store = struct {
         return .{
             .arena = a,
             .macros = try hex(a, cache.finish(&h)),
-            .runner = .{ .io = self.io, .worker = try self.tool(a, "worker") },
+            .runner = .{ .io = self.io, .worker = try self.tool(a, worker_name) },
             .store = try Dir.cwd().openDir(self.io, try join(a, &.{ self.home, "records" }), .{}),
             .replay = replay,
             .immutable = replay,
@@ -523,7 +526,7 @@ pub const Parts = struct {
         const chain = try store.toolchain(a) orelse return null;
         if (store.library == null) return null;
         return .{
-            .worker = try store.tool(a, "worker"),
+            .worker = try store.tool(a, worker_name),
             .library = try store.macroLibrary(a),
             .shim = try join(a, &.{ chain.shims, "rustc" }),
             .parents = try join(a, &.{ chain.shims, parents_name }),
@@ -534,16 +537,22 @@ pub const Parts = struct {
     /// Whether `store` has these, and all of them.
     pub fn same(self: Parts, a: A, store: Store) !bool {
         const other = try installed(a, store) orelse return false;
+        const zig = Dir.cwd().realPathFileAlloc(store.io, self.zig, a) catch |err| switch (err) {
+            // An offline replay may lack the local Zig directory while the store still matches its path.
+            error.FileNotFound => self.zig,
+            else => return err,
+        };
+        if (!mem.eql(u8, zig, other.zig)) return false;
         for ([_][2]S{
             .{ self.worker, other.worker },   .{ self.library, other.library }, .{ self.shim, other.shim },
             .{ self.parents, other.parents },
         }) |pair| {
-            const there = cache.fileHash(store.io, Dir.cwd(), pair[1]) catch |err|
+            const there = Known.file(store.known, store.io, Dir.cwd(), pair[1]) catch |err|
                 if (err == error.FileNotFound) return false else return err;
-            if (!mem.eql(u8, &try cache.fileHash(store.io, Dir.cwd(), pair[0]), &there)) return false;
+            if (!mem.eql(u8, &try Known.file(store.known, store.io, Dir.cwd(), pair[0]), &there)) return false;
         }
         for (host.tool_broker.Tools.names) |name| {
-            if (!try exists(store.io, try join(a, &.{ try store.tool(a, "bin"), name }))) return false;
+            if (!try exists(store.io, try join(a, &.{ try store.tool(a, bin_folder), name }))) return false;
         }
         return true;
     }
@@ -571,12 +580,18 @@ pub const Builder = struct {
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         try store.bring(a, library);
         if (try Store.open(a, io, store.home)) |last| store.earlier = last.native;
-        try cwd.createDirPath(io, try store.tool(a, "bin"));
-        _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, "worker"), .{});
+        try cwd.createDirPath(io, try store.tool(a, bin_folder));
+        _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, worker_name), .{});
         for (host.tool_broker.Tools.names) |name| {
-            _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, "bin"), name }), .{});
+            _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, bin_folder), name }), .{});
         }
-        _ = try cwd.updateFile(io, from.parents, cwd, try join(a, &.{ try store.tool(a, "bin"), parents_name }), .{});
+        _ = try cwd.updateFile(
+            io,
+            from.parents,
+            cwd,
+            try join(a, &.{ try store.tool(a, bin_folder), parents_name }),
+            .{},
+        );
         try replace(
             io,
             try store.tool(a, "toolchain"),
@@ -641,7 +656,7 @@ fn replace(io: Io, path: S, text: S) !void {
 }
 
 fn withTools(a: A, store: Store) !void {
-    try Dir.cwd().createDirPath(store.io, try store.tool(a, "bin"));
+    try Dir.cwd().createDirPath(store.io, try store.tool(a, bin_folder));
     try replace(store.io, try store.tool(a, "toolchain"), "/zig\n" ++ @as([64]u8, @splat('0')) ++ "\n");
 }
 
@@ -941,4 +956,72 @@ test "rust.host a new macro library keeps the tools and the output directories o
     for ([_]Store{ mine, theirs }, [_]S{ bridge.text ++ "2", "3 another bridge" }) |store, bytes| {
         try t.expectEqualStrings(bytes, try Dir.cwd().readFileAlloc(t.io, try store.macroLibrary(a), a, .unlimited));
     }
+}
+
+test "rust.host Parts.same detects any changed host tool, zig toolchain, or missing shim" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{ "zig/lib", "zig2/lib", "home" }) |name| try tmp.dir.createDirPath(t.io, name);
+    for ([_][2]S{
+        .{ "worker", "w1" },
+        .{ "worker2", "w2" },
+        .{ "shim", "s1" },
+        .{ "shim2", "s2" },
+        .{ "parents", "p1" },
+        .{ "parents2", "p2" },
+        .{ "lib", bridge.text ++ "1" },
+        .{ "lib2", bridge.text ++ "2" },
+        .{ "zig/zig", "z1" },
+        .{ "zig2/zig", "z1" },
+    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    const at = struct {
+        fn f(b: A, root: S, name: S) !S {
+            return join(b, &.{ root, name });
+        }
+    }.f;
+    const parts: Parts = .{
+        .worker = try at(a, base, "worker"),
+        .library = try at(a, base, "lib"),
+        .shim = try at(a, base, "shim"),
+        .parents = try at(a, base, "parents"),
+        .zig = try at(a, base, "zig"),
+    };
+    var store = (try Builder.install(a, t.io, try at(a, base, "home"), parts)).store;
+    try t.expect(try parts.same(a, store));
+    var known = try Known.open(a, t.io, try at(a, base, "known"));
+    store.known = &known;
+    try t.expect(try parts.same(a, store));
+
+    var changed = parts;
+    changed.worker = try at(a, base, "worker2");
+    try t.expect(!try changed.same(a, store));
+    changed = parts;
+    changed.shim = try at(a, base, "shim2");
+    try t.expect(!try changed.same(a, store));
+    changed = parts;
+    changed.parents = try at(a, base, "parents2");
+    try t.expect(!try changed.same(a, store));
+    changed = parts;
+    changed.library = try at(a, base, "lib2");
+    try t.expect(!try changed.same(a, store));
+    changed = parts;
+    changed.zig = try at(a, base, "zig2");
+    try t.expect(!try changed.same(a, store));
+
+    try Dir.cwd().deleteFile(t.io, try join(a, &.{ try store.tool(a, "bin"), "cc" }));
+    try t.expect(!try parts.same(a, store));
+
+    // Offline replay: if the local Zig directory is absent, matching path still compares equal while a different path
+    // does not.
+    store = (try Builder.install(a, t.io, try at(a, base, "home"), parts)).store;
+    try tmp.dir.deleteTree(t.io, "zig");
+    try t.expect(try parts.same(a, store));
+    changed = parts;
+    changed.zig = try at(a, base, "zig-other");
+    try t.expect(!try changed.same(a, store));
 }

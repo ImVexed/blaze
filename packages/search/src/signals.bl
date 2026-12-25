@@ -1,6 +1,7 @@
 //! Behavioral frecency, dwell-time, Navboost query-document voting, and BLAKE3-checksummed
 //! `BSG1` binary persistence.
 
+use blaze_int::Int as _;
 use core::alloc::Allocator;
 use core::fmt;
 
@@ -8,7 +9,7 @@ use blaze_hash::cap::Map;
 use blaze_own::{DropWith, Erased, Vec, cap, replace_linear};
 
 use crate::model::{ActorKind, DocId, EventKind, SignalEvent};
-use crate::{narrow, u64_to_f64};
+use crate::narrow;
 use crate::normalize::for_each_token;
 
 /// Magic header for serialized signal ledgers (`BSG1`).
@@ -142,7 +143,7 @@ pub fn decay_factor(event_ts_ms: u64, now_ms: u64, half_life_ms: u64) -> f32 {
         return 1.0;
     }
     let dt = now_ms.abs_diff(event_ts_ms);
-    let age_half_lives = u64_to_f64(dt) / u64_to_f64(half_life_ms);
+    let age_half_lives = dt.round_to::<f64>() / half_life_ms.round_to::<f64>();
     if age_half_lives >= 120.0 {
         return 0.0;
     }
@@ -219,11 +220,7 @@ impl<A: Allocator + Clone> Drop for SignalLedger<A> {
 impl<A: Allocator + Clone> SignalLedger<A> {
     /// Creates an empty signal ledger in `alloc`.
     pub fn new_in(alloc: A) -> Self {
-        Self {
-            events: cap::Vec::new(),
-            by_doc: Map::new(),
-            alloc,
-        }
+        Self { events: cap::Vec::new(), by_doc: Map::new(), alloc }
     }
 
     /// Number of recorded events.
@@ -264,14 +261,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     }
 
     /// Records a query-specific thumbs-up or thumbs-down vote from a human or LLM actor.
-    pub fn record_vote(
-        &mut self,
-        ts_ms: u64,
-        actor: ActorKind,
-        query: &str,
-        doc_id: DocId,
-        up: bool,
-    ) {
+    pub fn record_vote(&mut self, ts_ms: u64, actor: ActorKind, query: &str, doc_id: DocId, up: bool) {
         let sig = query_signature(query);
         self.record_event(SignalEvent {
             ts_ms,
@@ -294,13 +284,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     }
 
     /// Computes the capped, exponentially decayed Navboost score for `(query_sig, doc_id)` at `now_ms`.
-    pub fn navboost_score(
-        &self,
-        query_sig: u64,
-        doc_id: DocId,
-        now_ms: u64,
-        half_life_ms: u64,
-    ) -> f32 {
+    pub fn navboost_score(&self, query_sig: u64, doc_id: DocId, now_ms: u64, half_life_ms: u64) -> f32 {
         if query_sig == 0 {
             return 0.0;
         }
@@ -389,9 +373,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
             .checked_mul(BSG1_RECORD_LEN)
             .and_then(|n| n.checked_add(BSG1_HEADER_LEN))
             .ok_or(LedgerError::Truncated)?;
-        let expected_len = payload_len
-            .checked_add(blaze_blake3::OUT_LEN)
-            .ok_or(LedgerError::Truncated)?;
+        let expected_len = payload_len.checked_add(blaze_blake3::OUT_LEN).ok_or(LedgerError::Truncated)?;
 
         if bytes.len() < expected_len {
             return Err(LedgerError::Truncated);

@@ -15,6 +15,8 @@ const Def = ids.Def;
 const Error = query.Error;
 const mem = std.mem;
 
+const no_source = "body source unavailable";
+
 pub fn signature(q: anytype, d: Def) Error!query.Signature {
     if (q.kind(d) == .constructor) return constructor(q, d);
     // A code argument has the source of the expression the caller wrote.
@@ -341,32 +343,32 @@ fn constructor(q: anytype, d: Def) Error!query.Signature {
 pub const Closure = query.Closure;
 
 pub fn closures(q: anytype, owner: Def) Error![]const Closure {
-    const above = q.db.above orelse return q.fail(owner, "body source unavailable");
+    const above = q.db.above orelse return q.fail(owner, no_source);
     return above.closures(q, owner);
 }
 
 pub fn opaques(q: anytype, d: Def) Error![]const Def {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.opaques(q, d);
 }
 
 pub fn checked(q: anytype, d: Def) Error!query.Stored {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.checked(q, d);
 }
 
 pub fn graph(q: anytype, d: Def) Error!query.Stored {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.graph(q, d, false);
 }
 
 pub fn graphInConst(q: anytype, d: Def) Error!query.Stored {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.graph(q, d, true);
 }
 
 pub fn revealed(q: anytype, d: Def) Error!ty.Ty {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    const above = q.db.above orelse return q.fail(d, no_source);
     return above.revealed(q, d);
 }
 
@@ -381,7 +383,7 @@ pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
 }
 
 pub fn suspended(q: anytype, owner: Def) Error![]const query.Held {
-    const above = q.db.above orelse return q.fail(owner, "body source unavailable");
+    const above = q.db.above orelse return q.fail(owner, no_source);
     return above.held(q, owner);
 }
 

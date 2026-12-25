@@ -8,6 +8,10 @@ const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 
+const apple = "-apple-";
+const target_flag = "-target";
+const version_flag = "--version";
+
 const Tool = struct {
     name: S,
     mode: enum { cc, @"c++", ar, ranlib },
@@ -88,11 +92,11 @@ pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
 /// program for some.
 pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
     // The `ar` of macOS takes it for the name of a file. Libtool asks, and then does without.
-    if (mem.eql(u8, program, "ar") and mem.find(u8, call.host, "-apple-") != null) {
+    if (mem.eql(u8, program, "ar") and mem.find(u8, call.host, apple) != null) {
         for (args) |arg| if (mem.startsWith(u8, arg, "@")) return .{ "ar: No such file or directory", arg };
         return null;
     }
-    var links = mem.find(u8, call.host, "-apple-") != null;
+    var links = mem.find(u8, call.host, apple) != null;
     var foreign: ?S = null;
     var compiles = false;
     // Blaze links a program at a fixed address, with no relative relocations to pack. A script that asks whether the
@@ -111,13 +115,13 @@ pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
         }
         if (mem.eql(u8, arg, "-Wl,-z,pack-relative-relocs")) packs = packs orelse arg;
         // A command that names its target may be for another linker.
-        const target: S = if (equals(arg, &.{ "-target", "--target" }) and i + 1 < args.len)
+        const target: S = if (equals(arg, &.{ target_flag, "--target" }) and i + 1 < args.len)
             args[i + 1]
         else if (starts(arg, &.{"--target="})) |prefix|
             arg[prefix.len..]
         else
-            "-apple-";
-        if (mem.find(u8, target, "-apple-") == null) links = false;
+            apple;
+        if (mem.find(u8, target, apple) == null) links = false;
         // The words of GNU's linker and of Windows. Apple's own have one dash.
         if (equals(arg, &.{ "-Wl,-z", "-z" }) or
             starts(arg, &.{ "-Wl,-z,", "-Wl,-soname,", "-Wl,-M", "-Wl,--" }) != null)
@@ -167,13 +171,13 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
         const arg = r.args[i];
         why.* = arg;
         // A command line names the target in clang's words, and Zig has its own.
-        if (equals(arg, &.{ "-target", "--target", "-arch" })) {
+        if (equals(arg, &.{ target_flag, "--target", "-arch" })) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             why.* = r.args[i];
             if (mem.eql(u8, arg, "-arch")) {
                 // Apple's word for the processor alone.
-                if (mem.find(u8, target, "-apple-") == null or !equals(r.args[i], &.{ "arm64", "x86_64" })) {
+                if (mem.find(u8, target, apple) == null or !equals(r.args[i], &.{ "arm64", "x86_64" })) {
                     return error.UnsupportedNativeTarget;
                 }
                 target = try mem.concat(a, u8, &.{ r.args[i], target[mem.findScalar(u8, target, '-').?..] });
@@ -214,7 +218,7 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
                 "-MMD",                                 "-MP",
                 "-MG",                                  "-MM",
                 "-v",                                   "-?",
-                "--version",                            "-dumpversion",
+                version_flag,                           "-dumpversion",
                 "-dumpmachine",                         "-dM",
                 "-P",                                   "-C",
                 "-ansi",                                "-pedantic",
@@ -300,12 +304,12 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
     }
     // With a target alone Zig prints it and then builds a program in the package.
     for (r.args) |arg| {
-        if (mem.eql(u8, arg, "--version")) return a.dupe(S, &.{ mode, "-target", triple, "--version", "-E" });
+        if (mem.eql(u8, arg, version_flag)) return a.dupe(S, &.{ mode, target_flag, triple, version_flag, "-E" });
     }
     var args: ArrayList(S) = .empty;
     try args.appendSlice(a, &.{
         mode,
-        "-target",
+        target_flag,
         triple,
         // Zig turns it on, and clang does not.
         "-fno-sanitize=undefined",
@@ -349,7 +353,7 @@ pub fn assembly(a: A, command: []const S, temporary: S) Refused!?Assembly {
         i += if (equals(arg, paired) or equals(arg, &.{ "-o", "--param" })) @as(usize, 2) else 1;
         if (i > command.len) return error.InvalidNativeArgument;
         const option = command[start..i];
-        if (equals(arg, &.{ "-E", "-S", "-MM", "--version", "-?", "-dumpversion", "-dumpmachine" })) return null;
+        if (equals(arg, &.{ "-E", "-S", "-MM", version_flag, "-?", "-dumpversion", "-dumpmachine" })) return null;
         if (mem.eql(u8, arg, "-c")) {
             compile = true;
             try pre.append(a, "-E");
@@ -425,7 +429,7 @@ fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
     var args: ArrayList(S) = .empty;
     try args.append(a, mode);
     var files = r.args;
-    if (files.len != 0 and mem.eql(u8, files[0], "--version")) return a.dupe(S, &.{ mode, "--version" });
+    if (files.len != 0 and mem.eql(u8, files[0], version_flag)) return a.dupe(S, &.{ mode, version_flag });
     if (mem.eql(u8, mode, "ar")) {
         if (files.len == 0) return error.InvalidNativeArgument;
         why.* = files[0];

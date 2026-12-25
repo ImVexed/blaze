@@ -9,6 +9,8 @@ const fmt = std.fmt;
 const math = std.math;
 const mem = std.mem;
 
+const blanks = " \t";
+
 pub const Error = error{
     OutOfMemory,
     /// No instruction or directive of this name, or none that this assembler knows.
@@ -314,9 +316,9 @@ pub fn assemble(o: *Output, text: []const u8, comments: Comments, target: anytyp
         }
         if (s.len == 0) continue;
         o.fault = s;
-        const end = mem.findAny(u8, s, " \t") orelse s.len;
+        const end = mem.findAny(u8, s, blanks) orelse s.len;
         const name = try ascii.allocLowerString(o.a, s[0..end]);
-        const args = mem.trim(u8, s[end..], " \t");
+        const args = mem.trim(u8, s[end..], blanks);
         if (name[0] == '.') try directive(o, name, args, target) else {
             if (o.inData() or o.marked_stack) return error.UnknownInstruction;
             try target.instruction(o, name, args);
@@ -416,13 +418,13 @@ pub fn split(args: []const u8, out: [][]const u8) Error![]const []const u8 {
         ']', ')', '}' => depth = math.sub(u32, depth, 1) catch return error.InvalidOperands,
         ',' => if (depth == 0) {
             if (n + 1 >= out.len) return error.InvalidOperands;
-            out[n] = mem.trim(u8, args[start..i], " \t");
+            out[n] = mem.trim(u8, args[start..i], blanks);
             n += 1;
             start = i + 1;
         },
         else => {},
     };
-    out[n] = mem.trim(u8, args[start..], " \t");
+    out[n] = mem.trim(u8, args[start..], blanks);
     return out[0 .. n + 1];
 }
 

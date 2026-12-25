@@ -9,6 +9,8 @@ const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
 
+const accepted_label = "accepted";
+
 /// The faults of the names and items of the last source, for the row that fails.
 threadlocal var said: ArrayList(u8) = .empty;
 
@@ -33,17 +35,17 @@ const Table = struct {
     fn judge(t: *Table, label: []const u8, text: []const u8, want: anytype) void {
         const Want = @TypeOf(want);
         const got: anyerror!?typed.Code = if (run(.body, t.in, text)) |out| out.code else |err| err;
-        const name = if (got) |code| if (code) |c| @tagName(c) else "accepted" else |err| @errorName(err);
+        const name = if (got) |code| if (code) |c| @tagName(c) else accepted_label else |err| @errorName(err);
         if (Want == bool) {
             if (if (got) |code| (code != null) != want else |_| true) {
-                t.rows.wrong(label, if (want) "refused" else "accepted", name, said.items);
+                t.rows.wrong(label, if (want) "refused" else accepted_label, name, said.items);
             }
         } else if (@typeInfo(Want) == .error_set) {
             if (if (got) |_| true else |err| err != want) t.rows.wrong(label, @errorName(want), name, said.items);
         } else {
             const code: ?typed.Code = want;
             if (if (got) |g| g != code else |_| true) {
-                t.rows.wrong(label, if (code) |c| @tagName(c) else "accepted", name, said.items);
+                t.rows.wrong(label, if (code) |c| @tagName(c) else accepted_label, name, said.items);
             }
         }
     }
@@ -52,8 +54,10 @@ const Table = struct {
     fn items(t: *Table, source: []const u8, want: ?[]const u8) void {
         const text = mem.concat(testing.allocator, u8, &.{ t.before, source, t.after }) catch @panic("OOM");
         defer testing.allocator.free(text);
-        const got = if (run(.coherence, t.in, text)) |reason| reason orelse "accepted" else |err| @errorName(err);
-        if (!mem.eql(u8, got, want orelse "accepted")) t.rows.wrong(source, want orelse "accepted", got, said.items);
+        const got = if (run(.coherence, t.in, text)) |reason| reason orelse accepted_label else |err| @errorName(err);
+        if (!mem.eql(u8, got, want orelse accepted_label)) {
+            t.rows.wrong(source, want orelse accepted_label, got, said.items);
+        }
     }
 
     fn end(t: *Table) !void {

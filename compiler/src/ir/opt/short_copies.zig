@@ -21,6 +21,8 @@ const inliner = @import("inliner.zig");
 const A = std.mem.Allocator;
 const F = ssa.Function;
 const heap = std.heap;
+
+const memcpy = "memcpy";
 const Copies = @This();
 
 /// Where the masks are in the read-only data, once a function needs them.
@@ -100,7 +102,7 @@ fn packedCopy(a: A, m: *ssa.Module) !F {
     const end = try b.createBlock();
     try b.branch(try b.cmp(.cmp_ule, n, try b.constU64(8)), small, far);
     b.switchToBlock(far);
-    _ = try b.callIndirect(try b.externAddr(try m.internExternSym(a, "memcpy")), .u64, &.{ dest, source, n });
+    _ = try b.callIndirect(try b.externAddr(try m.internExternSym(a, memcpy)), .u64, &.{ dest, source, n });
     try b.jump(end);
     b.switchToBlock(small);
     inline for (.{ 4, 2, 1 }, .{ B.load32, B.load16, B.load8 }) |width, load| {
@@ -162,7 +164,7 @@ fn copy(a: A, m: *ssa.Module, at: u32) !F {
     b.switchToBlock(far);
     try b.branch(try b.cmp(.cmp_eq, n, try b.constU64(0)), end, some);
     b.switchToBlock(some);
-    _ = try b.callIndirect(try b.externAddr(try m.internExternSym(a, "memcpy")), .u64, &.{ dest, source, n });
+    _ = try b.callIndirect(try b.externAddr(try m.internExternSym(a, memcpy)), .u64, &.{ dest, source, n });
     try b.jump(end);
     b.switchToBlock(end);
     try b.ret(dest);
@@ -181,7 +183,7 @@ fn localCopy(a: A, m: *ssa.Module, filled: u64) !ssa.FnId {
     try b.store64(dest, try b.constU64(filled), 0);
     try b.store64(dest, try b.constU64(0xcccc_cccc_cccc_cccc), 8);
     try b.store64(dest, try b.constU64(0xcccc_cccc_cccc_cccc), 16);
-    const copy_to = try b.externAddr(try m.internExternSym(a, "memcpy"));
+    const copy_to = try b.externAddr(try m.internExternSym(a, memcpy));
     const address = try b.reinterpret(dest, .u64);
     const result = try b.callIndirect(copy_to, .u64, &.{ address, source, n });
     try b.ret(try b.load8(try b.add(result, k), 0));
@@ -227,7 +229,7 @@ fn append(m: *ssa.Module, given: struct { n: ?u64 = null, room: ?u64 = null }) !
     const n = if (given.n) |x| try b.constU64(x) else try b.param(2);
     const room = if (given.room) |x| try b.constU64(x) else try b.param(3);
     _ = try b.callIndirect(
-        try b.externAddr(try m.internExternSym(a, "memcpy")),
+        try b.externAddr(try m.internExternSym(a, memcpy)),
         .void,
         &.{ try b.param(0), try b.param(1), n, room },
     );

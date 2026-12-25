@@ -11,6 +11,8 @@ const ArrayList = std.ArrayList;
 const ascii = std.ascii;
 const mem = std.mem;
 
+const blanks = " \t";
+
 const Address = union(enum) { line: usize, last, re: ?regex.Regex, step: [2]usize, more: usize };
 
 const Command = struct {
@@ -135,10 +137,10 @@ const Parser = struct {
 
     /// The lines after `a`, `i` and `c`.
     fn lines(p: *Parser) Error!S {
-        p.skip(" \t");
+        p.skip(blanks);
         if (p.peek() == '\\') {
             p.at += 1;
-            p.skip(" \t");
+            p.skip(blanks);
             if (p.peek() == '\n') p.at += 1;
         }
         var out: ArrayList(u8) = .empty;
@@ -153,10 +155,10 @@ const Parser = struct {
     }
 
     fn word(p: *Parser, ends: S) S {
-        p.skip(" \t");
+        p.skip(blanks);
         const start = p.at;
         while (p.at < p.text.len and mem.findScalar(u8, ends, p.text[p.at]) == null) p.at += 1;
-        return mem.trimEnd(u8, p.text[start..p.at], " \t");
+        return mem.trimEnd(u8, p.text[start..p.at], blanks);
     }
 
     fn all(p: *Parser) Error![]Command {
@@ -167,18 +169,18 @@ const Parser = struct {
             var c: Command = .{ .name = undefined };
             c.from = try p.address(false);
             if (c.from != null) {
-                p.skip(" \t");
+                p.skip(blanks);
                 if (p.peek() == ',') {
                     p.at += 1;
-                    p.skip(" \t");
+                    p.skip(blanks);
                     c.to = try p.address(true) orelse return p.bad("no second address");
                 }
             }
-            p.skip(" \t");
+            p.skip(blanks);
             while (p.peek() == '!') {
                 c.not = true;
                 p.at += 1;
-                p.skip(" \t");
+                p.skip(blanks);
             }
             c.name = p.peek();
             p.at += 1;
@@ -194,7 +196,7 @@ const Parser = struct {
                 },
                 '=', 'd', 'D', 'g', 'G', 'h', 'H', 'n', 'N', 'p', 'P', 'x', 'l' => {},
                 'q' => {
-                    p.skip(" \t");
+                    p.skip(blanks);
                     c.nth = if (ascii.isDigit(p.peek())) p.number() else 0;
                 },
                 'a', 'i', 'c' => c.text = try p.lines(),
@@ -218,7 +220,7 @@ const Parser = struct {
                 }),
             }
             try p.list.append(a, c);
-            p.skip(" \t");
+            p.skip(blanks);
             if (p.at < p.text.len and
                 mem.findScalar(u8, "\n;}#", p.peek()) == null and
                 mem.findScalar(u8, "{aic:", c.name) == null)

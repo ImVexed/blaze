@@ -11,6 +11,13 @@ const fmt = std.fmt;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 
+const eax = "eax";
+const ecx = "ecx";
+const xmm0 = "xmm0";
+const xmm1 = "xmm1";
+const vtestpd = "vtestpd";
+const vtestps = "vtestps";
+
 const Form = enum {
     /// Two operands, the first of which is also the result. Then the constants.
     tied,
@@ -189,7 +196,7 @@ pub const Row = struct {
                 });
             },
             .flags => {
-                if (regs.len != 2 or results.len != 1 or !eql(u8, results[0], "eax")) return bad;
+                if (regs.len != 2 or results.len != 1 or !eql(u8, results[0], eax)) return bad;
                 try w.print(a, "{s} {s}, {s}\n", .{
                     row.name,                          regs[@intFromBool(row.reversed)],
                     regs[@intFromBool(!row.reversed)],
@@ -323,21 +330,21 @@ fn strings() [14]Row {
     var out: [14]Row = undefined;
     var n: usize = 0;
     for ([_][]const u8{ "e", "i" }) |kind| {
-        const in: []const []const u8 = if (kind[0] == 'e') &.{ "xmm0", "eax", "xmm1", "edx" } else &.{ "xmm0", "xmm1" };
+        const in: []const []const u8 = if (kind[0] == 'e') &.{ xmm0, eax, xmm1, "edx" } else &.{ xmm0, xmm1 };
         const name = "pcmp" ++ kind ++ "str";
         out[n] = .{
             .id = "sse42." ++ name ++ "i128",
             .name = name ++ "i xmm0, xmm1, #",
             .constants = 1,
             .in = in,
-            .out = &.{"ecx"},
+            .out = &.{ecx},
         };
         out[n + 1] = .{
             .id = "sse42." ++ name ++ "m128",
             .name = name ++ "m xmm0, xmm1, #",
             .constants = 1,
             .in = in,
-            .out = &.{"xmm0"},
+            .out = &.{xmm0},
         };
         n += 2;
         for ([_]Name{ .{ "a", "a" }, .{ "c", "b" }, .{ "o", "o" }, .{ "s", "s" }, .{ "z", "e" } }) |c| {
@@ -346,7 +353,7 @@ fn strings() [14]Row {
                 .name = name ++ "i xmm0, xmm1, #\nset" ++ c[1] ++ " al\nmovzx eax, al",
                 .constants = 1,
                 .in = in,
-                .out = &.{"eax"},
+                .out = &.{eax},
             };
             n += 1;
         }
@@ -360,7 +367,7 @@ fn states() [12]Row {
     var out: [12]Row = undefined;
     for (names, 0..) |name, i| {
         for ([_][]const u8{ "", "64" }, 0..) |wide, j| {
-            out[2 * i + j] = .{ .id = name ++ wide, .name = name ++ wide ++ " [rdi]", .in = &.{ "rdi", "edx", "eax" } };
+            out[2 * i + j] = .{ .id = name ++ wide, .name = name ++ wide ++ " [rdi]", .in = &.{ "rdi", "edx", eax } };
         }
     }
     return out;
@@ -577,20 +584,20 @@ const rows = same(.tied, 0, &.{
     .{ "avx2.gather.q.q", "vpgatherqq" },
     .{ "avx2.gather.q.q.256", "vpgatherqq" },
 }) ++ flags(&.{
-    .{ "avx.ptestnzc.256", "vptest", "a" },   .{ "sse41.ptestnzc", "ptest", "a" },
+    .{ "avx.ptestnzc.256", "vptest", "a" }, .{ "sse41.ptestnzc", "ptest", "a" },
     .{
         "avx.vtestc.pd.256",
-        "vtestpd",
+        vtestpd,
         "b",
     },
-    .{ "avx.vtestc.ps.256", "vtestps", "b" }, .{ "avx.vtestnzc.pd", "vtestpd", "a" },
+    .{ "avx.vtestc.ps.256", vtestps, "b" }, .{ "avx.vtestnzc.pd", vtestpd, "a" },
     .{
         "avx.vtestnzc.pd.256",
-        "vtestpd",
+        vtestpd,
         "a",
     },
-    .{ "avx.vtestnzc.ps", "vtestps", "a" },   .{ "avx.vtestnzc.ps.256", "vtestps", "a" },
-    .{ "avx.vtestz.pd.256", "vtestpd", "e" }, .{ "avx.vtestz.ps.256", "vtestps", "e" },
+    .{ "avx.vtestnzc.ps", vtestps, "a" },   .{ "avx.vtestnzc.ps.256", vtestps, "a" },
+    .{ "avx.vtestz.pd.256", vtestpd, "e" }, .{ "avx.vtestz.ps.256", vtestps, "e" },
 }) ++ compared("sse.", "ss") ++ compared("sse2.", "sd") ++ strings() ++ states() ++ dots() ++ same(.text, 0, &.{
     .{ "avx.ldu.dq.256", "vlddqu ymm0, [rdi]" },                .{ "sse3.ldu.dq", "lddqu xmm0, [rdi]" },
     // No vector lives across a call, and the upper halves are all that a caller could see.
@@ -612,8 +619,8 @@ const rows = same(.tied, 0, &.{
     .{
         .id = "sha256rnds2",
         .name = "sha256rnds2 xmm1, xmm2, xmm0",
-        .in = &.{ "xmm1", "xmm2", "xmm0" },
-        .out = &.{"xmm1"},
+        .in = &.{ xmm1, "xmm2", xmm0 },
+        .out = &.{xmm1},
     },
     .{ .id = "sse42.crc32.32.8", .name = "crc32 edi, sil", .out = &.{"edi"} },
     .{ .id = "sse42.crc32.32.16", .name = "crc32 edi, si", .out = &.{"edi"} },
@@ -624,15 +631,15 @@ const rows = same(.tied, 0, &.{
     .{ .id = "addcarry.64", .name = "add dil, -1\nadc rsi, rdx\nsetc al", .out = &.{ "al", "rsi" } },
     .{ .id = "subborrow.32", .name = "add dil, -1\nsbb esi, edx\nsetc al", .out = &.{ "al", "esi" } },
     .{ .id = "subborrow.64", .name = "add dil, -1\nsbb rsi, rdx\nsetc al", .out = &.{ "al", "rsi" } },
-    .{ .id = "rdrand.16", .name = "rdrand ax\nsetc cl\nmovzx ecx, cl", .out = &.{ "ax", "ecx" } },
-    .{ .id = "rdrand.32", .name = "rdrand eax\nsetc cl\nmovzx ecx, cl", .out = &.{ "eax", "ecx" } },
-    .{ .id = "rdrand.64", .name = "rdrand rax\nsetc cl\nmovzx ecx, cl", .out = &.{ "rax", "ecx" } },
-    .{ .id = "rdseed.16", .name = "rdseed ax\nsetc cl\nmovzx ecx, cl", .out = &.{ "ax", "ecx" } },
-    .{ .id = "rdseed.32", .name = "rdseed eax\nsetc cl\nmovzx ecx, cl", .out = &.{ "eax", "ecx" } },
-    .{ .id = "rdseed.64", .name = "rdseed rax\nsetc cl\nmovzx ecx, cl", .out = &.{ "rax", "ecx" } },
-    .{ .id = "rdtscp", .name = "rdtscp\nshl rdx, 32\nor rax, rdx", .out = &.{ "rax", "ecx" } },
-    .{ .id = "xgetbv", .name = "xgetbv\nshl rdx, 32\nor rax, rdx", .in = &.{"ecx"} },
-    .{ .id = "xsetbv", .name = "xsetbv", .in = &.{ "ecx", "edx", "eax" } },
+    .{ .id = "rdrand.16", .name = "rdrand ax\nsetc cl\nmovzx ecx, cl", .out = &.{ "ax", ecx } },
+    .{ .id = "rdrand.32", .name = "rdrand eax\nsetc cl\nmovzx ecx, cl", .out = &.{ eax, ecx } },
+    .{ .id = "rdrand.64", .name = "rdrand rax\nsetc cl\nmovzx ecx, cl", .out = &.{ "rax", ecx } },
+    .{ .id = "rdseed.16", .name = "rdseed ax\nsetc cl\nmovzx ecx, cl", .out = &.{ "ax", ecx } },
+    .{ .id = "rdseed.32", .name = "rdseed eax\nsetc cl\nmovzx ecx, cl", .out = &.{ eax, ecx } },
+    .{ .id = "rdseed.64", .name = "rdseed rax\nsetc cl\nmovzx ecx, cl", .out = &.{ "rax", ecx } },
+    .{ .id = "rdtscp", .name = "rdtscp\nshl rdx, 32\nor rax, rdx", .out = &.{ "rax", ecx } },
+    .{ .id = "xgetbv", .name = "xgetbv\nshl rdx, 32\nor rax, rdx", .in = &.{ecx} },
+    .{ .id = "xsetbv", .name = "xsetbv", .in = &.{ ecx, "edx", eax } },
 };
 
 // Each line is a declaration of the library: `dev vendor cases` writes the file.

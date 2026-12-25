@@ -6,6 +6,9 @@ const git = @import("git.zig");
 const Dev = r.Dev;
 const S = []const u8;
 
+const main_branch = "main";
+const head_ref = "HEAD";
+
 pub const usage =
     \\dev land TITLE BODY.md        land the branch on main: merge main in, `zig build quick`, push, pull request, squash merge
     \\  From a clean checkout. It runs no compiler test: CI runs them all on main afterwards, on every system. It stops
@@ -29,7 +32,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         return error.Usage;
     try git.enter(d);
     const branch = try git.text(d, &.{ "branch", "--show-current" });
-    if (branch.len == 0 or r.eql(branch, "main")) {
+    if (branch.len == 0 or r.eql(branch, main_branch)) {
         try d.note("land: check out a branch first\n", .{});
         return .usage;
     }
@@ -55,12 +58,12 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     defer if (turn) |file| file.close(d.io);
     // The first round has no turn yet: a cold check would keep everyone waiting. The rounds that merge have it.
     for (0..4) |_| {
-        try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
+        try twice(d, &.{ "git", "fetch", "-q", "origin", main_branch });
         // Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
         try git.run(d, &.{ "merge", "-q", "--no-edit", "origin/main" });
-        if (!r.eql(checked, try git.text(d, &.{ "rev-parse", "HEAD" }))) {
+        if (!r.eql(checked, try git.text(d, &.{ "rev-parse", head_ref }))) {
             try quick(d);
-            checked = try git.text(d, &.{ "rev-parse", "HEAD" });
+            checked = try git.text(d, &.{ "rev-parse", head_ref });
             try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
             url = try request(d, branch, title, body);
         }
@@ -77,9 +80,9 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         } };
         merged = try d.runFor(step, &.{ 0, 1 }) == 0;
         if (merged) break;
-        try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
+        try twice(d, &.{ "git", "fetch", "-q", "origin", main_branch });
         // GitHub refused it for another reason than a newer main.
-        if (try git.is(d, &.{ "merge-base", "--is-ancestor", "origin/main", "HEAD" })) break;
+        if (try git.is(d, &.{ "merge-base", "--is-ancestor", "origin/main", head_ref })) break;
         try d.note("land: main moved, again\n", .{});
     }
     if (!merged) {
@@ -118,18 +121,18 @@ fn takeTurn(d: *Dev) !std.Io.File {
 /// What a change must pass before it is on main.
 fn quick(d: *Dev) !void {
     // The rules also cover the packages and every page.
-    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", "HEAD", "--", "compiler" })) {
+    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", head_ref, "--", "compiler" })) {
         return d.run(.{ .argv = try d.self(&.{"rules"}) });
     }
-    // Merged branches are often unformatted. That is not a reason to run the checks twice.
+    // Merged branches are often untidy. That is not a reason to run the checks twice.
     d.run(.{
-        .argv = try d.self(&.{ "zig", "fmt", "compiler" }),
+        .argv = try d.self(&.{"tidy"}),
         .log = if (builtin.os.tag == .windows) "NUL" else "/dev/null",
     }) catch |err| {
         if (err == error.StepFailed) try d.note("land: a file does not parse\n", .{});
         return err;
     };
-    if (!try git.is(d, &.{ "diff", "--quiet" })) try git.run(d, &.{ "commit", "-qam", "Format" });
+    if (!try git.is(d, &.{ "diff", "--quiet" })) try git.run(d, &.{ "commit", "-qam", "Tidy" });
     // What main brought may have changed these tools.
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "dev" }), .cwd = d.compiler });
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "quick" }), .cwd = d.compiler });
@@ -139,12 +142,12 @@ fn quick(d: *Dev) !void {
 /// pushed since would count as landed.
 fn request(d: *Dev, branch: S, title: S, body: S) !S {
     const open = try d.text(.{ .argv = &.{
-        "gh",  "pr",   "list",    "--head", branch, "--base", "main", "--state", "open", "--json",
+        "gh",  "pr",   "list",    "--head", branch, "--base", main_branch, "--state", "open", "--json",
         "url", "--jq", ".[].url",
     } });
     if (open.len == 0) {
         const made = try d.text(.{ .argv = &.{
-            "gh",     "pr", "create", "--head", branch, "--base", "main", "--title", title,
+            "gh",     "pr", "create", "--head", branch, "--base", main_branch, "--title", title,
             "--body", body,
         } });
         try d.say("{s}\n", .{made});
@@ -229,7 +232,7 @@ fn mainState(d: *Dev) !void {
         .{ .argv = &.{
             "gh",         "run",       "list",
             "--workflow", "ci.yml",    "--branch",
-            "main",       "--event",   "push",
+            main_branch,  "--event",   "push",
             "--status",   "completed", "--limit",
             "20",         "--json",    "conclusion,databaseId,headSha",
             "--jq",       newest,

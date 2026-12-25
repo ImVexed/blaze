@@ -10,6 +10,7 @@ const Package = @import("rust/package/model.zig").Package;
 const heap = std.heap;
 
 const manifest = "name: \"example\"";
+const dep = "dep";
 const old = "dep 0.1.0 " ++ @as([64]u8, @splat('0')) ++ "\n";
 
 test "project.bl reads and discovery either finish or report the failure" {
@@ -70,14 +71,14 @@ fn writeLock(io: Io, failure: ?Failure) !void {
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.createDir(t.io, "dep", .default_dir);
+    try tmp.dir.createDir(t.io, dep, .default_dir);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/lib.rs", .data = "pub fn f() {}" });
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const dir = try tmp.dir.realPathFileAlloc(t.io, "dep", a);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, dep, a);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = old });
     // A failed second write must not publish a valid-looking subset.
     const deps = [_]Package{
-        .{ .dir = dir, .name = "dep", .version = "1.0.0" },
+        .{ .dir = dir, .name = dep, .version = "1.0.0" },
         .{ .dir = dir, .name = "other", .version = "2.0.0" },
     };
     var why: []const u8 = "";
@@ -105,10 +106,10 @@ fn readLock(io: Io, failure: ?Failure) !void {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = old });
     const result = lock.preferences(a, io, root);
     if (failure) |f| {
-        if (f.err == error.FileNotFound) return t.expect(!(try result).contains("dep", "0.1.0"));
+        if (f.err == error.FileNotFound) return t.expect(!(try result).contains(dep, "0.1.0"));
         if (!fallsBack(f)) return t.expectError(f.err, result);
     }
-    try t.expect((try result).contains("dep", "0.1.0"));
+    try t.expect((try result).contains(dep, "0.1.0"));
 }
 
 test "project session stops at a failed reply write" {

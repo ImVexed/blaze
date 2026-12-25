@@ -21,6 +21,8 @@ const heap = std.heap;
 const mem = std.mem;
 const process = std.process;
 
+const answers_name = "answers";
+
 pub const Slot = extern struct {
     /// Place in `todo` plus one, or one of the two below.
     crate: u32 align(64) = idle,
@@ -148,7 +150,7 @@ pub const Part = struct {
         var head = mem.splitScalar(u8, lines.next() orelse return error.InvalidTodo, ' ');
         const giga = try fmt.parseInt(u32, head.first(), 10);
         const sysroot = mem.eql(u8, head.next() orelse return error.InvalidTodo, "sysroot");
-        const answers = mem.eql(u8, head.next() orelse return error.InvalidTodo, "answers");
+        const answers = mem.eql(u8, head.next() orelse return error.InvalidTodo, answers_name);
         var names: ArrayList(S) = .empty;
         var unless: ArrayList(u64) = .empty;
         while (lines.next()) |line| {
@@ -170,7 +172,7 @@ pub const Part = struct {
             .journal = journal,
             .end = try journal.length(io),
             .limit = @as(u64, giga) * 1_000_000_000,
-            .answers_at = if (answers) try path.join(a, &.{ dir, "answers" }) else null,
+            .answers_at = if (answers) try path.join(a, &.{ dir, answers_name }) else null,
         };
     }
 
@@ -308,7 +310,7 @@ pub const Workers = struct {
     ) !Workers {
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(io, dir);
-        cwd.deleteFile(io, try path.join(a, &.{ dir, "answers" })) catch |err|
+        cwd.deleteFile(io, try path.join(a, &.{ dir, answers_name })) catch |err|
             if (err != error.FileNotFound) return err;
         return .{
             .a = a,
@@ -374,7 +376,7 @@ pub const Workers = struct {
         try todo.writer.print("{d} {s} {s}\n", .{
             p.limit,
             if (sysroot) "sysroot" else "-",
-            if (p.answers) "answers" else "-",
+            if (p.answers) answers_name else "-",
         });
         for (names) |name| try todo.writer.print("{s} {x}\n", .{ name, p.unless.get(name) orelse 0 });
         const files = [_]S{ "todo", "slots" };
@@ -439,7 +441,7 @@ pub const Workers = struct {
         if (!p.answers) return "";
         return Io.Dir.cwd().readFileAlloc(
             p.io,
-            try path.join(p.a, &.{ p.dir, "answers" }),
+            try path.join(p.a, &.{ p.dir, answers_name }),
             p.a,
             .limited(4 << 30),
         ) catch |err| if (err == error.FileNotFound) "" else err;

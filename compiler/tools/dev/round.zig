@@ -8,6 +8,13 @@ const S = []const u8;
 const mem = std.mem;
 const testing = std.testing;
 
+const worse = "worse";
+const plan_name = "plan";
+const run_word = "run";
+const score_step = "score";
+const ledger_name = "ledger";
+const steady_step = "steady";
+
 pub const usage =
     \\dev round OUT                 one scoring round: build the ladder once from this checkout, score one thing at a time
     \\  JOBS=6 threads; ALL=1 scores 5,000 crates in place of the top 300; FULL=1 every crate; SCRIPTS=0 scores with the
@@ -54,7 +61,7 @@ const Round = struct {
 
     fn tell(p: *Round, line: S) !void {
         try p.d.say("{s}\n", .{line});
-        try p.append("score", try p.d.fmt("{s}\n", .{line}));
+        try p.append(score_step, try p.d.fmt("{s}\n", .{line}));
     }
 
     fn append(p: *Round, name: S, more: S) !void {
@@ -72,7 +79,7 @@ const Round = struct {
             &.{ 0, 1 },
         );
         const text = try p.d.read(try p.at(log));
-        try p.append("worse", text);
+        try p.append(worse, text);
         try p.d.remove(try p.at(log));
         if (code == 0) return;
         try p.loss(what);
@@ -98,7 +105,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "ladder-score" }) });
     const all: []const S = if (d.isSet("ALL")) &.{"--all"} else &.{};
     const full = d.isSet("FULL");
-    const last = try d.exists(try p.old("ledger"));
+    const last = try d.exists(try p.old(ledger_name));
     const scripts = !r.eql(d.env.get("SCRIPTS") orelse "1", "0");
     if (scripts) try runScripts(&p, all, last);
 
@@ -106,16 +113,16 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try score.append(d.a, "--score");
     try score.appendSlice(d.a, all);
     if (!scripts) try score.append(d.a, "--without-outputs");
-    if (!full and last) try score.append(d.a, try d.fmt("--since={s}", .{try p.old("ledger")}));
-    try score.appendSlice(d.a, &.{ try d.fmt("--ledger={s}", .{try p.at("ledger")}), p.jobs });
-    try d.run(try p.step(score.items, "score"));
+    if (!full and last) try score.append(d.a, try d.fmt("--since={s}", .{try p.old(ledger_name)}));
+    try score.appendSlice(d.a, &.{ try d.fmt("--ledger={s}", .{try p.at(ledger_name)}), p.jobs });
+    try d.run(try p.step(score.items, score_step));
     const head = try git.text(d, &.{ "log", "-1", "--date=iso", "--format=%h %cd %s" });
-    const scored = try d.fmt("{s}\n{s}", .{ head, try d.read(try p.at("score")) });
-    try d.write(try p.at("score"), scored);
+    const scored = try d.fmt("{s}\n{s}", .{ head, try d.read(try p.at(score_step)) });
+    try d.write(try p.at(score_step), scored);
     try d.say("{s}", .{scored});
 
-    try d.run(try p.step(&.{ "--slow", try p.at("ledger") }, "slow"));
-    try d.run(try p.step(&.{ "--plan", try p.at("ledger") }, "plan"));
+    try d.run(try p.step(&.{ "--slow", try p.at(ledger_name) }, "slow"));
+    try d.run(try p.step(&.{ "--plan", try p.at(ledger_name) }, plan_name));
     // A cause in the plan may be fixed since: the plan names the commit that was scored.
     const since = try git.text(
         d,
@@ -126,10 +133,10 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
             "--format=Scored at %h, %cd. What landed since may have fixed a cause: git log --oneline --no-merges %h.. -- compiler/src/rust",
         },
     );
-    const plan = try d.read(try p.at("plan"));
-    try d.write(try p.at("plan"), try d.fmt("{s}\n{s}", .{ since, plan }));
+    const plan = try d.read(try p.at(plan_name));
+    try d.write(try p.at(plan_name), try d.fmt("{s}\n{s}", .{ since, plan }));
     try best(d, plan);
-    try p.compare("ledger", "functions of the score");
+    try p.compare(ledger_name, "functions of the score");
 
     const tests = try rustcTests(d);
     try d.run(try p.step(
@@ -141,13 +148,13 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try p.compare("reject.ledger", "programs that were refused");
 
     for (rungs) |rung| {
-        try d.run(try p.step(&.{ "--blockers", try p.at("ledger"), try d.fmt("--rung={s}", .{rung}) }, rung));
+        try d.run(try p.step(&.{ "--blockers", try p.at(ledger_name), try d.fmt("--rung={s}", .{rung}) }, rung));
     }
     try programs(&p, full);
 
     for (p.lost.items) |what| try d.say("LOST {s}\n", .{what});
     if (p.lost.items.len != 0) {
-        try d.say("round: FAIL; {s}\n", .{try p.at("worse")});
+        try d.say("round: FAIL; {s}\n", .{try p.at(worse)});
     } else {
         try d.say("round: nothing lost\n", .{});
     }
@@ -158,12 +165,12 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
 fn setAside(p: *Round) !void {
     const d = p.d;
     const before = try p.at("before");
-    const whole = try d.exists(try p.at("ledger"));
+    const whole = try d.exists(try p.at(ledger_name));
     if (whole or !try d.exists(before)) {
         try d.remove(before);
         try std.Io.Dir.cwd().createDirPath(d.io, before);
     }
-    for ([_]S{ "score", "ledger", "plan", "slow", "worse", "reject", "reject.ledger", "run", "steady" } ++
+    for ([_]S{ score_step, ledger_name, plan_name, "slow", worse, "reject", "reject.ledger", run_word, steady_step } ++
         rungs) |name|
     {
         const from = try p.at(name);
@@ -176,7 +183,7 @@ fn runScripts(p: *Round, all: []const S, last: bool) !void {
     const d = p.d;
     const corpus = try d.path(&.{ d.home, ".blaze", "corpus" });
     // A crate that is for another system needs what its scripts say there. The last score knows which.
-    const systems: []const S = if (last) &.{try d.fmt("--systems={s}", .{try p.old("ledger")})} else &.{};
+    const systems: []const S = if (last) &.{try d.fmt("--systems={s}", .{try p.old(ledger_name)})} else &.{};
     // 1: some scripts have no outputs yet. It says which.
     if (try d.runFor(
         .{ .argv = try mem.concat(d.a, S, &.{ &.{ p.ladder, "--ready", corpus }, all, systems }) },
@@ -244,7 +251,7 @@ fn programs(p: *Round, full: bool) !void {
     const twice: []const S = if (full) &.{"--twice"} else &.{};
     const code = try ended(
         p,
-        try p.step(try mem.concat(d.a, S, &.{ &.{ "src/rust/mono", "--rung=run" }, twice, &.{p.jobs} }), "run"),
+        try p.step(try mem.concat(d.a, S, &.{ &.{ "src/rust/mono", "--rung=run" }, twice, &.{p.jobs} }), run_word),
     );
     // Order can leak in through threads, macros, tables of methods and generics, and these have all of them.
     if (!full) {
@@ -258,14 +265,17 @@ fn programs(p: *Round, full: bool) !void {
                     "--only=virtual.rs,closure.rs,std_threads,rayon,derives",
                     p.jobs,
                 },
-                "steady",
+                steady_step,
             ),
         );
         if (steady != 0) {
-            try p.loss(try d.fmt("the programs that are built twice: exit {d}; {s}", .{ steady, try p.at("steady") }));
+            try p.loss(try d.fmt("the programs that are built twice: exit {d}; {s}", .{
+                steady,
+                try p.at(steady_step),
+            }));
         }
     }
-    const text = try d.read(try p.at("run"));
+    const text = try d.read(try p.at(run_word));
     const ran = try good(d.a, text);
     try p.tell(try d.fmt("run: {d} programs as rustc's", .{ran.len}));
     var lines = r.lines(text);
@@ -274,7 +284,7 @@ fn programs(p: *Round, full: bool) !void {
         if (r.starts(line, "run: ") and r.has(line, " FAILED")) try p.tell(line);
         whole = whole or isTotal(line);
     }
-    lines = r.lines(try d.read(try p.at(if (full) "run" else "steady")));
+    lines = r.lines(try d.read(try p.at(if (full) run_word else steady_step)));
     var steady_failed = false;
     while (lines.next()) |line| {
         if (r.starts(line, "steady: ")) {
@@ -288,11 +298,11 @@ fn programs(p: *Round, full: bool) !void {
         try p.tell(try d.fmt("run stopped with exit {d}:\n{s}", .{ code, r.tail(text, 3) }));
         try p.loss("the run of the programs did not end");
     }
-    if (!try d.exists(try p.old("run"))) return;
-    for (try r.without(d.a, try good(d.a, try d.read(try p.old("run"))), ran)) |name| {
+    if (!try d.exists(try p.old(run_word))) return;
+    for (try r.without(d.a, try good(d.a, try d.read(try p.old(run_word))), ran)) |name| {
         const line = try d.fmt("run lost: {s}", .{name});
         try d.say("{s}\n", .{line});
-        try p.append("worse", try d.fmt("{s}\n", .{line}));
+        try p.append(worse, try d.fmt("{s}\n", .{line}));
         try p.loss(try d.fmt("a program that ran: {s}", .{name}));
     }
 }

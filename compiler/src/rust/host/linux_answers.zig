@@ -12,6 +12,9 @@ const Pid = linux.pid_t;
 const fmt = std.fmt;
 const mem = std.mem;
 
+const descriptor_of = "/proc/{d}/fd/{d}";
+const own_descriptor = "/proc/self/fd/{d}";
+
 const Notice = extern struct {
     id: u64,
     pid: u32,
@@ -298,7 +301,7 @@ pub const Supervisor = struct {
             const from = if (at == linux.AT.FDCWD)
                 print(&buffer, "/proc/{d}/cwd", .{n.pid})
             else
-                print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, at });
+                print(&buffer, descriptor_of, .{ n.pid, at });
             const opened = linux.open(from, .{ .PATH = true, .CLOEXEC = true }, 0);
             if (linux.errno(opened) != .SUCCESS) return .{ .refused = .BADF };
             if (!s.alive(n, @intCast(opened))) return .{ .refused = .PERM };
@@ -313,7 +316,7 @@ pub const Supervisor = struct {
             const from = if (at == linux.AT.FDCWD)
                 print(&buffer, "/proc/{d}/cwd", .{n.pid})
             else
-                print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, at });
+                print(&buffer, descriptor_of, .{ n.pid, at });
             const opened = linux.open(from, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
             if (linux.errno(opened) != .SUCCESS) {
                 return .{ .refused = if (linux.errno(opened) == .NOTDIR) .NOTDIR else .BADF };
@@ -339,7 +342,7 @@ pub const Supervisor = struct {
     fn held(s: Supervisor, n: Notice, number: u64) Found {
         var buffer: [64]u8 = undefined;
         const opened = linux.open(
-            print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, @as(u32, @truncate(number)) }),
+            print(&buffer, descriptor_of, .{ n.pid, @as(u32, @truncate(number)) }),
             .{ .PATH = true, .CLOEXEC = true },
             0,
         );
@@ -442,7 +445,7 @@ pub const Supervisor = struct {
                 return .of(linux.syscall3(
                     .faccessat,
                     at_cwd,
-                    @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr),
+                    @intFromPtr(print(&buffer, own_descriptor, .{f.fd}).ptr),
                     mode,
                 ));
             },
@@ -463,7 +466,7 @@ pub const Supervisor = struct {
             mem.startsWith(u8, own.?, "fd/") and
             fmt.parseInt(u31, own.?[3..], 10) catch null != null)
             linux.readlink(
-                print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, fmt.parseInt(u31, own.?[3..], 10) catch unreachable }),
+                print(&buffer, descriptor_of, .{ n.pid, fmt.parseInt(u31, own.?[3..], 10) catch unreachable }),
                 &target,
                 target.len,
             )
@@ -496,7 +499,7 @@ pub const Supervisor = struct {
                 return .of(linux.syscall3(
                     .fchmodat,
                     at_cwd,
-                    @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr),
+                    @intFromPtr(print(&buffer, own_descriptor, .{f.fd}).ptr),
                     mode,
                 ));
             },
@@ -543,7 +546,7 @@ pub const Supervisor = struct {
                 const name = readText(n.pid, name_at, &text) orelse return .{ .refused = .FAULT };
                 if (!mem.startsWith(u8, name, "user.")) return .{ .refused = .PERM };
                 var buffer: [64]u8 = undefined;
-                const file = @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr);
+                const file = @intFromPtr(print(&buffer, own_descriptor, .{f.fd}).ptr);
                 const given = to orelse return .of(linux.syscall2(.removexattr, file, @intFromPtr(name.ptr)));
                 // The kernel takes no larger one.
                 var value: [1 << 16]u8 = undefined;
@@ -621,7 +624,7 @@ const foreign_rights = rules.foreign_rights;
 /// The path of a file that this process has open. Empty where it has none that could be granted.
 fn whereabouts(fd: Fd, to: *[4096]u8) S {
     var buffer: [64]u8 = undefined;
-    const length = linux.readlink(print(&buffer, "/proc/self/fd/{d}", .{fd}), to, to.len);
+    const length = linux.readlink(print(&buffer, own_descriptor, .{fd}), to, to.len);
     return if (linux.errno(length) == .SUCCESS and length < to.len) to[0..length] else "";
 }
 

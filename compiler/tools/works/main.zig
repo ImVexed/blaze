@@ -14,6 +14,7 @@ const process = std.process;
 const manifest = "name: \"works\",\n";
 const source = "fn main() {\n    println!(\"answer {}\", 40 + 1);\n}\n";
 const edited = "fn main() {\n    println!(\"answer {}\", 40 + 2);\n}\n";
+const run_word = "run";
 
 /// A workspace of Cargo's whose build script reads what its package declares, and nothing else of the workspace.
 const workspace = [_][2]S{
@@ -75,8 +76,8 @@ const asks = [_]Ask{
         .words = &.{ "eval", "--grant", "fs=rw:.", "edit(\"src/main.rs\").replace(\"40 + 1\", \"40 + 2\").write()" },
         .leaves = edited,
     },
-    .{ .words = &.{"run"}, .says = "answer 42\n", .leaves = edited },
-    .{ .words = &.{ "run", "script.rs" }, .says = "script (true, false)\n", .leaves = edited },
+    .{ .words = &.{run_word}, .says = "answer 42\n", .leaves = edited },
+    .{ .words = &.{ run_word, "script.rs" }, .says = "script (true, false)\n", .leaves = edited },
     .{ .words = &.{ "test", "script.rs" }, .leaves = edited },
 };
 
@@ -147,12 +148,12 @@ pub fn main(init: process.Init) !u8 {
         try cwd.writeFile(io, .{ .sub_path = try fs.path.join(a, &.{ beside, "docs/note.txt" }), .data = note });
         const start: Io.Timestamp = .now(io, .awake);
         const ran = try process.run(a, io, .{
-            .argv = &.{ program, "run" },
+            .argv = &.{ program, run_word },
             .cwd = .{ .path = try fs.path.join(a, &.{ beside, "crates/a" }) },
         });
         const good = ran.term.success() and
             mem.eql(u8, ran.stdout, try mem.concat(a, u8, &.{ note, " [false, false, false]\n" }));
-        try tell(a, io, start, &.{ "run", "(a build script that reads docs)" }, good, ran);
+        try tell(a, io, start, &.{ run_word, "(a build script that reads docs)" }, good, ran);
         failed += @intFromBool(!good);
     }
     const asked = asks.len + packages.len + notes.len - skipped;

@@ -10,6 +10,22 @@ const eql = std.mem.eql;
 const fmt = std.fmt;
 const math = std.math;
 
+const blanks = " \t";
+const group_6 = "\x0f\x00";
+const group_7 = "\x0f\x01";
+const group_9 = "\x0f\xc7";
+const group_15 = "\x0f\xae";
+const group_16 = "\x0f\x18";
+const x87_d9 = "\xd9";
+const sqrt_op = "\x0f\x51";
+const add_op = "\x0f\x58";
+const mul_op = "\x0f\x59";
+const sub_op = "\x0f\x5c";
+const min_op = "\x0f\x5d";
+const div_op = "\x0f\x5e";
+const max_op = "\x0f\x5f";
+const compare_op = "\x0f\xc2";
+
 const Class = enum { gp, vector, mask, segment, control, debug };
 pub const Reg = struct {
     n: u4,
@@ -120,10 +136,10 @@ fn operand(low: []const u8, text: []const u8) Error!Operand {
         .{ "xmmword", 16 }, .{ "ymmword", 32 }, .{ "zmmword", 64 },
     }) |x| {
         if (!std.mem.startsWith(u8, s, x[0])) continue;
-        const rest = std.mem.trimStart(u8, s[x[0].len..], " \t");
+        const rest = std.mem.trimStart(u8, s[x[0].len..], blanks);
         if (!std.mem.startsWith(u8, rest, "ptr")) continue;
         m.size = x[1];
-        const cut = s.len - std.mem.trimStart(u8, rest[3..], " \t").len;
+        const cut = s.len - std.mem.trimStart(u8, rest[3..], blanks).len;
         s = s[cut..];
         t = t[cut..];
         break true;
@@ -142,7 +158,7 @@ fn operand(low: []const u8, text: []const u8) Error!Operand {
         if (std.mem.findLast(u8, s, "{1to")) |open| {
             m.times = fmt.parseInt(u8, s[open + 4 .. s.len - 1], 10) catch return error.InvalidOperands;
             try need(m.times != 0);
-            s = std.mem.trimEnd(u8, s[0..open], " \t");
+            s = std.mem.trimEnd(u8, s[0..open], blanks);
             t = t[0..s.len];
             try need(s.len != 0 and s[s.len - 1] == ']');
         }
@@ -177,11 +193,11 @@ pub fn terms(m: *Memory, low: []const u8, text: []const u8) Error!void {
         while (end < low.len) : (end += 1) switch (low[end]) {
             '(' => depth += 1,
             ')' => depth = math.sub(u32, depth, 1) catch return error.InvalidOperands,
-            '+', '-' => if (depth == 0 and std.mem.trim(u8, low[at..end], " \t").len != 0) break,
+            '+', '-' => if (depth == 0 and std.mem.trim(u8, low[at..end], blanks).len != 0) break,
             else => {},
         };
-        const s = std.mem.trim(u8, low[at..end], " \t");
-        const named = std.mem.trim(u8, text[at..end], " \t");
+        const s = std.mem.trim(u8, low[at..end], blanks);
+        const named = std.mem.trim(u8, text[at..end], blanks);
         try term(m, s, named, negative);
         negative = end < low.len and low[end] == '-';
         at = end + 1;
@@ -204,8 +220,8 @@ fn term(m: *Memory, s: []const u8, named: []const u8, negative: bool) Error!void
         return need(m.index != 4);
     }
     if (std.mem.findScalar(u8, s, '*')) |star| {
-        const a = std.mem.trim(u8, s[0..star], " \t");
-        const b = std.mem.trim(u8, s[star + 1 ..], " \t");
+        const a = std.mem.trim(u8, s[0..star], blanks);
+        const b = std.mem.trim(u8, s[star + 1 ..], blanks);
         const r, const by = if (register(a)) |r|
             .{ r, b }
         else if (register(b)) |r|
@@ -547,21 +563,21 @@ pub const Target = struct {
             .{ "repne", 0xf2 }, .{ "repnz", 0xf2 }, .{ "xacquire", 0xf2 }, .{ "xrelease", 0xf3 },
         }) |p| {
             if (eql(u8, name, p[0])) {
-                const end = std.mem.findAny(u8, low, " \t") orelse low.len;
+                const end = std.mem.findAny(u8, low, blanks) orelse low.len;
                 // 0x66 would come first, as LLVM writes it, and either order means the same.
                 try o.bytes.append(o.a, p[1]);
                 // A lock before `;` stands alone.
                 if (end == 0) return;
-                return t.instruction(o, low[0..end], std.mem.trim(u8, text[end..], " \t"));
+                return t.instruction(o, low[0..end], std.mem.trim(u8, text[end..], blanks));
             }
         }
         if (eql(u8, name, "{vex}") or eql(u8, name, "{evex}")) {
-            const end = std.mem.findAny(u8, low, " \t") orelse return error.InvalidOperands;
+            const end = std.mem.findAny(u8, low, blanks) orelse return error.InvalidOperands;
             // Only names with `v` are known to have the form that is asked for.
             try need(low[0] == 'v' and t.form == .any);
             t.form = if (name[1] == 'v') .vex else .evex;
             defer t.form = .any;
-            return t.instruction(o, low[0..end], std.mem.trim(u8, text[end..], " \t"));
+            return t.instruction(o, low[0..end], std.mem.trim(u8, text[end..], blanks));
         }
         if (t.att) return att.instruction(o, name, text, .{ .form = t.form });
         if (low.len == 0) return o.bytes.appendSlice(o.a, fixedBytes(name) orelse return error.UnknownInstruction);
@@ -831,128 +847,135 @@ fn move(o: *Output, dst: Operand, src: Operand, kind: enum { mov, movabs }) Erro
     return regMem(o, 0x89, 0x8b, dst, src);
 }
 
-fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
+fn integer(output: *Output, name: []const u8, operands: []const Operand) Error!bool {
     for ([_][]const u8{ "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp" }, 0..) |x, i| {
         if (eql(u8, name, x)) {
-            try need(v.len == 2);
+            try need(operands.len == 2);
             const base: u8 = @intCast(i * 8);
             const n: u4 = @intCast(i);
-            if (v[1] == .imm) {
-                const size = sizeOf(v[0]);
+            if (operands[1] == .imm) {
+                const size = sizeOf(operands[0]);
                 try need(size != 0 and size <= 8);
                 // Eight bytes take four, which extend their sign.
-                const value = if (size == 8) v[1].imm else try signed(v[1].imm, size);
+                const value = if (size == 8) operands[1].imm else try signed(operands[1].imm, size);
                 const wide = @min(size, 4);
                 if (size != 1 and math.cast(i8, value) != null) {
-                    try extended(o, "", 0x83, n, size, v[0], .{ .value = value, .size = 1 });
+                    try extended(output, "", 0x83, n, size, operands[0], .{ .value = value, .size = 1 });
                 } else if (math.cast(i32, value) == null) {
                     return error.ImmediateRange;
-                } else if (isGp(v[0]) and v[0].reg.n == 0 and !v[0].reg.high) {
-                    try emit(o, .{
+                } else if (isGp(operands[0]) and operands[0].reg.n == 0 and !operands[0].reg.high) {
+                    try emit(output, .{
                         .op = &.{base + 4 + @as(u8, @intFromBool(size != 1))},
                         .size = if (size == 1) 4 else size,
                         .imm = .{ .value = value, .size = wide },
                     });
-                } else try extended(o, "", 0x81, n, size, v[0], .{ .value = value, .size = wide });
-            } else try regMem(o, base + 1, base + 3, v[0], v[1]);
+                } else try extended(output, "", 0x81, n, size, operands[0], .{ .value = value, .size = wide });
+            } else try regMem(output, base + 1, base + 3, operands[0], operands[1]);
             return true;
         }
     }
     if (eql(u8, name, "mov") or eql(u8, name, "movabs")) {
-        try need(v.len == 2);
-        try move(o, v[0], v[1], if (name.len == 3) .mov else .movabs);
+        try need(operands.len == 2);
+        try move(output, operands[0], operands[1], if (name.len == 3) .mov else .movabs);
         return true;
     }
     if (eql(u8, name, "test")) {
-        try need(v.len == 2);
-        if (v[1] == .imm) {
-            const size = sizeOf(v[0]);
+        try need(operands.len == 2);
+        if (operands[1] == .imm) {
+            const size = sizeOf(operands[0]);
             try need(size != 0 and size <= 8);
-            if (size == 8 and math.cast(i32, v[1].imm) == null) return error.ImmediateRange;
-            const imm: @FieldType(Form, "imm") = .{ .value = v[1].imm, .size = @min(size, 4) };
-            if (isGp(v[0]) and v[0].reg.n == 0 and !v[0].reg.high) {
-                try emit(o, .{
+            if (size == 8 and math.cast(i32, operands[1].imm) == null) return error.ImmediateRange;
+            const imm: @FieldType(Form, "imm") = .{ .value = operands[1].imm, .size = @min(size, 4) };
+            if (isGp(operands[0]) and operands[0].reg.n == 0 and !operands[0].reg.high) {
+                try emit(output, .{
                     .op = if (size == 1) "\xa8" else "\xa9",
                     .size = if (size == 1) 4 else size,
                     .imm = imm,
                 });
-            } else try extended(o, "", 0xf7, 0, size, v[0], imm);
-        } else try regMem(o, 0x85, 0x85, v[0], v[1]);
+            } else try extended(output, "", 0xf7, 0, size, operands[0], imm);
+        } else try regMem(output, 0x85, 0x85, operands[0], operands[1]);
         return true;
     }
     if (eql(u8, name, "xchg")) {
-        try need(v.len == 2);
-        const size = try shared(v[0], v[1]);
-        if (isGp(v[0]) and isGp(v[1]) and size != 1) {
+        try need(operands.len == 2);
+        const size = try shared(operands[0], operands[1]);
+        if (isGp(operands[0]) and isGp(operands[1]) and size != 1) {
             for (0..2) |i| {
-                if (v[i].reg.n == 0) {
-                    const other = v[1 - i].reg.n;
+                if (operands[i].reg.n == 0) {
+                    const other = operands[1 - i].reg.n;
                     // `xchg eax, eax` clears the upper half, which 0x90 does not.
                     if (other == 0 and size == 4) break;
-                    try emit(o, .{ .op = "\x90", .size = size, .short = other });
+                    try emit(output, .{ .op = "\x90", .size = size, .short = other });
                     return true;
                 }
             }
         }
-        const swap = v[1] == .mem or v[0] == .reg;
-        try modrm(o, "", 0x87, size, v[if (swap) 0 else 1], v[if (swap) 1 else 0]);
+        const swap = operands[1] == .mem or operands[0] == .reg;
+        try modrm(output, "", 0x87, size, operands[if (swap) 0 else 1], operands[if (swap) 1 else 0]);
         return true;
     }
     for ([_][]const u8{ "inc", "dec", "not", "neg", "mul", "imul", "div", "idiv" }, 0..) |x, i| {
-        if (eql(u8, name, x) and v.len == 1) {
-            const size = sizeOf(v[0]);
+        if (eql(u8, name, x) and operands.len == 1) {
+            const size = sizeOf(operands[0]);
             try need(size != 0);
-            try extended(o, "", if (i < 2) 0xff else 0xf7, @intCast(i), size, v[0], null);
+            try extended(output, "", if (i < 2) 0xff else 0xf7, @intCast(i), size, operands[0], null);
             return true;
         }
     }
     if (eql(u8, name, "imul")) {
-        const size = try shared(v[0], if (v.len > 1 and v[1] != .imm) v[1] else v[0]);
-        try need(isGp(v[0]) and size != 1 and v.len <= 3);
-        if (v.len == 2 and v[1] != .imm) {
-            try modrm(o, "\x0f", 0xaf, size, v[0], v[1]);
+        const size = try shared(
+            operands[0],
+            if (operands.len > 1 and operands[1] != .imm) operands[1] else operands[0],
+        );
+        try need(isGp(operands[0]) and size != 1 and operands.len <= 3);
+        if (operands.len == 2 and operands[1] != .imm) {
+            try modrm(output, "\x0f", 0xaf, size, operands[0], operands[1]);
             return true;
         }
-        const last = v[v.len - 1];
+        const last = operands[operands.len - 1];
         try need(last == .imm);
         const value = if (size == 8) last.imm else try signed(last.imm, size);
         const small = math.cast(i8, value) != null;
         if (math.cast(i32, value) == null) return error.ImmediateRange;
-        try emit(o, .{
+        try emit(output, .{
             .op = if (small) "\x6b" else "\x69",
             .size = size,
-            .reg = v[0].reg.n,
-            .rm = v[v.len - 2],
+            .reg = operands[0].reg.n,
+            .rm = operands[operands.len - 2],
             .imm = .{ .value = value, .size = if (small) 1 else @min(size, 4) },
         });
         return true;
     }
     if (eql(u8, name, "push") or eql(u8, name, "pop")) {
-        try need(v.len == 1);
+        try need(operands.len == 1);
         const push = name.len == 4;
-        switch (v[0]) {
+        switch (operands[0]) {
             .reg => |r| {
                 if (r.class == .segment) {
                     try need(r.n >= 4);
                     // LLVM reads the name as the form of two bytes.
-                    try o.bytes.appendSlice(
-                        o.a,
+                    try output.bytes.appendSlice(
+                        output.a,
                         &.{ 0x66, 0x0f, @as(u8, if (r.n == 4) 0xa0 else 0xa8) + @as(u8, @intFromBool(!push)) },
                     );
                     return true;
                 }
                 try need(r.class == .gp and (r.size == 8 or r.size == 2));
-                try emit(o, .{ .op = if (push) "\x50" else "\x58", .size = if (r.size == 2) 2 else 4, .short = r.n });
+                try emit(output, .{
+                    .op = if (push) "\x50" else "\x58",
+                    .size = if (r.size == 2) 2 else 4,
+                    .short = r.n,
+                });
             },
             .mem => |m| {
                 try need(m.size == 8 or m.size == 0);
-                try emit(o, .{ .op = if (push) "\xff" else "\x8f", .reg = if (push) 6 else 0, .rm = v[0] });
+                try emit(output, .{ .op = if (push) "\xff" else "\x8f", .reg = if (push) 6 else 0, .rm = operands[0] });
             },
             .imm => |x| {
                 try need(push);
                 if (math.cast(i32, x) == null) return error.ImmediateRange;
                 const small = math.cast(i8, x) != null;
-                try emit(o, .{
+                try emit(output, .{
                     .op = if (small) "\x6a" else "\x68",
                     .imm = .{ .value = x, .size = if (small) 1 else 4 },
                 });
@@ -963,49 +986,52 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     }
     for ([_][]const u8{ "rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar" }, 0..) |x, i| {
         if (eql(u8, name, x)) {
-            try need(v.len == 1 or v.len == 2);
+            try need(operands.len == 1 or operands.len == 2);
             const digit: u4 = if (i == 6) 4 else @intCast(i);
-            const size = sizeOf(v[0]);
+            const size = sizeOf(operands[0]);
             try need(size != 0);
-            if (v.len == 1 or (v[1] == .imm and v[1].imm == 1)) {
-                try extended(o, "", 0xd1, digit, size, v[0], null);
-            } else if (v[1] == .imm) {
-                try extended(o, "", 0xc1, digit, size, v[0], .{ .value = v[1].imm, .size = 1 });
+            if (operands.len == 1 or (operands[1] == .imm and operands[1].imm == 1)) {
+                try extended(output, "", 0xd1, digit, size, operands[0], null);
+            } else if (operands[1] == .imm) {
+                try extended(output, "", 0xc1, digit, size, operands[0], .{ .value = operands[1].imm, .size = 1 });
             } else {
-                const c = try gpReg(v[1]);
+                const c = try gpReg(operands[1]);
                 try need(c.n == 1 and c.size == 1);
-                try extended(o, "", 0xd3, digit, size, v[0], null);
+                try extended(output, "", 0xd3, digit, size, operands[0], null);
             }
             return true;
         }
     }
     for ([_][]const u8{ "shld", "shrd" }, 0..) |x, i| {
         if (eql(u8, name, x)) {
-            try need(v.len == 3 and isGp(v[1]) and v[1].reg.size != 1);
-            const size = try shared(v[0], v[1]);
-            const cl = isGp(v[2]) and v[2].reg.n == 1 and v[2].reg.size == 1;
-            try need(cl or v[2] == .imm);
+            try need(operands.len == 3 and isGp(operands[1]) and operands[1].reg.size != 1);
+            const size = try shared(operands[0], operands[1]);
+            const cl = isGp(operands[2]) and operands[2].reg.n == 1 and operands[2].reg.size == 1;
+            try need(cl or operands[2] == .imm);
             const op = [_]u8{ 0x0f, @as(u8, if (i == 0) 0xa4 else 0xac) + @as(u8, @intFromBool(cl)) };
-            try emit(o, .{
+            try emit(output, .{
                 .op = &op,
                 .size = size,
-                .reg = v[1].reg.n,
-                .rm = v[0],
-                .imm = if (cl) null else .{ .value = v[2].imm, .size = 1 },
+                .reg = operands[1].reg.n,
+                .rm = operands[0],
+                .imm = if (cl) null else .{ .value = operands[2].imm, .size = 1 },
             });
             return true;
         }
     }
     for ([_][]const u8{ "bt", "bts", "btr", "btc" }, 0..) |x, i| {
         if (eql(u8, name, x)) {
-            try need(v.len == 2);
-            if (v[1] == .imm) {
-                try need(sizeOf(v[0]) > 1);
-                try extended(o, "\x0f", 0xba, @intCast(4 + i), sizeOf(v[0]), v[0], .{ .value = v[1].imm, .size = 1 });
+            try need(operands.len == 2);
+            if (operands[1] == .imm) {
+                try need(sizeOf(operands[0]) > 1);
+                try extended(output, "\x0f", 0xba, @intCast(4 + i), sizeOf(operands[0]), operands[0], .{
+                    .value = operands[1].imm,
+                    .size = 1,
+                });
             } else {
-                const size = try shared(v[0], v[1]);
+                const size = try shared(operands[0], operands[1]);
                 try need(size != 1);
-                try modrm(o, "\x0f", @intCast(0xa3 + 8 * i), size, v[1], v[0]);
+                try modrm(output, "\x0f", @intCast(0xa3 + 8 * i), size, operands[1], operands[0]);
             }
             return true;
         }
@@ -1014,14 +1040,14 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     // Register into memory or register.
     for ([_]Two{ .{ "cmpxchg", 0xb1 }, .{ "xadd", 0xc1 } }) |x| {
         if (eql(u8, name, x[0])) {
-            try need(v.len == 2);
-            try modrm(o, "\x0f", x[1], try shared(v[0], v[1]), v[1], v[0]);
+            try need(operands.len == 2);
+            try modrm(output, "\x0f", x[1], try shared(operands[0], operands[1]), operands[1], operands[0]);
             return true;
         }
     }
     if (eql(u8, name, "cmpxchg8b") or eql(u8, name, "cmpxchg16b")) {
-        try need(v.len == 1 and v[0] == .mem);
-        try emit(o, .{ .op = "\x0f\xc7", .size = if (name.len == 10) 8 else 4, .reg = 1, .rm = v[0] });
+        try need(operands.len == 1 and operands[0] == .mem);
+        try emit(output, .{ .op = group_9, .size = if (name.len == 10) 8 else 4, .reg = 1, .rm = operands[0] });
         return true;
     }
     const Scan = struct { []const u8, u8, u8 };
@@ -1030,71 +1056,81 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         .{ "lzcnt", 0xf3, 0xbd },
     }) |x| {
         if (eql(u8, name, x[0])) {
-            try need(v.len == 2 and isGp(v[0]) and (v[1] == .mem or isGp(v[1])));
-            const size = try shared(v[0], v[1]);
+            try need(operands.len == 2 and isGp(operands[0]) and (operands[1] == .mem or isGp(operands[1])));
+            const size = try shared(operands[0], operands[1]);
             try need(size != 1);
-            try emit(o, .{ .prefix = x[1], .op = &.{ 0x0f, x[2] }, .size = size, .reg = v[0].reg.n, .rm = v[1] });
+            try emit(output, .{
+                .prefix = x[1],
+                .op = &.{ 0x0f, x[2] },
+                .size = size,
+                .reg = operands[0].reg.n,
+                .rm = operands[1],
+            });
             return true;
         }
     }
     for ([_]Two{ .{ "movzx", 0xb6 }, .{ "movsx", 0xbe } }) |x| {
         if (eql(u8, name, x[0])) {
-            try need(v.len == 2 and isGp(v[0]) and (v[1] == .mem or isGp(v[1])));
-            const from = sizeOf(v[1]);
-            try need((from == 1 or from == 2) and v[0].reg.size > from);
-            try emit(o, .{
+            try need(operands.len == 2 and isGp(operands[0]) and (operands[1] == .mem or isGp(operands[1])));
+            const from = sizeOf(operands[1]);
+            try need((from == 1 or from == 2) and operands[0].reg.size > from);
+            try emit(output, .{
                 .op = &.{ 0x0f, x[1] + from - 1 },
-                .size = v[0].reg.size,
-                .bytes = .{ asByte(v[1]), null },
-                .reg = v[0].reg.n,
-                .rm = v[1],
+                .size = operands[0].reg.size,
+                .bytes = .{ asByte(operands[1]), null },
+                .reg = operands[0].reg.n,
+                .rm = operands[1],
             });
             return true;
         }
     }
     if (eql(u8, name, "crc32")) {
-        const from = sizeOf(if (v.len == 2) v[1] else return error.InvalidOperands);
-        try need(isGp(v[0]) and (v[1] == .mem or isGp(v[1])) and from != 0);
+        const from = sizeOf(if (operands.len == 2) operands[1] else return error.InvalidOperands);
+        try need(isGp(operands[0]) and (operands[1] == .mem or isGp(operands[1])) and from != 0);
         // Eight bytes go into a register of eight, and one byte may.
-        try need(if (v[0].reg.size == 8) from == 8 or from == 1 else v[0].reg.size == 4 and from <= 4);
-        try emit(o, .{
+        try need(if (operands[0].reg.size == 8) from == 8 or from == 1 else operands[0].reg.size == 4 and from <= 4);
+        try emit(output, .{
             .prefix = 0xf2,
             .op = if (from == 1) "\x0f\x38\xf0" else "\x0f\x38\xf1",
-            .size = if (from == 2) 2 else v[0].reg.size,
-            .bytes = .{ asByte(v[1]), null },
-            .reg = v[0].reg.n,
-            .rm = v[1],
+            .size = if (from == 2) 2 else operands[0].reg.size,
+            .bytes = .{ asByte(operands[1]), null },
+            .reg = operands[0].reg.n,
+            .rm = operands[1],
         });
         return true;
     }
     if (eql(u8, name, "movsxd")) {
-        try need(v.len == 2 and isGp(v[0]) and v[0].reg.size == 8 and (sizeOf(v[1]) == 4 or sizeOf(v[1]) == 0));
-        try emit(o, .{ .op = "\x63", .size = 8, .reg = v[0].reg.n, .rm = v[1] });
+        try need(operands.len == 2 and
+            isGp(operands[0]) and
+            operands[0].reg.size == 8 and
+            (sizeOf(operands[1]) == 4 or sizeOf(operands[1]) == 0));
+        try emit(output, .{ .op = "\x63", .size = 8, .reg = operands[0].reg.n, .rm = operands[1] });
         return true;
     }
     if (eql(u8, name, "lea")) {
-        try need(v.len == 2 and isGp(v[0]) and v[0].reg.size != 1 and v[1] == .mem);
-        try emit(o, .{ .op = "\x8d", .size = v[0].reg.size, .reg = v[0].reg.n, .rm = v[1] });
+        try need(operands.len == 2 and isGp(operands[0]) and operands[0].reg.size != 1 and operands[1] == .mem);
+        try emit(output, .{ .op = "\x8d", .size = operands[0].reg.size, .reg = operands[0].reg.n, .rm = operands[1] });
         return true;
     }
     if (eql(u8, name, "bswap")) {
-        try need(v.len == 1 and isGp(v[0]) and v[0].reg.size >= 4);
-        try emit(o, .{ .op = "\x0f\xc8", .size = v[0].reg.size, .short = v[0].reg.n });
+        try need(operands.len == 1 and isGp(operands[0]) and operands[0].reg.size >= 4);
+        try emit(output, .{ .op = "\x0f\xc8", .size = operands[0].reg.size, .short = operands[0].reg.n });
         return true;
     }
     if (std.mem.startsWith(u8, name, "set")) {
         if (cond(name[3..])) |c| {
-            try need(v.len == 1 and (sizeOf(v[0]) == 1 or (v[0] == .mem and v[0].mem.size == 0)));
-            try extended(o, "\x0f", 0x91 + @as(u8, c), 0, 1, v[0], null);
+            try need(operands.len == 1 and
+                (sizeOf(operands[0]) == 1 or (operands[0] == .mem and operands[0].mem.size == 0)));
+            try extended(output, "\x0f", 0x91 + @as(u8, c), 0, 1, operands[0], null);
             return true;
         }
     }
     if (std.mem.startsWith(u8, name, "cmov")) {
         if (cond(name[4..])) |c| {
-            try need(v.len == 2);
-            const size = try shared(v[0], v[1]);
+            try need(operands.len == 2);
+            const size = try shared(operands[0], operands[1]);
             try need(size != 1);
-            try modrm(o, "\x0f", 0x40 + @as(u8, c), size, v[0], v[1]);
+            try modrm(output, "\x0f", 0x40 + @as(u8, c), size, operands[0], operands[1]);
             return true;
         }
     }
@@ -1106,15 +1142,15 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         .{ "shlx", 0x66, 0xf7, true },  .{ "shrx", 0xf2, 0xf7, true },  .{ "sarx", 0xf3, 0xf7, true },
     }) |x| {
         if (eql(u8, name, x[0])) {
-            try need(v.len == 3 and isGp(v[0]));
-            const middle = try gpReg(v[if (x[3]) 2 else 1]);
-            const rm = v[if (x[3]) 1 else 2];
-            const size = try shared(v[0], rm);
+            try need(operands.len == 3 and isGp(operands[0]));
+            const middle = try gpReg(operands[if (x[3]) 2 else 1]);
+            const rm = operands[if (x[3]) 1 else 2];
+            const size = try shared(operands[0], rm);
             try need(size >= 4 and middle.size == size);
-            try emit(o, .{
+            try emit(output, .{
                 .prefix = x[1],
                 .op = &.{ 0x0f, 0x38, x[2] },
-                .reg = v[0].reg.n,
+                .reg = operands[0].reg.n,
                 .rm = rm,
                 .vex = .{ .v = middle.n, .w = size == 8 },
             });
@@ -1123,10 +1159,16 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     }
     for ([_]Two{ .{ "adcx", 0x66 }, .{ "adox", 0xf3 } }) |x| {
         if (eql(u8, name, x[0])) {
-            try need(v.len == 2 and isGp(v[0]));
-            const size = try shared(v[0], v[1]);
+            try need(operands.len == 2 and isGp(operands[0]));
+            const size = try shared(operands[0], operands[1]);
             try need(size >= 4);
-            try emit(o, .{ .prefix = x[1], .op = "\x0f\x38\xf6", .size = size, .reg = v[0].reg.n, .rm = v[1] });
+            try emit(output, .{
+                .prefix = x[1],
+                .op = "\x0f\x38\xf6",
+                .size = size,
+                .reg = operands[0].reg.n,
+                .rm = operands[1],
+            });
             return true;
         }
     }
@@ -1137,47 +1179,47 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     // One operand in memory.
     const Row = struct { []const u8, u8, []const u8, u4, u8 };
     for ([_]Row{
-        .{ "ldmxcsr", 0, "\x0f\xae", 2, 4 },
-        .{ "stmxcsr", 0, "\x0f\xae", 3, 4 },
+        .{ "ldmxcsr", 0, group_15, 2, 4 },
+        .{ "stmxcsr", 0, group_15, 3, 4 },
         .{ "vldmxcsr", 0, "", 2, 4 },
         .{ "vstmxcsr", 0, "", 3, 4 },
-        .{ "fxsave", 0, "\x0f\xae", 0, 4 },
-        .{ "fxsave64", 0, "\x0f\xae", 0, 8 },
-        .{ "fxrstor", 0, "\x0f\xae", 1, 4 },
-        .{ "fxrstor64", 0, "\x0f\xae", 1, 8 },
-        .{ "xsave", 0, "\x0f\xae", 4, 4 },
-        .{ "xsave64", 0, "\x0f\xae", 4, 8 },
-        .{ "xrstor", 0, "\x0f\xae", 5, 4 },
-        .{ "xrstor64", 0, "\x0f\xae", 5, 8 },
-        .{ "xsaveopt", 0, "\x0f\xae", 6, 4 },
-        .{ "xsaveopt64", 0, "\x0f\xae", 6, 8 },
-        .{ "xsavec", 0, "\x0f\xc7", 4, 4 },
-        .{ "xsavec64", 0, "\x0f\xc7", 4, 8 },
-        .{ "xsaves", 0, "\x0f\xc7", 5, 4 },
-        .{ "xsaves64", 0, "\x0f\xc7", 5, 8 },
-        .{ "xrstors", 0, "\x0f\xc7", 3, 4 },
-        .{ "xrstors64", 0, "\x0f\xc7", 3, 8 },
-        .{ "clflush", 0, "\x0f\xae", 7, 4 },
-        .{ "clflushopt", 0x66, "\x0f\xae", 7, 4 },
-        .{ "clwb", 0x66, "\x0f\xae", 6, 4 },
-        .{ "fldcw", 0, "\xd9", 5, 4 },
-        .{ "fnstcw", 0, "\xd9", 7, 4 },
-        .{ "fnstenv", 0, "\xd9", 6, 4 },
-        .{ "fldenv", 0, "\xd9", 4, 4 },
-        .{ "invlpg", 0, "\x0f\x01", 7, 4 },
-        .{ "sgdt", 0, "\x0f\x01", 0, 4 },
-        .{ "sidt", 0, "\x0f\x01", 1, 4 },
-        .{ "lgdt", 0, "\x0f\x01", 2, 4 },
-        .{ "lidt", 0, "\x0f\x01", 3, 4 },
-        .{ "prefetchnta", 0, "\x0f\x18", 0, 4 },
-        .{ "prefetcht0", 0, "\x0f\x18", 1, 4 },
-        .{ "prefetcht1", 0, "\x0f\x18", 2, 4 },
-        .{ "prefetcht2", 0, "\x0f\x18", 3, 4 },
+        .{ "fxsave", 0, group_15, 0, 4 },
+        .{ "fxsave64", 0, group_15, 0, 8 },
+        .{ "fxrstor", 0, group_15, 1, 4 },
+        .{ "fxrstor64", 0, group_15, 1, 8 },
+        .{ "xsave", 0, group_15, 4, 4 },
+        .{ "xsave64", 0, group_15, 4, 8 },
+        .{ "xrstor", 0, group_15, 5, 4 },
+        .{ "xrstor64", 0, group_15, 5, 8 },
+        .{ "xsaveopt", 0, group_15, 6, 4 },
+        .{ "xsaveopt64", 0, group_15, 6, 8 },
+        .{ "xsavec", 0, group_9, 4, 4 },
+        .{ "xsavec64", 0, group_9, 4, 8 },
+        .{ "xsaves", 0, group_9, 5, 4 },
+        .{ "xsaves64", 0, group_9, 5, 8 },
+        .{ "xrstors", 0, group_9, 3, 4 },
+        .{ "xrstors64", 0, group_9, 3, 8 },
+        .{ "clflush", 0, group_15, 7, 4 },
+        .{ "clflushopt", 0x66, group_15, 7, 4 },
+        .{ "clwb", 0x66, group_15, 6, 4 },
+        .{ "fldcw", 0, x87_d9, 5, 4 },
+        .{ "fnstcw", 0, x87_d9, 7, 4 },
+        .{ "fnstenv", 0, x87_d9, 6, 4 },
+        .{ "fldenv", 0, x87_d9, 4, 4 },
+        .{ "invlpg", 0, group_7, 7, 4 },
+        .{ "sgdt", 0, group_7, 0, 4 },
+        .{ "sidt", 0, group_7, 1, 4 },
+        .{ "lgdt", 0, group_7, 2, 4 },
+        .{ "lidt", 0, group_7, 3, 4 },
+        .{ "prefetchnta", 0, group_16, 0, 4 },
+        .{ "prefetcht0", 0, group_16, 1, 4 },
+        .{ "prefetcht1", 0, group_16, 2, 4 },
+        .{ "prefetcht2", 0, group_16, 3, 4 },
         .{ "prefetchw", 0, "\x0f\x0d", 1, 4 },
-        .{ "vmptrld", 0, "\x0f\xc7", 6, 4 },
-        .{ "vmptrst", 0, "\x0f\xc7", 7, 4 },
-        .{ "vmclear", 0x66, "\x0f\xc7", 6, 4 },
-        .{ "vmxon", 0xf3, "\x0f\xc7", 6, 4 },
+        .{ "vmptrld", 0, group_9, 6, 4 },
+        .{ "vmptrst", 0, group_9, 7, 4 },
+        .{ "vmclear", 0x66, group_9, 6, 4 },
+        .{ "vmxon", 0xf3, group_9, 6, 4 },
     }) |r| {
         if (eql(u8, name, r[0])) {
             if (r[2].len == 0) return false;
@@ -1190,7 +1232,7 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         try need(v.len == 1 and v[0] == .mem);
         const load = name.len == 3;
         const op: []const u8, const digit: u4 = switch (v[0].mem.size) {
-            4 => .{ "\xd9", if (load) 0 else 3 },
+            4 => .{ x87_d9, if (load) 0 else 3 },
             8 => .{ "\xdd", if (load) 0 else 3 },
             10 => .{ "\xdb", if (load) 5 else 7 },
             else => return error.InvalidOperands,
@@ -1208,10 +1250,10 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     }
     const One = struct { []const u8, u8, []const u8, u4, u8 };
     for ([_]One{
-        .{ "rdrand", 0, "\x0f\xc7", 6, 0 },      .{ "rdseed", 0, "\x0f\xc7", 7, 0 },
-        .{ "rdpid", 0xf3, "\x0f\xc7", 7, 4 },    .{ "rdfsbase", 0xf3, "\x0f\xae", 0, 0 },
-        .{ "rdgsbase", 0xf3, "\x0f\xae", 1, 0 }, .{ "wrfsbase", 0xf3, "\x0f\xae", 2, 0 },
-        .{ "wrgsbase", 0xf3, "\x0f\xae", 3, 0 },
+        .{ "rdrand", 0, group_9, 6, 0 },       .{ "rdseed", 0, group_9, 7, 0 },
+        .{ "rdpid", 0xf3, group_9, 7, 4 },     .{ "rdfsbase", 0xf3, group_15, 0, 0 },
+        .{ "rdgsbase", 0xf3, group_15, 1, 0 }, .{ "wrfsbase", 0xf3, group_15, 2, 0 },
+        .{ "wrgsbase", 0xf3, group_15, 3, 0 },
     }) |r| {
         if (eql(u8, name, r[0])) {
             try need(v.len == 1 and isGp(v[0]) and v[0].reg.size != 1);
@@ -1227,9 +1269,9 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     }
     // Sixteen bits that the processor keeps. Into a register they fill it, and from one only they count.
     for ([_]struct { []const u8, []const u8, u4, bool }{
-        .{ "sldt", "\x0f\x00", 0, true }, .{ "str", "\x0f\x00", 1, true },   .{ "lldt", "\x0f\x00", 2, false },
-        .{ "ltr", "\x0f\x00", 3, false }, .{ "verr", "\x0f\x00", 4, false }, .{ "verw", "\x0f\x00", 5, false },
-        .{ "smsw", "\x0f\x01", 4, true }, .{ "lmsw", "\x0f\x01", 6, false },
+        .{ "sldt", group_6, 0, true }, .{ "str", group_6, 1, true },   .{ "lldt", group_6, 2, false },
+        .{ "ltr", group_6, 3, false }, .{ "verr", group_6, 4, false }, .{ "verw", group_6, 5, false },
+        .{ "smsw", group_7, 4, true }, .{ "lmsw", group_7, 6, false },
     }) |r| {
         if (eql(u8, name, r[0])) {
             try need(v.len == 1 and (v[0] == .mem or isGp(v[0])));
@@ -1298,10 +1340,10 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
 /// The size in memory of the last operand; 0 for the whole register.
 const Sse = struct { []const u8, u8, []const u8, u8, enum { two, three, three_w, three_ymm, implicit_xmm0 } };
 const sse = [_]Sse{
-    .{ "sqrtss", 0xf3, "\x0f\x51", 4, .three },
-    .{ "sqrtsd", 0xf2, "\x0f\x51", 8, .three },
-    .{ "sqrtps", 0, "\x0f\x51", 0, .two },
-    .{ "sqrtpd", 0x66, "\x0f\x51", 0, .two },
+    .{ "sqrtss", 0xf3, sqrt_op, 4, .three },
+    .{ "sqrtsd", 0xf2, sqrt_op, 8, .three },
+    .{ "sqrtps", 0, sqrt_op, 0, .two },
+    .{ "sqrtpd", 0x66, sqrt_op, 0, .two },
     .{ "rsqrtss", 0xf3, "\x0f\x52", 4, .three },
     .{ "rcpss", 0xf3, "\x0f\x53", 4, .three },
     .{ "andps", 0, "\x0f\x54", 0, .three },
@@ -1310,26 +1352,26 @@ const sse = [_]Sse{
     .{ "orps", 0, "\x0f\x56", 0, .three },
     .{ "xorps", 0, "\x0f\x57", 0, .three },
     .{ "xorpd", 0x66, "\x0f\x57", 0, .three },
-    .{ "addss", 0xf3, "\x0f\x58", 4, .three },
-    .{ "addsd", 0xf2, "\x0f\x58", 8, .three },
-    .{ "addps", 0, "\x0f\x58", 0, .three },
-    .{ "addpd", 0x66, "\x0f\x58", 0, .three },
-    .{ "mulss", 0xf3, "\x0f\x59", 4, .three },
-    .{ "mulsd", 0xf2, "\x0f\x59", 8, .three },
-    .{ "mulps", 0, "\x0f\x59", 0, .three },
-    .{ "mulpd", 0x66, "\x0f\x59", 0, .three },
-    .{ "subss", 0xf3, "\x0f\x5c", 4, .three },
-    .{ "subsd", 0xf2, "\x0f\x5c", 8, .three },
-    .{ "subps", 0, "\x0f\x5c", 0, .three },
-    .{ "subpd", 0x66, "\x0f\x5c", 0, .three },
-    .{ "minss", 0xf3, "\x0f\x5d", 4, .three },
-    .{ "minsd", 0xf2, "\x0f\x5d", 8, .three },
-    .{ "divss", 0xf3, "\x0f\x5e", 4, .three },
-    .{ "divsd", 0xf2, "\x0f\x5e", 8, .three },
-    .{ "divps", 0, "\x0f\x5e", 0, .three },
-    .{ "divpd", 0x66, "\x0f\x5e", 0, .three },
-    .{ "maxss", 0xf3, "\x0f\x5f", 4, .three },
-    .{ "maxsd", 0xf2, "\x0f\x5f", 8, .three },
+    .{ "addss", 0xf3, add_op, 4, .three },
+    .{ "addsd", 0xf2, add_op, 8, .three },
+    .{ "addps", 0, add_op, 0, .three },
+    .{ "addpd", 0x66, add_op, 0, .three },
+    .{ "mulss", 0xf3, mul_op, 4, .three },
+    .{ "mulsd", 0xf2, mul_op, 8, .three },
+    .{ "mulps", 0, mul_op, 0, .three },
+    .{ "mulpd", 0x66, mul_op, 0, .three },
+    .{ "subss", 0xf3, sub_op, 4, .three },
+    .{ "subsd", 0xf2, sub_op, 8, .three },
+    .{ "subps", 0, sub_op, 0, .three },
+    .{ "subpd", 0x66, sub_op, 0, .three },
+    .{ "minss", 0xf3, min_op, 4, .three },
+    .{ "minsd", 0xf2, min_op, 8, .three },
+    .{ "divss", 0xf3, div_op, 4, .three },
+    .{ "divsd", 0xf2, div_op, 8, .three },
+    .{ "divps", 0, div_op, 0, .three },
+    .{ "divpd", 0x66, div_op, 0, .three },
+    .{ "maxss", 0xf3, max_op, 4, .three },
+    .{ "maxsd", 0xf2, max_op, 8, .three },
     .{ "ucomiss", 0, "\x0f\x2e", 4, .two },
     .{ "ucomisd", 0x66, "\x0f\x2e", 8, .two },
     .{ "comiss", 0, "\x0f\x2f", 4, .two },
@@ -1397,12 +1439,12 @@ const sse = [_]Sse{
     .{ "psignd", 0x66, "\x0f\x38\x0a", 0, .three },
     .{ "pcmpgtw", 0x66, "\x0f\x65", 0, .three },
     .{ "psubw", 0x66, "\x0f\xf9", 0, .three },
-    .{ "minpd", 0x66, "\x0f\x5d", 0, .three },
-    .{ "maxpd", 0x66, "\x0f\x5f", 0, .three },
+    .{ "minpd", 0x66, min_op, 0, .three },
+    .{ "maxpd", 0x66, max_op, 0, .three },
     .{ "phminposuw", 0x66, "\x0f\x38\x41", 0, .two },
     .{ "gf2p8mulb", 0x66, "\x0f\x38\xcf", 0, .three },
-    .{ "minps", 0, "\x0f\x5d", 0, .three },
-    .{ "maxps", 0, "\x0f\x5f", 0, .three },
+    .{ "minps", 0, min_op, 0, .three },
+    .{ "maxps", 0, max_op, 0, .three },
     .{ "rcpps", 0, "\x0f\x53", 0, .two },
     .{ "rsqrtps", 0, "\x0f\x52", 0, .two },
 };
@@ -1449,10 +1491,10 @@ const shuffles = [_]Sse{
     .{ "palignr", 0x66, "\x0f\x3a\x0f", 0, .three },
     .{ "aeskeygenassist", 0x66, "\x0f\x3a\xdf", 0, .two },
     .{ "pclmulqdq", 0x66, "\x0f\x3a\x44", 0, .three },
-    .{ "cmpps", 0, "\x0f\xc2", 0, .three },
-    .{ "cmppd", 0x66, "\x0f\xc2", 0, .three },
-    .{ "cmpss", 0xf3, "\x0f\xc2", 4, .three },
-    .{ "cmpsd", 0xf2, "\x0f\xc2", 8, .three },
+    .{ "cmpps", 0, compare_op, 0, .three },
+    .{ "cmppd", 0x66, compare_op, 0, .three },
+    .{ "cmpss", 0xf3, compare_op, 4, .three },
+    .{ "cmpsd", 0xf2, compare_op, 8, .three },
     .{ "dpps", 0x66, "\x0f\x3a\x40", 0, .three },
     .{ "dppd", 0x66, "\x0f\x3a\x41", 0, .three },
     .{ "insertps", 0x66, "\x0f\x3a\x21", 4, .three },
@@ -1513,151 +1555,159 @@ fn packedVector(o: *Output, r: Sse, v: []const Operand, vex: bool, comptime kind
     return true;
 }
 
-fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
+fn vector(out: *Output, name: []const u8, operands: []const Operand) Error!bool {
     const vex = name[0] == 'v';
     const bare = if (vex) name[1..] else name;
-    for (sse) |r| if (eql(u8, bare, r[0])) return packedVector(o, r, v, vex, .plain);
-    for (shuffles) |r| if (eql(u8, bare, r[0])) return packedVector(o, r, v, vex, .shuffle);
-    for (vexed) |r| if (eql(u8, name, r[0])) return packedVector(o, r, v, true, .plain);
-    for (gathers) |r| {
-        if (eql(u8, name, r[0])) {
-            try need(v.len == 3 and
-                isReg(v[0], .vector) and
-                v[1] == .mem and
-                isReg(v[2], .vector) and
-                v[2].reg.size == v[0].reg.size);
-            const m = v[1].mem;
-            const long = v[0].reg.size == 32 or m.lanes == 32;
+    for (sse) |row| if (eql(u8, bare, row[0])) return packedVector(out, row, operands, vex, .plain);
+    for (shuffles) |row| if (eql(u8, bare, row[0])) return packedVector(out, row, operands, vex, .shuffle);
+    for (vexed) |row| if (eql(u8, name, row[0])) return packedVector(out, row, operands, true, .plain);
+    for (gathers) |row| {
+        if (eql(u8, name, row[0])) {
+            try need(operands.len == 3 and
+                isReg(operands[0], .vector) and
+                operands[1] == .mem and
+                isReg(operands[2], .vector) and
+                operands[2].reg.size == operands[0].reg.size);
+            const m = operands[1].mem;
+            const long = operands[0].reg.size == 32 or m.lanes == 32;
             // As many elements as indices, and the wider of the two fills the registers.
-            const count = @as(u8, if (long) 32 else 16) / @max(r[2], r[3]);
-            try need(m.lanes == @max(count * r[3], 16) and
-                v[0].reg.size == @max(count * r[2], 16) and
-                (m.size == 0 or m.size == r[2]));
+            const count = @as(u8, if (long) 32 else 16) / @max(row[2], row[3]);
+            try need(m.lanes == @max(count * row[3], 16) and
+                operands[0].reg.size == @max(count * row[2], 16) and
+                (m.size == 0 or m.size == row[2]));
             // The three registers must differ, or the instruction faults.
-            try need(m.index.? != v[0].reg.n and m.index.? != v[2].reg.n and v[0].reg.n != v[2].reg.n);
-            try emit(o, .{
+            try need(m.index.? != operands[0].reg.n and
+                m.index.? != operands[2].reg.n and
+                operands[0].reg.n != operands[2].reg.n);
+            try emit(out, .{
                 .prefix = 0x66,
-                .op = &.{ 0x0f, 0x38, r[1] },
-                .reg = v[0].reg.n,
-                .rm = v[1],
+                .op = &.{ 0x0f, 0x38, row[1] },
+                .reg = operands[0].reg.n,
+                .rm = operands[1],
                 .gather = true,
-                .vex = .{ .v = v[2].reg.n, .long = long, .w = r[2] == 8 },
+                .vex = .{ .v = operands[2].reg.n, .long = long, .w = row[2] == 8 },
             });
             return true;
         }
     }
-    for ([_]struct { []const u8, u8 }{ .{ "cvtpd2dq", 0xf2 }, .{ "cvttpd2dq", 0x66 } }) |r| {
-        if (eql(u8, bare, r[0])) {
-            try need(v.len == 2 and
-                isReg(v[0], .vector) and
-                v[0].reg.size == 16 and
-                (v[1] == .mem or isReg(v[1], .vector)));
-            const size = sizeOf(v[1]);
+    for ([_]struct { []const u8, u8 }{ .{ "cvtpd2dq", 0xf2 }, .{ "cvttpd2dq", 0x66 } }) |row| {
+        if (eql(u8, bare, row[0])) {
+            try need(operands.len == 2 and
+                isReg(operands[0], .vector) and
+                operands[0].reg.size == 16 and
+                (operands[1] == .mem or isReg(operands[1], .vector)));
+            const size = sizeOf(operands[1]);
             // With VEX the size of the memory decides.
             try need(size == 16 or (size == 32 and vex) or (size == 0 and !vex));
-            try emit(o, .{
-                .prefix = r[1],
+            try emit(out, .{
+                .prefix = row[1],
                 .op = "\x0f\xe6",
-                .reg = v[0].reg.n,
-                .rm = v[1],
+                .reg = operands[0].reg.n,
+                .rm = operands[1],
                 .vex = if (vex) .{ .long = size == 32 } else null,
             });
             return true;
         }
     }
     if (eql(u8, bare, "lddqu")) {
-        try need(v.len == 2 and isReg(v[0], .vector) and v[1] == .mem and (vex or v[0].reg.size == 16));
-        try sized(v[1], v[0].reg.size);
-        try emit(o, .{
+        try need(operands.len == 2 and
+            isReg(operands[0], .vector) and
+            operands[1] == .mem and
+            (vex or operands[0].reg.size == 16));
+        try sized(operands[1], operands[0].reg.size);
+        try emit(out, .{
             .prefix = 0xf2,
             .op = "\x0f\xf0",
-            .reg = v[0].reg.n,
-            .rm = v[1],
-            .vex = if (vex) .{ .long = v[0].reg.size == 32 } else null,
+            .reg = operands[0].reg.n,
+            .rm = operands[1],
+            .vex = if (vex) .{ .long = operands[0].reg.size == 32 } else null,
         });
         return true;
     }
     if (eql(u8, bare, "maskmovdqu")) {
-        try need(v.len == 2 and
-            isReg(v[0], .vector) and
-            isReg(v[1], .vector) and
-            v[0].reg.size == 16 and
-            v[1].reg.size == 16);
-        try emit(o, .{
+        try need(operands.len == 2 and
+            isReg(operands[0], .vector) and
+            isReg(operands[1], .vector) and
+            operands[0].reg.size == 16 and
+            operands[1].reg.size == 16);
+        try emit(out, .{
             .prefix = 0x66,
             .op = "\x0f\xf7",
-            .reg = v[0].reg.n,
-            .rm = v[1],
+            .reg = operands[0].reg.n,
+            .rm = operands[1],
             .vex = if (vex) .{} else null,
         });
         return true;
     }
     if (eql(u8, name, "vcvtps2ph")) {
-        try need(v.len == 3 and
-            (v[0] == .mem or (isReg(v[0], .vector) and v[0].reg.size == 16)) and
-            isReg(v[1], .vector) and
-            v[2] == .imm);
-        try sized(v[0], v[1].reg.size / 2);
-        try emit(o, .{
+        try need(operands.len == 3 and
+            (operands[0] == .mem or (isReg(operands[0], .vector) and operands[0].reg.size == 16)) and
+            isReg(operands[1], .vector) and
+            operands[2] == .imm);
+        try sized(operands[0], operands[1].reg.size / 2);
+        try emit(out, .{
             .prefix = 0x66,
             .op = "\x0f\x3a\x1d",
-            .reg = v[1].reg.n,
-            .rm = v[0],
-            .imm = .{ .value = v[2].imm, .size = 1 },
-            .vex = .{ .long = v[1].reg.size == 32 },
+            .reg = operands[1].reg.n,
+            .rm = operands[0],
+            .imm = .{ .value = operands[2].imm, .size = 1 },
+            .vex = .{ .long = operands[1].reg.size == 32 },
         });
         return true;
     }
     // SSE4a: a field by two numbers, its length and where it starts, or by a register that holds both.
     const extract = eql(u8, name, "extrq");
     if (extract or eql(u8, name, "insertq")) {
-        const registers: usize = if (extract and v.len == 3) 1 else 2;
-        try need(v.len == 2 or v.len == registers + 2);
-        for (v[0..registers]) |x| try need(isReg(x, .vector) and x.reg.size == 16);
+        const registers: usize = if (extract and operands.len == 3) 1 else 2;
+        try need(operands.len == 2 or operands.len == registers + 2);
+        for (operands[0..registers]) |x| try need(isReg(x, .vector) and x.reg.size == 16);
         const prefix: u8 = if (extract) 0x66 else 0xf2;
-        if (v.len == 2) {
-            try emit(o, .{ .prefix = prefix, .op = "\x0f\x79", .reg = v[0].reg.n, .rm = v[1] });
+        if (operands.len == 2) {
+            try emit(out, .{ .prefix = prefix, .op = "\x0f\x79", .reg = operands[0].reg.n, .rm = operands[1] });
         } else {
-            for (v[registers..]) |x| {
+            for (operands[registers..]) |x| {
                 try need(x == .imm);
                 try fits(x.imm, 1);
             }
-            const both = (v[registers].imm & 0xff) | (v[registers + 1].imm & 0xff) << 8;
-            try emit(o, .{
+            const both = (operands[registers].imm & 0xff) | (operands[registers + 1].imm & 0xff) << 8;
+            try emit(out, .{
                 .prefix = prefix,
                 .op = "\x0f\x78",
-                .reg = if (extract) 0 else v[0].reg.n,
-                .rm = v[registers - 1],
+                .reg = if (extract) 0 else operands[0].reg.n,
+                .rm = operands[registers - 1],
                 .imm = .{ .value = both, .size = 2 },
             });
         }
         return true;
     }
-    for ([_]struct { []const u8, u8, u8 }{ .{ "movntss", 0xf3, 4 }, .{ "movntsd", 0xf2, 8 } }) |r| {
-        if (eql(u8, name, r[0])) {
-            try need(v.len == 2 and v[0] == .mem and isReg(v[1], .vector) and v[1].reg.size == 16);
-            try sized(v[0], r[2]);
-            try emit(o, .{ .prefix = r[1], .op = "\x0f\x2b", .reg = v[1].reg.n, .rm = v[0] });
+    for ([_]struct { []const u8, u8, u8 }{ .{ "movntss", 0xf3, 4 }, .{ "movntsd", 0xf2, 8 } }) |row| {
+        if (eql(u8, name, row[0])) {
+            try need(operands.len == 2 and
+                operands[0] == .mem and
+                isReg(operands[1], .vector) and
+                operands[1].reg.size == 16);
+            try sized(operands[0], row[2]);
+            try emit(out, .{ .prefix = row[1], .op = "\x0f\x2b", .reg = operands[1].reg.n, .rm = operands[0] });
             return true;
         }
     }
-    for (vector_moves) |r| {
-        if (eql(u8, bare, r[0])) {
-            try need(v.len == 2);
-            const store = v[0] == .mem;
-            const reg = v[@intFromBool(store)];
-            const rm = v[@intFromBool(!store)];
+    for (vector_moves) |row| {
+        if (eql(u8, bare, row[0])) {
+            try need(operands.len == 2);
+            const store = operands[0] == .mem;
+            const reg = operands[@intFromBool(store)];
+            const rm = operands[@intFromBool(!store)];
             try need(isReg(reg, .vector) and (rm == .mem or isReg(rm, .vector)));
             const long = reg.reg.size == 32;
-            try need((!long or (vex and r[4] == 16)) and (rm != .reg or rm.reg.size == reg.reg.size));
+            try need((!long or (vex and row[4] == 16)) and (rm != .reg or rm.reg.size == reg.reg.size));
             // Between registers, one element joins a third register in VEX, and the halves have no form.
-            if (rm == .reg) try need(r[2] != 0 and r[0][3] != 'l' and r[0][3] != 'h' and !(vex and r[4] < 16));
-            if (vex and r[4] == 8 and r[1] == 0) try need(store);
-            const op = if (store) r[3] else r[2];
+            if (rm == .reg) try need(row[2] != 0 and row[0][3] != 'l' and row[0][3] != 'h' and !(vex and row[4] < 16));
+            if (vex and row[4] == 8 and row[1] == 0) try need(store);
+            const op = if (store) row[3] else row[2];
             try need(op != 0);
-            try sized(rm, if (long) 32 else r[4]);
-            try emit(o, .{
-                .prefix = r[1],
+            try sized(rm, if (long) 32 else row[4]);
+            try emit(out, .{
+                .prefix = row[1],
                 .op = &.{ 0x0f, op },
                 .reg = reg.reg.n,
                 .rm = rm,
@@ -1667,27 +1717,27 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         }
     }
     if (eql(u8, name, "movntdqa")) {
-        try need(v.len == 2 and isReg(v[0], .vector) and v[1] == .mem);
-        try emit(o, .{ .prefix = 0x66, .op = "\x0f\x38\x2a", .reg = v[0].reg.n, .rm = v[1] });
+        try need(operands.len == 2 and isReg(operands[0], .vector) and operands[1] == .mem);
+        try emit(out, .{ .prefix = 0x66, .op = "\x0f\x38\x2a", .reg = operands[0].reg.n, .rm = operands[1] });
         return true;
     }
     if (eql(u8, name, "movnti")) {
-        try need(v.len == 2 and v[0] == .mem and isGp(v[1]) and v[1].reg.size >= 4);
-        try sized(v[0], v[1].reg.size);
-        try emit(o, .{ .op = "\x0f\xc3", .size = v[1].reg.size, .reg = v[1].reg.n, .rm = v[0] });
+        try need(operands.len == 2 and operands[0] == .mem and isGp(operands[1]) and operands[1].reg.size >= 4);
+        try sized(operands[0], operands[1].reg.size);
+        try emit(out, .{ .op = "\x0f\xc3", .size = operands[1].reg.size, .reg = operands[1].reg.n, .rm = operands[0] });
         return true;
     }
     if (eql(u8, name, "movd") or eql(u8, name, "movq")) {
-        try need(v.len == 2);
+        try need(operands.len == 2);
         const size: u8 = if (name[3] == 'd') 4 else 8;
-        const to = isReg(v[0], .vector);
-        const reg = v[@intFromBool(!to)];
-        const rm = v[@intFromBool(to)];
+        const to = isReg(operands[0], .vector);
+        const reg = operands[@intFromBool(!to)];
+        const rm = operands[@intFromBool(to)];
         try need(isReg(reg, .vector) and reg.reg.size == 16);
         try sized(rm, size);
         if (size == 8 and (rm == .mem or isReg(rm, .vector))) {
             const load = to;
-            try emit(o, .{
+            try emit(out, .{
                 .prefix = if (load) 0xf3 else 0x66,
                 .op = if (load) "\x0f\x7e" else "\x0f\xd6",
                 .reg = reg.reg.n,
@@ -1696,7 +1746,7 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
             return true;
         }
         try need(rm == .mem or (isGp(rm) and (rm.reg.size == size or (rm.reg.size == 8 and size == 4))));
-        try emit(o, .{
+        try emit(out, .{
             .prefix = 0x66,
             .op = if (to) "\x0f\x6e" else "\x0f\x7e",
             .size = if (rm == .reg) rm.reg.size else size,
@@ -1711,23 +1761,33 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         .{ "cvtsi2ss", 0xf3, 0x2a, false, 4 }, .{ "cvtsi2sd", 0xf2, 0x2a, false, 8 },
         .{ "cvttss2si", 0xf3, 0x2c, true, 4 }, .{ "cvttsd2si", 0xf2, 0x2c, true, 8 },
         .{ "cvtss2si", 0xf3, 0x2d, true, 4 },  .{ "cvtsd2si", 0xf2, 0x2d, true, 8 },
-    }) |r| {
-        if (eql(u8, name, r[0])) {
-            try need(v.len == 2);
-            if (r[3]) {
-                try need(isGp(v[0]) and v[0].reg.size >= 4 and (v[1] == .mem or isReg(v[1], .vector)));
-                try sized(v[1], r[4]);
-                try emit(o, .{
-                    .prefix = r[1],
-                    .op = &.{ 0x0f, r[2] },
-                    .size = v[0].reg.size,
-                    .reg = v[0].reg.n,
-                    .rm = v[1],
+    }) |row| {
+        if (eql(u8, name, row[0])) {
+            try need(operands.len == 2);
+            if (row[3]) {
+                try need(isGp(operands[0]) and
+                    operands[0].reg.size >= 4 and
+                    (operands[1] == .mem or isReg(operands[1], .vector)));
+                try sized(operands[1], row[4]);
+                try emit(out, .{
+                    .prefix = row[1],
+                    .op = &.{ 0x0f, row[2] },
+                    .size = operands[0].reg.size,
+                    .reg = operands[0].reg.n,
+                    .rm = operands[1],
                 });
             } else {
-                const size = sizeOf(v[1]);
-                try need(isReg(v[0], .vector) and (v[1] == .mem or isGp(v[1])) and (size == 4 or size == 8));
-                try emit(o, .{ .prefix = r[1], .op = &.{ 0x0f, r[2] }, .size = size, .reg = v[0].reg.n, .rm = v[1] });
+                const size = sizeOf(operands[1]);
+                try need(isReg(operands[0], .vector) and
+                    (operands[1] == .mem or isGp(operands[1])) and
+                    (size == 4 or size == 8));
+                try emit(out, .{
+                    .prefix = row[1],
+                    .op = &.{ 0x0f, row[2] },
+                    .size = size,
+                    .reg = operands[0].reg.n,
+                    .rm = operands[1],
+                });
             }
             return true;
         }
@@ -1743,19 +1803,21 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         if (eql(u8, bare, shift[0])) {
             _, const immediate, const digit, const variable = shift;
             // With VEX the result is a register of its own.
-            try need(v.len == @as(usize, if (vex) 3 else 2) and isReg(v[0], .vector) and (vex or v[0].reg.size == 16));
-            const long = v[0].reg.size == 32;
-            const from = v[v.len - 2];
-            const by = v[v.len - 1];
-            try need(isReg(from, .vector) and from.reg.size == v[0].reg.size);
+            try need(operands.len == @as(usize, if (vex) 3 else 2) and
+                isReg(operands[0], .vector) and
+                (vex or operands[0].reg.size == 16));
+            const long = operands[0].reg.size == 32;
+            const from = operands[operands.len - 2];
+            const by = operands[operands.len - 1];
+            try need(isReg(from, .vector) and from.reg.size == operands[0].reg.size);
             if (by == .imm) {
-                try emit(o, .{
+                try emit(out, .{
                     .prefix = 0x66,
                     .op = &.{ 0x0f, immediate },
                     .reg = digit,
                     .rm = from,
                     .imm = .{ .value = by.imm, .size = 1 },
-                    .vex = if (vex) .{ .v = v[0].reg.n, .long = long } else null,
+                    .vex = if (vex) .{ .v = operands[0].reg.n, .long = long } else null,
                 });
             } else {
                 // The count has 16 bytes whatever the result has.
@@ -1763,10 +1825,10 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
                 try need(by == .mem or (isReg(by, .vector) and by.reg.size == 16));
                 try sized(by, 16);
 
-                try emit(o, .{
+                try emit(out, .{
                     .prefix = 0x66,
                     .op = &.{ 0x0f, opcode },
-                    .reg = v[0].reg.n,
+                    .reg = operands[0].reg.n,
                     .rm = by,
                     .vex = if (vex) .{ .v = from.reg.n, .long = long } else null,
                 });
@@ -1776,17 +1838,17 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     }
     for ([_][]const u8{ "pmovmskb", "movmskps", "movmskpd" }, 0..) |x, i| {
         if (eql(u8, bare, x)) {
-            try need(v.len == 2 and
-                isGp(v[0]) and
-                v[0].reg.size >= 4 and
-                isReg(v[1], .vector) and
-                (vex or v[1].reg.size == 16));
-            try emit(o, .{
+            try need(operands.len == 2 and
+                isGp(operands[0]) and
+                operands[0].reg.size >= 4 and
+                isReg(operands[1], .vector) and
+                (vex or operands[1].reg.size == 16));
+            try emit(out, .{
                 .prefix = if (i == 1) 0 else 0x66,
                 .op = if (i == 0) "\x0f\xd7" else "\x0f\x50",
-                .reg = v[0].reg.n,
-                .rm = v[1],
-                .vex = if (vex) .{ .long = v[1].reg.size == 32 } else null,
+                .reg = operands[0].reg.n,
+                .rm = operands[1],
+                .vex = if (vex) .{ .long = operands[1].reg.size == 32 } else null,
             });
             return true;
         }
@@ -1794,23 +1856,23 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     // `vfmadd213sd`: the order chooses 0x90, 0xa0 or 0xb0.
     const Fused = struct { []const u8, u8 };
     if (vex) {
-        for ([_]Fused{ .{ "fmadd", 8 }, .{ "fmsub", 10 }, .{ "fnmadd", 12 }, .{ "fnmsub", 14 } }) |r| {
-            if (std.mem.startsWith(u8, bare, r[0])) {
-                const tail = bare[r[0].len..];
+        for ([_]Fused{ .{ "fmadd", 8 }, .{ "fmsub", 10 }, .{ "fnmadd", 12 }, .{ "fnmsub", 14 } }) |row| {
+            if (std.mem.startsWith(u8, bare, row[0])) {
+                const tail = bare[row[0].len..];
                 if (tail.len != 5 and tail.len != 2) return false;
                 const kind = tail[tail.len - 2 ..];
                 const double = kind[1] == 'd';
                 const scalar = kind[0] == 's';
                 if ((!double and kind[1] != 's') or (!scalar and kind[0] != 'p')) return false;
-                try need(v.len == @as(usize, if (tail.len == 5) 3 else 4) and
-                    isReg(v[0], .vector) and
-                    isReg(v[1], .vector) and
-                    v[1].reg.size == v[0].reg.size);
-                const long = v[0].reg.size == 32;
+                try need(operands.len == @as(usize, if (tail.len == 5) 3 else 4) and
+                    isReg(operands[0], .vector) and
+                    isReg(operands[1], .vector) and
+                    operands[1].reg.size == operands[0].reg.size);
+                const long = operands[0].reg.size == 32;
                 try need(!long or !scalar);
-                const size: u8 = if (!scalar) v[0].reg.size else if (double) 8 else 4;
-                for (v[2..]) |x| {
-                    try need(x == .mem or (isReg(x, .vector) and x.reg.size == v[0].reg.size));
+                const size: u8 = if (!scalar) operands[0].reg.size else if (double) 8 else 4;
+                for (operands[2..]) |x| {
+                    try need(x == .mem or (isReg(x, .vector) and x.reg.size == operands[0].reg.size));
                     try sized(x, size);
                 }
                 if (tail.len == 5) {
@@ -1822,31 +1884,31 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
                         0xb0
                     else
                         return false;
-                    try emit(o, .{
+                    try emit(out, .{
                         .prefix = 0x66,
-                        .op = &.{ 0x0f, 0x38, order + r[1] + @intFromBool(scalar) },
-                        .reg = v[0].reg.n,
-                        .rm = v[2],
-                        .vex = .{ .v = v[1].reg.n, .long = long, .w = double },
+                        .op = &.{ 0x0f, 0x38, order + row[1] + @intFromBool(scalar) },
+                        .reg = operands[0].reg.n,
+                        .rm = operands[2],
+                        .vex = .{ .v = operands[1].reg.n, .long = long, .w = double },
                     });
                 } else {
                     // Four operands: one of the last two is in the immediate, and W says which.
-                    const swap = v[2] == .mem;
-                    try need(!swap or v[3] == .reg);
+                    const swap = operands[2] == .mem;
+                    try need(!swap or operands[3] == .reg);
                     const op: u8 = ([_]u8{
                         0x68,
                         0x6c,
                         0x78,
                         0x7c,
-                    })[(r[1] - 8) / 2] + @as(u8, if (scalar) 2 else 0) + @intFromBool(double);
-                    const in = v[if (swap) 3 else 2].reg.n;
-                    try emit(o, .{
+                    })[(row[1] - 8) / 2] + @as(u8, if (scalar) 2 else 0) + @intFromBool(double);
+                    const in = operands[if (swap) 3 else 2].reg.n;
+                    try emit(out, .{
                         .prefix = 0x66,
                         .op = &.{ 0x0f, 0x3a, op },
-                        .reg = v[0].reg.n,
-                        .rm = v[if (swap) 2 else 3],
+                        .reg = operands[0].reg.n,
+                        .rm = operands[if (swap) 2 else 3],
                         .imm = .{ .value = @as(i128, in) << 4, .size = 1 },
-                        .vex = .{ .v = v[1].reg.n, .long = long, .w = !swap },
+                        .vex = .{ .v = operands[1].reg.n, .long = long, .w = !swap },
                     });
                 }
                 return true;

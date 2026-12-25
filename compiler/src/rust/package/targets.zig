@@ -9,6 +9,8 @@ const Io = std.Io;
 const Table = toml.Table;
 const fmt = std.fmt;
 const mem = std.mem;
+
+const build_name = "build";
 const Targets = std.ArrayList(m.Target);
 
 pub fn discover(a: A, io: Io, src: S, p: m.Package) ![]const m.Target {
@@ -87,7 +89,7 @@ pub fn laid(a: A, io: Io, package: S, l: Layout) ![]const m.Target {
     defer dir.close(io);
     const source: Source = .{ .a = a, .io = io, .dir = dir, .package = .{ .name = l.library, .version = "" } };
     var out: Targets = .empty;
-    if (try source.default("build")) |path| {
+    if (try source.default(build_name)) |path| {
         try out.append(a, .{ .kind = .build, .name = "build-script-build", .path = path });
     }
     if (l.lib) |path| try out.append(a, .{ .kind = .lib, .name = l.library, .path = path });
@@ -206,11 +208,11 @@ const Source = struct {
         const path: S = blk: {
             // Even build=false cannot hide a script in this edition.
             if (self.package.edition == .blaze2027) {
-                if (try self.default("build")) |found| break :blk found;
+                if (try self.default(build_name)) |found| break :blk found;
             }
-            if (pkg.field("build")) |field| {
+            if (pkg.field(build_name)) |field| {
                 if (field.quoted) break :blk try self.explicit(field.value);
-                if (!try flag(pkg, "build", true)) return null;
+                if (!try flag(pkg, build_name, true)) return null;
                 break :blk try self.explicit("build.rs");
             }
             if (!try self.file("build.rs")) return null;

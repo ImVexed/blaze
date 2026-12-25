@@ -9,6 +9,9 @@ const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const process = std.process;
 const testing = std.testing;
+
+const text_segment = "__TEXT";
+const data_segment = "__DATA";
 // Mach-O 64-bit ARM64 constants
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
@@ -216,11 +219,11 @@ pub const Segment = struct {
         var own = true;
         for (sections) |s| {
             if (s.len == 0) continue;
-            if (mem.eql(u8, s.segment, "__TEXT") == s.global) return error.UnsupportedSegment;
+            if (mem.eql(u8, s.segment, text_segment) == s.global) return error.UnsupportedSegment;
             if (!s.global) continue;
             if (s.at < end or @as(u64, s.at) + s.len > globals - template) return error.ImageTooLarge;
             defer end = @as(u64, s.at) + s.len;
-            if (mem.eql(u8, s.segment, "__DATA")) {
+            if (mem.eql(u8, s.segment, data_segment)) {
                 own = false;
                 continue;
             }
@@ -245,7 +248,7 @@ pub const Segment = struct {
         if (out.items.len != 0 and out.items[0].start != 0) {
             try out.insert(a, 0, .{ .name = "__DATA_CONST", .start = 0, .end = out.items[0].start });
         }
-        try out.append(a, .{ .name = "__DATA", .start = start, .end = links + alignUp64(globals, PAGE_SIZE) });
+        try out.append(a, .{ .name = data_segment, .start = start, .end = links + alignUp64(globals, PAGE_SIZE) });
         return out.toOwnedSlice(a);
     }
 };
@@ -653,9 +656,9 @@ pub const Image = struct {
 
         // 3. LC_SEGMENT_64 __TEXT (+ section __text)
         w.u32Le(LC_SEGMENT_64);
-        const text_sections = @as(u32, if (self.unwind != null) 3 else 1) + named(self.sections, "__TEXT");
+        const text_sections = @as(u32, if (self.unwind != null) 3 else 1) + named(self.sections, text_segment);
         w.u32Le(seg_cmd_size + sect_size * text_sections);
-        w.fixedName("__TEXT");
+        w.fixedName(text_segment);
         w.u64Le(PAGEZERO_SIZE); // vmaddr
         w.u64Le(text_seg_size); // vmsize
         w.u64Le(0); // fileoff
@@ -667,7 +670,7 @@ pub const Image = struct {
 
         // section_64 __text
         w.fixedName("__text");
-        w.fixedName("__TEXT");
+        w.fixedName(text_segment);
         w.u64Le(PAGEZERO_SIZE + code_off); // addr
         w.u64Le(code_len); // size
         w.u32Le(@intCast(code_off)); // offset
@@ -702,7 +705,7 @@ pub const Image = struct {
                 "__eh_frame",
             }, [_]u64{ u.index, u.frames }, [_]u64{ u.index_size, u.frames_size }) |name, offset, size| {
                 w.fixedName(name);
-                w.fixedName("__TEXT");
+                w.fixedName(text_segment);
                 w.u64Le(PAGEZERO_SIZE + offset);
                 w.u64Le(size);
                 w.u32Le(@intCast(offset));
@@ -805,7 +808,7 @@ pub const Image = struct {
         }
         if (initialized) {
             w.fixedName("__data");
-            w.fixedName("__DATA");
+            w.fixedName(data_segment);
             w.u64Le(self.globalsAddress() + skip);
             w.u64Le(self.globals_len - template - skip);
             w.u32Le(@intCast(text_seg_size + got_file_size + skip));
@@ -816,7 +819,7 @@ pub const Image = struct {
             if (template != 0) {
                 thread_section(
                     w,
-                    "__DATA",
+                    data_segment,
                     "__thread_data",
                     globals_end - template,
                     template,
@@ -825,13 +828,13 @@ pub const Image = struct {
                 );
             }
             if (t.zeros != 0) {
-                thread_section(w, "__DATA", "__thread_bss", globals_end, t.zeros, 0, S_THREAD_LOCAL_ZEROFILL);
+                thread_section(w, data_segment, "__thread_bss", globals_end, t.zeros, 0, S_THREAD_LOCAL_ZEROFILL);
             }
         }
 
         // section_64 __bss
         w.fixedName("__bss");
-        w.fixedName("__DATA");
+        w.fixedName(data_segment);
         w.u64Le(bss_vmaddr); // addr
         w.u64Le(bss_size); // size
         w.u32Le(0); // offset

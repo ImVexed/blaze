@@ -12,6 +12,7 @@ const mem = std.mem;
 const testing = std.testing;
 
 pub const path = "compiler/know.md";
+const gone = "is gone";
 const max_file = 64 * 1024 * 1024;
 
 /// One condition on the tree, written `holds: <file> has|lacks `text``.
@@ -309,16 +310,16 @@ pub fn command(a: Allocator, io: Io, start: Io.Dir, args: []const Bytes, out: *I
         try out.print("{s}:{d}: no longer holds: {s}\n  {s} ", .{ path, b.fact.line, b.fact.claim, b.check.file });
         switch (b.check.want) {
             .tests => |row| if (row.len == 0)
-                try out.writeAll("is gone")
+                try out.writeAll(gone)
             else
                 try out.print("missing test for {s}", .{row}),
-            .exists => try out.writeAll("is gone"),
+            .exists => try out.writeAll(gone),
             .has => |t| if (try tree.read(b.check.file) == null)
-                try out.writeAll("is gone")
+                try out.writeAll(gone)
             else
                 try out.print("no longer has `{s}`", .{t}),
             .lacks => |t| if (try tree.read(b.check.file) == null)
-                try out.writeAll("is gone")
+                try out.writeAll(gone)
             else
                 try out.print("now has `{s}`", .{t}),
         }

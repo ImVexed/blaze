@@ -7,6 +7,8 @@ const S = []const u8;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 
+const build_word = "build";
+
 pub const usage =
     \\dev join-check LEDGER [OUT]   what a join of branches must pass before it is pushed, about 15 minutes
     \\  LEDGER: the last full score. OUT: every log (default /tmp/blaze-join-check). JOBS=4 threads.
@@ -62,7 +64,7 @@ const Report = struct {
     /// False when it failed, and then that is a part.
     fn build(p: *Report, failure: S, step: S, prefix: S) !bool {
         p.d.run(.{
-            .argv = try p.d.self(&.{ "zig", "build", step, "--prefix", try p.file(prefix) }),
+            .argv = try p.d.self(&.{ "zig", build_word, step, "--prefix", try p.file(prefix) }),
             .cwd = p.d.compiler,
             .log = try p.file(try p.d.fmt("{s}.log", .{prefix})),
             .tail = 20,
@@ -169,7 +171,7 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
         .base = base,
         .out = out,
         .judge = judge,
-        .ladder = try d.path(&.{ out, "build", "bin", "blaze-ladder" }),
+        .ladder = try d.path(&.{ out, build_word, "bin", "blaze-ladder" }),
     };
     try d.env.put("ZIG_SLOT", "1");
     if (judge) return p.scores();
@@ -183,7 +185,7 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
     var checks: [targets.len]r.Step = undefined;
     for (&checks, targets) |*step, target| {
         step.* = .{
-            .argv = try d.self(&.{ "zig", "build", "check", try d.fmt("-Dtarget={s}", .{target}) }),
+            .argv = try d.self(&.{ "zig", build_word, "check", try d.fmt("-Dtarget={s}", .{target}) }),
             .cwd = d.compiler,
             .log = try p.file(try d.fmt("check-{s}", .{target})),
         };
@@ -196,7 +198,7 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
 
     // `dev fast` translates its tests, so what needs the sandbox or the Mac's own code runs in a native build.
     var native: ArrayList(S) = .empty;
-    try native.appendSlice(d.a, try d.self(&.{ "zig", "build", "test" }));
+    try native.appendSlice(d.a, try d.self(&.{ "zig", build_word, "test" }));
     for ([_]S{
         "codegen",  "rust.ext_comptime", "rust.mono", "rust.code", "rust.host",
         "project.", "fast.",             "ir.",       "link",
@@ -210,7 +212,7 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
     try p.stage("tests", &tests);
     try first(d, &tests, "FAIL", true);
 
-    if (!try p.build("the ladder does not build", "ladder-score", "build")) return p.end();
+    if (!try p.build("the ladder does not build", "ladder-score", build_word)) return p.end();
     if (!try p.build("the unoptimised ladder does not build", "ladder-dev", "dev")) return p.end();
     try mains.wait(d);
     try p.stage(

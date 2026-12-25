@@ -10,6 +10,8 @@ const Operand = x86.Operand;
 const eql = std.mem.eql;
 const mem = std.mem;
 
+const blanks = " \t";
+
 fn need(ok: bool) Error!void {
     if (!ok) return error.InvalidOperands;
 }
@@ -200,7 +202,7 @@ fn flow(o: *asmr.Output, name: []const u8, lows: []const []const u8, names: []co
     var to: Operand = undefined;
     if (lows[0][0] == '*') {
         try need(!near);
-        const low = mem.trimStart(u8, lows[0][1..], " \t");
+        const low = mem.trimStart(u8, lows[0][1..], blanks);
         to = try operand(low, names[0][names[0].len - low.len ..]);
         try need(to == .mem or to == .reg);
     } else {
@@ -223,26 +225,26 @@ fn operand(low: []const u8, text: []const u8) Error!Operand {
     if (s[0] == '%') {
         const colon = mem.findScalar(u8, s, ':') orelse
             return .{ .reg = x86.register(s[1..]) orelse return error.InvalidOperands };
-        const r = x86.register(mem.trimEnd(u8, s[1..colon], " \t")) orelse return error.InvalidOperands;
+        const r = x86.register(mem.trimEnd(u8, s[1..colon], blanks)) orelse return error.InvalidOperands;
         try need(r.class == .segment);
         m.segment = x86.segments[r.n];
-        s = mem.trimStart(u8, s[colon + 1 ..], " \t");
+        s = mem.trimStart(u8, s[colon + 1 ..], blanks);
         t = t[t.len - s.len ..];
     }
     if (s.len != 0 and s[s.len - 1] == '}') {
         const open = mem.findLast(u8, s, "{1to") orelse return error.InvalidOperands;
         m.times = std.fmt.parseInt(u8, s[open + 4 .. s.len - 1], 10) catch return error.InvalidOperands;
         try need(m.times != 0);
-        s = mem.trimEnd(u8, s[0..open], " \t");
+        s = mem.trimEnd(u8, s[0..open], blanks);
         t = t[0..s.len];
     }
     if (s.len != 0 and s[s.len - 1] == ')') {
         if (mem.findScalarLast(u8, s, '(')) |open| {
-            const inner = mem.trim(u8, s[open + 1 .. s.len - 1], " \t");
+            const inner = mem.trim(u8, s[open + 1 .. s.len - 1], blanks);
             // `8(%rax)`, where `(8 + 8)` is a number.
             if (inner.len != 0 and (inner[0] == '%' or inner[0] == ',')) {
                 try address(&m, inner);
-                s = mem.trimEnd(u8, s[0..open], " \t");
+                s = mem.trimEnd(u8, s[0..open], blanks);
                 t = t[0..s.len];
                 if (s.len == 0) return .{ .mem = m };
             }

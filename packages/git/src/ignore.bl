@@ -8,7 +8,11 @@
 #![blaze::limit(io)]
 
 use blaze_memchr::memchr;
-use blaze_own::{Alloc, cap::{String, Vec}, planted::Planted};
+use blaze_own::{
+    Alloc,
+    cap::{String, Vec},
+    planted::Planted,
+};
 
 use crate::guarded::{Guarded, Scratch, guard};
 use crate::{GitStatusPlant, Limits};
@@ -69,12 +73,7 @@ impl<'a> IgnoreStack<'a> {
         self.global_exclude = Some(rules);
     }
 
-    pub fn add_folder_gitignore(
-        &mut self,
-        base_dir: &str,
-        bytes: &[u8],
-        plant: impl Planted<GitStatusPlant>,
-    ) {
+    pub fn add_folder_gitignore(&mut self, base_dir: &str, bytes: &[u8], plant: impl Planted<GitStatusPlant>) {
         if !base_dir.is_empty() && !crate::valid_entry_path(base_dir.as_bytes(), 0o040000) {
             self.rules_capped = true;
             return;
@@ -96,23 +95,16 @@ impl<'a> IgnoreStack<'a> {
                         return;
                     }
                     self.remaining_bytes -= base_dir.len();
-                    self.folders.0.insert_shift(
-                        at,
-                        IgnoreFile {
-                            base_dir: guard(String::from_str(base_dir), alloc),
-                            rules,
-                        },
-                    );
+                    self.folders
+                        .0
+                        .insert_shift(at, IgnoreFile { base_dir: guard(String::from_str(base_dir), alloc), rules });
                 }
             }
         }
     }
 
-    fn parse_rules(
-        &mut self,
-        bytes: &[u8],
-        plant: impl Planted<GitStatusPlant>,
-    ) -> Scratch<'a, IgnoreRule<'a>> using alloc: Alloc<'a> {
+    fn parse_rules(&mut self, bytes: &[u8], plant: impl Planted<GitStatusPlant>) -> Scratch<'a, IgnoreRule<'a>>
+    using alloc: Alloc<'a> {
         let mut out = Scratch::new();
         for line in crate::metadata_lines(bytes) {
             if line.len() > self.remaining_bytes {
@@ -147,8 +139,7 @@ impl<'a> IgnoreStack<'a> {
         // Root first, then each directory prefix in increasing order of precedence.
         for end in core::iter::once(0).chain(blaze_memchr::memchr_iter(b'/', path.as_bytes())) {
             let Some(base) = path.get(..end) else { return ignored };
-            if let Ok(idx) = self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base.as_bytes()))
-            {
+            if let Ok(idx) = self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base.as_bytes())) {
                 let Some(folder) = self.folders.0.get(idx) else { return ignored };
                 if let Some(val) = eval_rules(&folder.rules, base, path, is_dir) {
                     ignored = val;
@@ -160,11 +151,7 @@ impl<'a> IgnoreStack<'a> {
 }
 
 fn eval_rules(rules: &[IgnoreRule<'_>], base: &str, path: &str, is_dir: bool) -> Option<bool> {
-    let rel = if base.is_empty() {
-        path
-    } else {
-        path.strip_prefix(base)?.strip_prefix('/')?
-    };
+    let rel = if base.is_empty() { path } else { path.strip_prefix(base)?.strip_prefix('/')? };
     let mut matched = None;
     for rule in rules {
         if rule.only_dir && !is_dir {
@@ -177,10 +164,8 @@ fn eval_rules(rules: &[IgnoreRule<'_>], base: &str, path: &str, is_dir: bool) ->
     matched
 }
 
-fn parse_rule_line<'a>(
-    raw: &[u8],
-    plant: impl Planted<GitStatusPlant>,
-) -> Option<IgnoreRule<'a>> using alloc: Alloc<'a> {
+fn parse_rule_line<'a>(raw: &[u8], plant: impl Planted<GitStatusPlant>) -> Option<IgnoreRule<'a>> using alloc: Alloc<'a>
+{
     // Strip UTF-8 BOM on line 1 if present.
     let raw = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw);
     if *raw.first()? == b'#' {
@@ -225,22 +210,12 @@ fn parse_rule_line<'a>(
     let literal = !stripped.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
     let mut pattern = Scratch::with_capacity(stripped.len());
     pattern.extend_from_slice(stripped);
-    Some(IgnoreRule {
-        negated,
-        only_dir,
-        anchored,
-        literal,
-        pattern,
-    })
+    Some(IgnoreRule { negated, only_dir, anchored, literal, pattern })
 }
 
 fn rule_matches(rule: &IgnoreRule<'_>, rel: &str) -> bool {
     let pat = rule.pattern.as_slice();
-    let target = if rule.anchored {
-        rel.as_bytes()
-    } else {
-        rel.rsplit('/').next().unwrap_or(rel).as_bytes()
-    };
+    let target = if rule.anchored { rel.as_bytes() } else { rel.rsplit('/').next().unwrap_or(rel).as_bytes() };
     if rule.literal { target == pat } else { glob_match(pat, target) }
 }
 
@@ -251,16 +226,16 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     // Only the latest **/ needs a retry point. It can absorb every complete
     // segment that a retry of an earlier **/ could have skipped.
     let mut globstar = None;
-    let mut pi = 0usize;
-    let mut ti = 0usize;
+    let mut pat_pos = 0usize;
+    let mut text_pos = 0usize;
     let mut star_pi: Option<usize> = None;
     let mut star_ti: usize = 0;
 
-    while let Some(&ch) = text.get(ti) {
+    while let Some(&ch) = text.get(text_pos) {
         // Handle `**` segment wildcard.
-        if pat.get(pi..).is_some_and(|tail| tail.starts_with(b"**")) {
-            let at_start = pi == 0 || pat.get(pi - 1) == Some(&b'/');
-            let after = pi + 2;
+        if pat.get(pat_pos..).is_some_and(|tail| tail.starts_with(b"**")) {
+            let at_start = pat_pos == 0 || pat.get(pat_pos - 1) == Some(&b'/');
+            let after = pat_pos + 2;
             let at_end = after == pat.len() || pat.get(after) == Some(&b'/');
             if at_start && at_end {
                 if after == pat.len() {
@@ -268,43 +243,43 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
                     return true;
                 }
                 // `**/` matches zero or more path segments.
-                pi = after + 1;
-                globstar = Some((pi, ti));
+                pat_pos = after + 1;
+                globstar = Some((pat_pos, text_pos));
                 star_pi = None;
                 continue;
             }
         }
 
-        if let Some(&token) = pat.get(pi) {
+        if let Some(&token) = pat.get(pat_pos) {
             match token {
-                b'\\' if pi + 1 < pat.len() => {
-                    if pat.get(pi + 1) == Some(&ch) {
-                        pi += 2;
-                        ti += 1;
+                b'\\' if pat_pos + 1 < pat.len() => {
+                    if pat.get(pat_pos + 1) == Some(&ch) {
+                        pat_pos += 2;
+                        text_pos += 1;
                         continue;
                     }
                 }
                 b'*' => {
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    pi += 1;
+                    star_pi = Some(pat_pos);
+                    star_ti = text_pos;
+                    pat_pos += 1;
                     continue;
                 }
                 b'?' if ch != b'/' => {
-                    pi += 1;
-                    ti += 1;
+                    pat_pos += 1;
+                    text_pos += 1;
                     continue;
                 }
                 b'[' if ch != b'/' => {
-                    if let Some((true, next_pi)) = match_char_class(pat, pi + 1, ch) {
-                        pi = next_pi;
-                        ti += 1;
+                    if let Some((true, next_pi)) = match_char_class(pat, pat_pos + 1, ch) {
+                        pat_pos = next_pi;
+                        text_pos += 1;
                         continue;
                     }
                 }
                 b if b == ch => {
-                    pi += 1;
-                    ti += 1;
+                    pat_pos += 1;
+                    text_pos += 1;
                     continue;
                 }
                 _ => {}
@@ -315,16 +290,16 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
             // Single `*` never crosses `/`.
             if text.get(star_ti).is_some_and(|&b| b != b'/') {
                 star_ti += 1;
-                ti = star_ti;
-                pi = sp + 1;
+                text_pos = star_ti;
+                pat_pos = sp + 1;
                 continue;
             }
         }
         if let Some((resume, start)) = globstar {
             if let Some(slash) = text.get(start..).and_then(|tail| memchr(b'/', tail)) {
-                ti = start + slash + 1;
-                pi = resume;
-                globstar = Some((pi, ti));
+                text_pos = start + slash + 1;
+                pat_pos = resume;
+                globstar = Some((pat_pos, text_pos));
                 star_pi = None;
                 continue;
             }
@@ -333,16 +308,16 @@ pub fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     }
 
     // Consume trailing `*` or `/**` or `**`.
-    while pi < pat.len() {
-        if pat.get(pi) == Some(&b'*') {
-            pi += 1;
-        } else if pat.get(pi..) == Some(b"/**".as_slice()) {
-            pi += 3;
+    while pat_pos < pat.len() {
+        if pat.get(pat_pos) == Some(&b'*') {
+            pat_pos += 1;
+        } else if pat.get(pat_pos..) == Some(b"/**".as_slice()) {
+            pat_pos += 3;
         } else {
             break;
         }
     }
-    pi == pat.len()
+    pat_pos == pat.len()
 }
 
 fn match_char_class(pat: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {

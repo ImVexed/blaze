@@ -23,6 +23,8 @@ const A = std.mem.Allocator;
 const Key = paths.Key;
 const ArrayList = std.ArrayList;
 const math = std.math;
+
+const live_state = "live";
 const none = math.maxInt(u32);
 
 /// `q` is null for a body without items.
@@ -340,7 +342,7 @@ fn Pass(comptime Q: type) type {
 
         fn dynamic(s: *const S, id: u32) bool {
             const bit = s.nodes.items[id].bit;
-            return s.bitOf("live", bit) and s.bitOf("gone", bit);
+            return s.bitOf(live_state, bit) and s.bitOf("gone", bit);
         }
 
         /// Something below was taken on its own.
@@ -354,7 +356,7 @@ fn Pass(comptime Q: type) type {
         /// Whether a drop of a part that may be live has something to end.
         fn owes(s: *S, id: u32) anyerror!bool {
             const node = s.nodes.items[id];
-            if (!s.bitOf("live", node.bit)) return false;
+            if (!s.bitOf(live_state, node.bit)) return false;
             var it: Masks = .{ .at = node.bit, .end = node.end };
             while (it.next()) |m| {
                 if (~s.states.get(m.word).live & m.bits != 0) break;
@@ -366,7 +368,7 @@ fn Pass(comptime Q: type) type {
                     if (try s.unnamed(id)) break :blk true;
                     var child = node.first;
                     while (child != none) : (child = s.nodes.items[child].next) {
-                        if (s.bitOf("live", s.nodes.items[child].bit) and
+                        if (s.bitOf(live_state, s.nodes.items[child].bit) and
                             try s.owesField(child, id, s.variantOf(child)))
                         {
                             break :blk true;
@@ -451,7 +453,7 @@ fn Pass(comptime Q: type) type {
             if (s.phase == .emit and s.flags != 0) {
                 for (s.order[node.bit..node.end]) |i| {
                     const n = s.nodes.items[i];
-                    const known = if (live) !s.bitOf("gone", n.bit) else !s.bitOf("live", n.bit);
+                    const known = if (live) !s.bitOf("gone", n.bit) else !s.bitOf(live_state, n.bit);
                     if (n.flag) |f| if (!known) try s.writeFlag(f, live, o);
                 }
             }
@@ -701,7 +703,7 @@ fn Pass(comptime Q: type) type {
                 // The enum's flag speaks for a variant: only fields are taken.
                 if (node.division != .variant) {
                     try s.ask(child);
-                } else if (s.bitOf("live", s.nodes.items[child].bit) and s.divided(child)) {
+                } else if (s.bitOf(live_state, s.nodes.items[child].bit) and s.divided(child)) {
                     try s.askParts(child);
                 }
             }
@@ -906,7 +908,7 @@ fn Pass(comptime Q: type) type {
             const start = s.cursor();
             for (s.order[s.nodes.items[id].bit..s.nodes.items[id].end]) |i| {
                 const n = s.nodes.items[i];
-                if (n.flag) |f| if (s.bitOf("live", n.bit)) try s.writeFlag(f, false, s.origin);
+                if (n.flag) |f| if (s.bitOf(live_state, n.bit)) try s.writeFlag(f, false, s.origin);
             }
             const span = s.since(start);
             if (span.len != 0) {
@@ -1054,7 +1056,7 @@ fn Pass(comptime Q: type) type {
                 .field => return s.ladder(id, id, 0, exit, earlier),
                 .box => {
                     // The contents end first. The allocation goes even without them.
-                    const held = s.bitOf("live", s.nodes.items[n.first].bit);
+                    const held = s.bitOf(live_state, s.nodes.items[n.first].bit);
                     return s.end(n.first, null, try s.leaf(n.place, null, true, exit, earlier or held), earlier);
                 },
                 .element => {
@@ -1067,7 +1069,7 @@ fn Pass(comptime Q: type) type {
             var count: u32 = 0;
             var child = n.first;
             while (child != none) : (child = s.nodes.items[child].next) {
-                count += @intFromBool(s.bitOf("live", s.nodes.items[child].bit) and s.divided(child));
+                count += @intFromBool(s.bitOf(live_state, s.nodes.items[child].bit) and s.divided(child));
             }
             if (count == 0) return s.leaf(n.place, null, false, exit, earlier);
             const both = earlier and !s.cleanup;
@@ -1077,7 +1079,7 @@ fn Pass(comptime Q: type) type {
             child = n.first;
             var i: u32 = 0;
             while (child != none) : (child = s.nodes.items[child].next) {
-                if (!s.bitOf("live", s.nodes.items[child].bit) or !s.divided(child)) continue;
+                if (!s.bitOf(live_state, s.nodes.items[child].bit) or !s.divided(child)) continue;
                 const variant = s.variantOf(child);
                 const entry = try s.ladder(child, id, variant, exit, earlier);
                 s.targets.items[start + i] = .{ .value = variant, .block = entry.target };

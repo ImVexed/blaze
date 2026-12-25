@@ -14,6 +14,9 @@ const fmt = std.fmt;
 const math = std.math;
 const mem = std.mem;
 
+const no_option = "the option -{c}";
+const white = " \t";
+
 /// One text of all the files, or of the standard input.
 fn whole(t: *Tool, names: []const S, code: *u8) Error!S {
     if (names.len == 0) return try t.read("-") orelse {
@@ -53,7 +56,7 @@ pub fn cat(t: *Tool) Error!u8 {
     while (l.next()) |x| switch (x) {
         'n' => number = true,
         'u' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     var code: u8 = 0;
     const text = try whole(t, l.left(), &code);
@@ -142,7 +145,7 @@ pub fn printf(t: *Tool) Error!u8 {
 
 fn good(w: S) bool {
     if (w.len == 0 or w[0] == '\'' or w[0] == '"') return true;
-    _ = fmt.parseInt(i64, mem.trim(u8, w, " \t"), 0) catch {
+    _ = fmt.parseInt(i64, mem.trim(u8, w, white), 0) catch {
         _ = fmt.parseFloat(f64, w) catch return false;
     };
     return true;
@@ -150,7 +153,7 @@ fn good(w: S) bool {
 
 fn value(w: S) f64 {
     if (w.len > 1 and (w[0] == '\'' or w[0] == '"')) return @floatFromInt(w[1]);
-    const trimmed = mem.trim(u8, w, " \t");
+    const trimmed = mem.trim(u8, w, white);
     const octal = trimmed.len > 1 and trimmed[0] == '0' and ascii.isDigit(trimmed[1]);
     if (fmt.parseInt(i64, trimmed, if (octal) 8 else 0)) |n| return @floatFromInt(n) else |_| {}
     if (fmt.parseFloat(f64, trimmed)) |n| return n else |_| {}
@@ -491,7 +494,7 @@ const Sort = struct {
         const from = @min(s.field(line, k.from) + k.from_char - 1, line.len);
         const to = if (k.to) |n| @max(from, s.end(line, n)) else line.len;
         const text = line[from..to];
-        return if (k.blanks) mem.trimStart(u8, text, " \t") else text;
+        return if (k.blanks) mem.trimStart(u8, text, white) else text;
     }
 
     /// Without `-t` a field begins with the blanks before it.
@@ -532,7 +535,7 @@ const Sort = struct {
     }
 
     fn leading(text: S) f64 {
-        const s = mem.trimStart(u8, text, " \t");
+        const s = mem.trimStart(u8, text, white);
         var i: usize = @intFromBool(s.len != 0 and s[0] == '-');
         while (i < s.len and (ascii.isDigit(s[i]) or s[i] == '.')) i += 1;
         return fmt.parseFloat(f64, s[0..i]) catch 0;
@@ -598,7 +601,7 @@ pub fn sort(t: *Tool) Error!u8 {
                 };
                 try keys.append(t.a, k);
             },
-            else => return t.unsupported("the option -{c}", .{x}),
+            else => return t.unsupported(no_option, .{x}),
         };
         rest = l.left();
         if (rest.len == 0) break;
@@ -653,7 +656,7 @@ pub fn uniq(t: *Tool) Error!u8 {
         'c' => count = true,
         'd' => o = .twice,
         'u' => o = .single,
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     var code: u8 = 0;
     const lines = try all(t.a, try whole(t, l.left(), &code));
@@ -694,7 +697,7 @@ fn ends(t: *Tool, comptime first: bool) Error!u8 {
             if (first and v[0] == '-') return t.unsupported("a negative count", .{});
         },
         'q' => quiet = true,
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     var code: u8 = 0;
     const names: []const S = if (l.left().len == 0) &.{"-"} else l.left();
@@ -756,7 +759,7 @@ pub fn wc(t: *Tool) Error!u8 {
             'l' => 0,
             'w' => 1,
             'c', 'm' => 2,
-            else => return t.unsupported("the option -{c}", .{x}),
+            else => return t.unsupported(no_option, .{x}),
         }
     ] = true;
     if (!which[0] and !which[1] and !which[2]) which = @splat(true);
@@ -797,7 +800,7 @@ pub fn cut(t: *Tool) Error!u8 {
             list = try l.value();
         },
         's' => only = true,
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     var ranges: ArrayList([2]usize) = .empty;
     var it = mem.tokenizeAny(u8, list orelse return error.Usage, ", ");
@@ -895,7 +898,7 @@ pub fn tr(t: *Tool) Error!u8 {
         'c', 'C' => other = true,
         'd' => drop = true,
         's' => squeeze = true,
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     const sets = l.left();
     if (sets.len == 0 or sets.len > 2 or (sets.len == 1 and !drop and !squeeze)) return error.Usage;
@@ -999,7 +1002,7 @@ pub fn grep(t: *Tool) Error!u8 {
             'r', 'R' => o.deep = true,
             'a', 'U' => {},
             'm' => o.most = fmt.parseInt(usize, try l.value(), 10) catch return error.Usage,
-            else => return t.unsupported("the option -{c}", .{x}),
+            else => return t.unsupported(no_option, .{x}),
         };
         rest = l.left();
         if (stop) {
@@ -1140,7 +1143,7 @@ pub fn cmp(t: *Tool) Error!u8 {
     var l: tool.Letters = .{ .args = t.args };
     while (l.next()) |x| if (x == 's') {
         quiet = true;
-    } else return t.unsupported("the option -{c}", .{x});
+    } else return t.unsupported(no_option, .{x});
     if (l.left().len != 2) return error.Usage;
     if (quiet) for (l.left()) |name| if (!eql(name, "-") and tool.stat(t.a, name) == null) return 2;
     const x = try t.read(l.left()[0]) orelse return 2;
@@ -1164,7 +1167,7 @@ pub fn diff(t: *Tool) Error!u8 {
     while (l.next()) |x| switch (x) {
         'q' => brief = true,
         'u', 'c', 'N' => {},
-        else => return t.unsupported("the option -{c}", .{x}),
+        else => return t.unsupported(no_option, .{x}),
     };
     const names = l.left();
     if (names.len != 2) return error.Usage;
@@ -1184,7 +1187,7 @@ pub fn tee(t: *Tool) Error!u8 {
     var l: tool.Letters = .{ .args = t.args };
     while (l.next()) |x| if (x == 'a') {
         more = true;
-    } else return t.unsupported("the option -{c}", .{x});
+    } else return t.unsupported(no_option, .{x});
     const text = try t.read("-") orelse return 1;
     try t.out.add(t.a, text);
     var code: u8 = 0;

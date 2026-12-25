@@ -9,6 +9,9 @@ const ParseError = @import("manifest_toml.zig").ParseError;
 const StaticStringMap = std.StaticStringMap;
 const mem = std.mem;
 
+const path_key = "path";
+const blanks = " \t";
+
 const List = std.ArrayListUnmanaged(Dependency);
 // An entry pointer lives only until the next header. Its list cannot grow
 // while we are setting fields on that entry.
@@ -161,7 +164,7 @@ const dependency_keys = StaticStringMap(enum {
 }).initComptime(.{
     .{ "features", .features },
     .{ "version", .version },
-    .{ "path", .path },
+    .{ path_key, .path },
     .{ "package", .package },
     .{ "optional", .optional },
     .{ "workspace", .workspace },
@@ -205,7 +208,7 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
         cur.pos += 1; // '='
         cur.skipHorizWs();
 
-        const key = mem.trim(u8, key_raw, " \t");
+        const key = mem.trim(u8, key_raw, blanks);
 
         switch (section) {
             .call_metadata => {
@@ -226,7 +229,7 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
             .patch_subtable => |patch| {
                 if (mem.eql(u8, key, "package")) {
                     patch.package = try cur.readStringValue(gpa);
-                } else if (mem.eql(u8, key, "path")) {
+                } else if (mem.eql(u8, key, path_key)) {
                     patch.path = try cur.readStringValue(gpa);
                 } else cur.skipValue();
             },
@@ -261,7 +264,7 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
             .lib => {
                 if (mem.eql(u8, key, "name")) {
                     m.lib_name = try cur.readStringValue(gpa);
-                } else if (mem.eql(u8, key, "path")) {
+                } else if (mem.eql(u8, key, path_key)) {
                     m.lib_path = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
@@ -289,7 +292,7 @@ pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
             .target => |entry| {
                 if (mem.eql(u8, key, "name")) {
                     entry.name = try cur.readStringValue(gpa);
-                } else if (mem.eql(u8, key, "path")) {
+                } else if (mem.eql(u8, key, path_key)) {
                     entry.path = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
@@ -344,7 +347,7 @@ fn applyDepField(gpa: Allocator, dep: *Dependency, key: []const u8, cur: *TomlCu
 }
 
 fn trimQuotes(s: []const u8) []const u8 {
-    var out = mem.trim(u8, s, " \t");
+    var out = mem.trim(u8, s, blanks);
     if (out.len >= 2 and
         ((out[0] == '"' and out[out.len - 1] == '"') or (out[0] == '\'' and out[out.len - 1] == '\'')))
     {
@@ -365,8 +368,8 @@ fn splitDottedKey(key: []const u8) ?struct { head: []const u8, tail: []const u8 
             continue;
         }
         if (c == '.') {
-            const head = mem.trim(u8, key[0..i], " \t");
-            const tail = mem.trim(u8, key[i + 1 ..], " \t");
+            const head = mem.trim(u8, key[0..i], blanks);
+            const tail = mem.trim(u8, key[i + 1 ..], blanks);
             if (head.len > 0 and tail.len > 0) return .{ .head = head, .tail = tail };
         }
     }
@@ -444,7 +447,7 @@ fn parseInlineDepTable(self: *TomlCursor, gpa: Allocator, dep: *Dependency) Pars
             continue;
         }
         const before = self.pos;
-        const k = mem.trim(u8, self.readInlineKey(), " \t");
+        const k = mem.trim(u8, self.readInlineKey(), blanks);
         self.skipHorizWs();
         if (self.peek() == '=') {
             self.pos += 1;

@@ -21,6 +21,14 @@ const mem = std.mem;
 const process = std.process;
 const testing = std.testing;
 
+const digest_mark = "DIGEST";
+const library_name = "library";
+const build_word = "build";
+const old_version = "0.20261202.0";
+const new_version = "0.20261222.0";
+const packages_folder = "packages";
+const change_file = ".git/change";
+
 const File = struct { bytes: S, executable: bool = false };
 const Files = std.array_hash_map.String(File);
 
@@ -205,7 +213,7 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
     var xz = try std.compress.xz.Decompress.init(&in, a, &.{});
     var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/");
     try patch(a, &files, text);
-    const digest = mem.trimEnd(u8, (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes, "\n");
+    const digest = mem.trimEnd(u8, (files.get(digest_mark) orelse return error.LibraryHasNoDigest).bytes, "\n");
     if (!mem.eql(u8, digest, &right) or !mem.eql(u8, digest, pins.library_digest)) {
         print(
             "release: the digest of the library is {s}; put it in DIGEST in the patch and in src/store/pins.zig\n",
@@ -213,7 +221,7 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
         );
         return error.WrongLibrary;
     }
-    const packed_ = try pack(a, &files, "library");
+    const packed_ = try pack(a, &files, library_name);
     if (!mem.eql(u8, &sha256(packed_), pins.library.sha256)) {
         print("release: the library has SHA-256 {s}; put it in src/store/pins.zig\n", .{sha256(packed_)});
         return error.ChecksumMismatch;
@@ -228,7 +236,7 @@ fn librarySum(a: A, io: Io, from: S, expected: S) ![64]u8 {
     var files: Files = .empty;
     var dir = try cwd().openDir(io, from, .{ .iterate = true });
     defer dir.close(io);
-    const digest = mem.trim(u8, try dir.readFileAlloc(io, "DIGEST", a, .limited(256)), " \n");
+    const digest = mem.trim(u8, try dir.readFileAlloc(io, digest_mark, a, .limited(256)), " \n");
     if (!mem.eql(u8, digest, expected)) return error.WrongLibrary;
     var it = try dir.walk(a);
     defer it.deinit();
@@ -243,7 +251,7 @@ fn librarySum(a: A, io: Io, from: S, expected: S) ![64]u8 {
         },
         else => return error.LinkInLibrary,
     };
-    return sha256(try pack(a, &files, "library"));
+    return sha256(try pack(a, &files, library_name));
 }
 
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
@@ -388,7 +396,7 @@ fn installedProbes(a: A, io: Io, program: S, dir: S) !u8 {
         \\fn main() { assert!(PROBED); }
     );
     for ([_]bool{ true, false }) |should_run| {
-        const result = try execute(a, io, &.{ program, "build" }, at);
+        const result = try execute(a, io, &.{ program, build_word }, at);
         const ran = mem.find(u8, result.stderr, "  ran 1 build script\n") != null;
         if (!passes(result) or ran != should_run) {
             print("probes: expected script execution={}, got {any}\n{s}{s}\n", .{
@@ -458,26 +466,26 @@ const Use = struct {
 };
 /// Published before `blaze eval` had sessions and could ask about a project.
 const no_sessions: []const Failing = &.{
-    .{ .os = .linux, .version = "0.20261202.0" },
-    .{ .os = .linux, .version = "0.20261222.0" },
+    .{ .os = .linux, .version = old_version },
+    .{ .os = .linux, .version = new_version },
     .{ .os = .linux, .version = "0.20261222.1" },
     .{ .os = .linux, .version = "0.20261222.2" },
-    .{ .os = .macos, .version = "0.20261202.0" },
-    .{ .os = .macos, .version = "0.20261222.0" },
+    .{ .os = .macos, .version = old_version },
+    .{ .os = .macos, .version = new_version },
     .{ .os = .macos, .version = "0.20261222.1" },
     .{ .os = .macos, .version = "0.20261222.2" },
 };
 /// Published before a program could change the mode of its own files on Linux.
 const no_modes: []const Failing = &.{
-    .{ .os = .linux, .version = "0.20261202.0" },
-    .{ .os = .linux, .version = "0.20261222.0" },
+    .{ .os = .linux, .version = old_version },
+    .{ .os = .linux, .version = new_version },
     .{ .os = .linux, .version = "0.20261222.1" },
     .{ .os = .linux, .version = "0.20261222.2" },
 };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze", .fails = no_modes },
-    .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
+    .{ .of = .hello, .words = &.{ build_word, "-o", "app" } },
     .{ .of = .hello, .words = &.{"test"}, .fails = no_modes },
     // Editors and other tools read the tests' results from this.
     .{
@@ -500,18 +508,18 @@ const uses = [_]Use{
         .words = &.{"check"},
         .fails = &.{
             .{ .os = .windows },
-            .{ .os = .linux, .version = "0.20261202.0" },
-            .{ .os = .linux, .version = "0.20261222.0" },
-            .{ .os = .macos, .version = "0.20261202.0" },
+            .{ .os = .linux, .version = old_version },
+            .{ .os = .linux, .version = new_version },
+            .{ .os = .macos, .version = old_version },
         },
     },
     .{
         .of = .ripgrep,
-        .words = &.{"build"},
+        .words = &.{build_word},
         .fails = &.{
             .{ .os = .windows },
-            .{ .os = .linux, .version = "0.20261202.0" },
-            .{ .os = .linux, .version = "0.20261222.0" },
+            .{ .os = .linux, .version = old_version },
+            .{ .os = .linux, .version = new_version },
         },
     },
     .{
@@ -520,8 +528,8 @@ const uses = [_]Use{
         .prints = "ripgrep 14.1.1",
         .fails = &.{
             .{ .os = .windows },
-            .{ .os = .linux, .version = "0.20261202.0" },
-            .{ .os = .linux, .version = "0.20261222.0" },
+            .{ .os = .linux, .version = old_version },
+            .{ .os = .linux, .version = new_version },
         },
     },
     .{
@@ -529,10 +537,10 @@ const uses = [_]Use{
         .words = &.{"test"},
         .fails = &.{
             .{ .os = .windows },
-            .{ .os = .linux, .version = "0.20261202.0" },
-            .{ .os = .linux, .version = "0.20261222.0" },
-            .{ .os = .macos, .version = "0.20261202.0" },
-            .{ .os = .macos, .version = "0.20261222.0" },
+            .{ .os = .linux, .version = old_version },
+            .{ .os = .linux, .version = new_version },
+            .{ .os = .macos, .version = old_version },
+            .{ .os = .macos, .version = new_version },
         },
     },
 };
@@ -559,14 +567,14 @@ fn installedPackages(a: A, io: Io, program: S, dir: S) !u8 {
     const compiler = try cwd().realPathFileAlloc(io, ".", a);
     const repo = fs.path.dirname(compiler) orelse return error.MissingCheckout;
     const at = try fixtureDir(a, io, dir, "package-smoke");
-    try cwd().createDirPath(io, try fs.path.join(a, &.{ at, "packages", "smoke", "src" }));
+    try cwd().createDirPath(io, try fs.path.join(a, &.{ at, packages_folder, "smoke", "src" }));
     try put(a, io, at, "project.bl",
         \\name: "blaze",
         \\older: ("2021": ["miniz"], "2024": ["int", "memchr"]),
     );
     for ([_]S{ "int", "memchr", "miniz" }) |name| {
-        const source = try fs.path.join(a, &.{ repo, "packages", name });
-        const dest = try fs.path.join(a, &.{ at, "packages", name });
+        const source = try fs.path.join(a, &.{ repo, packages_folder, name });
+        const dest = try fs.path.join(a, &.{ at, packages_folder, name });
         try LibraryEdit.copy(a, io, source, dest);
     }
     try put(a, io, at, "packages/smoke/src/main.rs", @embedFile("smoke.rs"));
@@ -611,7 +619,7 @@ fn installedElf(a: A, io: Io, program: S, dir: S) !u8 {
         const source = try fmt.allocPrint(a, "{s}.rs", .{fixture.name});
         try cwd().writeFile(io, .{ .sub_path = try fs.path.join(a, &.{ at, source }), .data = fixture.source });
         const output = try fs.path.join(a, &.{ at, fixture.name });
-        const built = try execute(a, io, &.{ program, "build", source, "-o", output }, at);
+        const built = try execute(a, io, &.{ program, build_word, source, "-o", output }, at);
         if (!passes(built)) {
             print("ELF {s}: build failed ({any})\n{s}{s}\n", .{
                 source,
@@ -738,10 +746,9 @@ fn withProgram(a: A, io: Io, packages: S) ![]const S {
 const waiting = [_][2]S{
     .{ "bfind", "a pointer inside the formatting of a panic counts as state" },
     .{ "bgit", "slices made inside derived formatting count as state" },
-    .{ "fmt", "or_insert of own's BTreeMap drops a value that has to be used up" },
     .{ "gpu", "casts of pointers inside iterators count as state" },
-    .{ "shell", "sorting values that have to be used up" },
-    .{ "site-gen", "free_in of own's IndexedVec drops values that have to be used up" },
+    .{ "shell", "core sorts, and own ends vectors of triples, without using up what has to be" },
+    .{ "site-gen", "casts and slices count as state, and the end of a capability as alloc, in limited functions" },
 };
 
 fn whyNot(name: S) ?S {
@@ -753,12 +760,12 @@ fn whyNot(name: S) ?S {
 fn programs(a: A, io: Io, blaze: S) !u8 {
     const program = try cwd().realPathFileAlloc(io, blaze, a);
     const repo = fs.path.dirname(try cwd().realPathFileAlloc(io, ".", a)) orelse return error.MissingCheckout;
-    const packages = try fs.path.join(a, &.{ repo, "packages" });
+    const packages = try fs.path.join(a, &.{ repo, packages_folder });
     const names = try withProgram(a, io, packages);
     var bad: usize = 0;
     for (names) |name| {
         const from = Io.Timestamp.now(io, .awake);
-        const ran = try execute(a, io, &.{ program, "build", name, "--opt", "speed" }, packages);
+        const ran = try execute(a, io, &.{ program, build_word, name, "--opt", "speed" }, packages);
         print("{s} {s} in {d} s\n", .{
             name,
             if (passes(ran)) "built" else "NOT BUILT",
@@ -803,7 +810,7 @@ pub fn main(init: process.Init) !u8 {
         );
         return 0;
     }
-    if (mem.eql(u8, command, "library") and rest.len == 2) {
+    if (mem.eql(u8, command, library_name) and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
     } else if (mem.eql(u8, command, "sum") and rest.len == 1) {
         print("{s}\n", .{try librarySum(a, io, rest[0], pins.library_digest)});
@@ -945,10 +952,10 @@ const LibraryEdit = struct {
     }
 
     fn snapshot(self: LibraryEdit, up: S, parent: S, p: S) !S {
-        try put(self.a, self.io, self.root, ".git/change", p);
+        try put(self.a, self.io, self.root, change_file, p);
         _ = try self.git(&.{ "read-tree", up });
-        _ = try self.git(&.{ "apply", "--cached", ".git/change" });
-        _ = try self.git(&.{ "update-index", "--force-remove", "DIGEST" });
+        _ = try self.git(&.{ "apply", "--cached", change_file });
+        _ = try self.git(&.{ "update-index", "--force-remove", digest_mark });
         return self.git(&.{ "commit-tree", try self.git(&.{"write-tree"}), "-p", parent, "-m", "source" });
     }
 
@@ -983,7 +990,7 @@ const LibraryEdit = struct {
                     u8,
                     &.{ try here.git(&.{ "show", try mem.concat(a, u8, &.{ rev, ":compiler/library.patch" }) }), "\n" },
                 );
-            const dir = try fs.path.join(a, &.{ home, ".blaze/library", &try libraryDigest(changes[i]), "library" });
+            const dir = try fs.path.join(a, &.{ home, ".blaze/library", &try libraryDigest(changes[i]), library_name });
             cwd().access(io, dir, .{}) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
@@ -1011,8 +1018,8 @@ const LibraryEdit = struct {
             try copy(a, io, source.path, root);
             _ = try work.git(&.{ "init", "-q" });
             _ = try work.git(&.{ "add", "-Af" });
-            try put(a, io, root, ".git/change", source.change);
-            _ = try work.git(&.{ "apply", "--cached", "-R", ".git/change" });
+            try put(a, io, root, change_file, source.change);
+            _ = try work.git(&.{ "apply", "--cached", "-R", change_file });
             const up = try work.git(&.{"write-tree"});
             _ = try work.git(&.{ "update-ref", "refs/tags/up", up });
             if (edit) |dir| {
@@ -1046,10 +1053,10 @@ const LibraryEdit = struct {
                 return error.UnstagedResolution;
             }
         }
-        _ = try work.git(&.{ "update-index", "--force-remove", "DIGEST" });
+        _ = try work.git(&.{ "update-index", "--force-remove", digest_mark });
         const digest = sha256(try work.diff("up"));
-        try put(a, io, root, "DIGEST", try mem.concat(a, u8, &.{ &digest, "\n" }));
-        _ = try work.git(&.{ "add", "-f", "DIGEST" });
+        try put(a, io, root, digest_mark, try mem.concat(a, u8, &.{ &digest, "\n" }));
+        _ = try work.git(&.{ "add", "-f", digest_mark });
         const text = try work.diff("up");
         if (!mem.eql(u8, &try libraryDigest(text), &digest)) return error.WrongLibrary;
         try validatePatch(text);
@@ -1066,7 +1073,7 @@ const LibraryEdit = struct {
         const updated = try repin(a, try cwd().readFileAlloc(io, path, a, .unlimited), &digest, &sum);
         const dest = try fs.path.join(a, &.{ home, ".blaze/library", &digest });
         if (cwd().createDir(io, dest, .default_dir)) {
-            try copy(a, io, out, try fs.path.join(a, &.{ dest, "library" }));
+            try copy(a, io, out, try fs.path.join(a, &.{ dest, library_name }));
         } else |err| if (err != error.PathAlreadyExists) return err;
         try put(a, io, at, "library.patch", text);
         try put(a, io, at, "src/store/pins.zig", updated);

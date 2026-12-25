@@ -8,6 +8,8 @@ const vendor = @import("../vendor.zig");
 const Shape = vendor.Shape;
 const mem = std.mem;
 const testing = std.testing;
+
+const fcmla = "fcmla";
 /// Vectors take the vector registers from 0 up in the order of the arguments, and so do scalars where
 /// `scalars` says so. What is left but constants takes the general ones. Results start again from 0.
 const Text = struct { text: []const u8, scalars: bool = true, general_result: bool = false };
@@ -282,10 +284,10 @@ const rows = blk: {
         .{ .id = "vcvtfxu2fp", .form = .from_int, .name = "ucvtf", .constant = true },
         .{ .id = "vcadd.rot90", .form = .plain, .name = "fcadd", .tail = ", #90" },
         .{ .id = "vcadd.rot270", .form = .plain, .name = "fcadd", .tail = ", #270" },
-        .{ .id = "vcmla.rot0", .form = .tied, .name = "fcmla", .tail = ", #0" },
-        .{ .id = "vcmla.rot90", .form = .tied, .name = "fcmla", .tail = ", #90" },
-        .{ .id = "vcmla.rot180", .form = .tied, .name = "fcmla", .tail = ", #180" },
-        .{ .id = "vcmla.rot270", .form = .tied, .name = "fcmla", .tail = ", #270" },
+        .{ .id = "vcmla.rot0", .form = .tied, .name = fcmla, .tail = ", #0" },
+        .{ .id = "vcmla.rot90", .form = .tied, .name = fcmla, .tail = ", #90" },
+        .{ .id = "vcmla.rot180", .form = .tied, .name = fcmla, .tail = ", #180" },
+        .{ .id = "vcmla.rot270", .form = .tied, .name = fcmla, .tail = ", #270" },
     };
 };
 /// LLVM's intrinsics that any processor has.
