@@ -25,6 +25,7 @@ This is the state of the branch `lead/v1-linux` on 23 December 2026. It started 
 | The bodies of kept instances lie in their file as in memory, and a build maps that file | It read the file into memory, decoded each body from it and copied that once more to write the numbers of the program into it. |
 | What few instances an edit makes go to a second file | It wrote the file of all instances again once an eighth of them had changed, and until then made the changed ones in every build. |
 | The graph of the instances is kept with the readers of each thing | Each build turned the whole graph around to find who had read the few things that changed. |
+| Edits go into files that `include!` reads | Such a file counted as text that something had read, so each edit of one read the whole package again. A new function in one still does. |
 
 The rows on nested statics, native code and instances have been tried only on small programs: a static behind 140 calls builds and runs, and the tests of the topics `any number of calls`, `native pack`, `instances`, `splice`, `capture` and `duplicate` pass. The whole test suite was not run on this branch.
 

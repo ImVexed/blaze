@@ -196,6 +196,7 @@ fn parseCall(c: *Crate, p: Place, token: u32, call: Call) !?Place {
     if (spot) |s| {
         var text = s.text.*;
         text.bytes = null;
+        text.part = true;
         try c.texts.put(c.a, invocation.buffer, text);
     }
     const tree = c.ast(invocation.buffer);

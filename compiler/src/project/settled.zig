@@ -319,7 +319,7 @@ pub const Settled = struct {
             var texts = c.texts.iterator();
             while (texts.next()) |entry| {
                 const x = entry.value_ptr;
-                if (c.sources()[@backingInt(entry.key_ptr.*)].from == .file) if (x.bytes != null or !x.fixed) try out.put(a, x.file, .{ .bytes = x.bytes });
+                if (!x.part and (x.bytes != null or !x.fixed)) try out.put(a, x.file, .{ .bytes = x.bytes });
             }
         }
         for (crates) |c| {
@@ -421,7 +421,7 @@ test "rust.check a package is settled until a file that its check read or missed
         .{ "dep/src/part/mod.rs", "" },
     };
     for (all) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
-    const macros = "#[rustc_builtin_macro] macro_rules! line { () => {} } #[rustc_builtin_macro] macro_rules! concat { () => {} } #[rustc_builtin_macro] macro_rules! include_str { () => {} }\n";
+    const macros = "#[rustc_builtin_macro] macro_rules! line { () => {} } #[rustc_builtin_macro] macro_rules! concat { () => {} } #[rustc_builtin_macro] macro_rules! include_str { () => {} } #[rustc_builtin_macro] macro_rules! include { () => {} }\n";
     // Each case starts from a record of the state before it.
     for ([_]struct { write: ?Write = null, delete: ?S = null, base: u8 = 0, asked: bool = false, settled: bool = false }{
         .{ .settled = true },
@@ -456,6 +456,11 @@ test "rust.check a package is settled until a file that its check read or missed
         .{ .write = .{ "assets/b.txt", "two" }, .settled = true },
         .{ .write = .{ "assets/a.txt", "two" } },
         .{ .delete = "assets/a.txt" },
+        // The tokens of an included source stand for it, as those of a module do.
+        .{ .write = .{ "app/src/part.rs", "fn part() {}" }, .settled = true },
+        .{ .write = .{ "app/src/main.rs", macros ++ "include!(\"part.rs\"); fn main() {}" } },
+        .{ .write = .{ "app/src/part.rs", "// one\nfn part() {}" }, .settled = true },
+        .{ .write = .{ "app/src/part.rs", "fn part() { 1; }" } },
         .{ .write = .{ "app/src/main.rs", "fn main() {}" } },
         .{ .write = .{ "dep/src/part/mod.rs", "" } },
         .{ .write = .{ "dep/src/part/mod.rs", "/*" } },

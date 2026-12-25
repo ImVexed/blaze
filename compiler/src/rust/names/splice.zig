@@ -172,6 +172,8 @@ fn own(c: *const Crate, d: Def) Def {
 /// By their place.
 fn slots(a: A, c: *const Crate, b: ids.Buffer) ![]const Slot {
     var out: std.ArrayList(Slot) = .empty;
+    // What a macro call makes stands in the order in which calls were expanded, and `include!` is one.
+    if (c.sources()[@backingInt(b)].from != .file) return &.{};
     const t = c.ast(b);
     const root: tree.Index = @fromBackingInt(@as(u32, @intCast(std.mem.findScalar(tree.Tag, t.kept.tags, .root) orelse return &.{})));
     try between(a, c, b, t.as(.root, root).items, @intCast(std.mem.findScalar(syntax.Tag, c.view(b).tokens.tags, .eof).?), &out);
@@ -263,7 +265,7 @@ pub fn prepare(backing: A, c: *Crate, raw: *const std.StringHashMapUnmanaged(voi
         const text = e.value_ptr;
         const at = &c.sources()[@backingInt(e.key_ptr.*)];
         // Its tokens are not all that somebody saw.
-        text.fixed = at.from != .file or text.bytes == null or (text.placed orelse return error.CrateFromImage).load(.monotonic) or raw.contains(text.file);
+        text.fixed = text.bytes == null or (text.placed orelse return error.CrateFromImage).load(.monotonic) or raw.contains(text.file);
         if (text.fixed) continue;
         _ = arena.reset(.retain_capacity);
         text.docs = docs(&at.tokens, text.bytes.?, try outer(arena.allocator(), try bodies(arena.allocator(), c, e.key_ptr.*)));
@@ -292,7 +294,8 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         const text = c.texts.getPtr(file.buffer) orelse return no("the file was not read as a source");
         if (text.fixed) return no("something read the text of the file, and not only its tokens");
         const old = c.view(file.buffer);
-        const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, .unspelled);
+        // As `files.zig` reads it, or `include!`.
+        const tokens = try source.lexInto(a, a, c.symbols, file.src, old.tokens.edition, if (c.sources()[@backingInt(file.buffer)].from == .file) .unspelled else .spelled);
         const new = tt.index(a, c.symbols, tokens, file.buffer) catch |err| return if (err == error.OutOfMemory) err else no("brackets in the file do not match");
         var now: std.ArrayList(Body) = .empty;
         const all = try bodies(a, c, file.buffer);

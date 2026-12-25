@@ -18,6 +18,8 @@ pub const Text = struct {
     /// Set once somebody but those of `Crate.lines` asked for a line or column, so an answer can follow from where a token
     /// stands. Null in an image.
     placed: ?*std.atomic.Value(bool) = null,
+    /// It is only of the tokens that a macro made from a literal in the file.
+    part: bool = false,
     /// For `splice.zig`: no edit can be put in, and what its comments on items say.
     fixed: bool = false,
     docs: u64 = 0,
