@@ -525,7 +525,26 @@ fn settle(queue: anytype, calls: Split) ![]row.Row {
     return rows;
 }
 
-pub fn check(queue: anytype) !void {
+/// Whether the prepared body of job `i` makes a pointer whose type allows no effect.
+pub fn asksPure(queue: anytype, i: usize) !bool {
+    var sink = Sink.of(queue);
+    sink.hands = false;
+    _ = try sink.body(queue, i);
+    return sink.pure.items.len != 0;
+}
+
+/// Whether anybody limits what the functions do.
+pub fn check(queue: anytype) !bool {
+    const out = queue.out;
+    // Else somebody asks what the functions do.
+    const plain_build = out.order == null and out.loads == null and !out.audit_caps and !out.audit_rows;
+    if (plain_build and !try @import("limits.zig").any(queue)) return false;
+    try rowsOf(queue);
+    try @import("callbacks.zig").check(queue);
+    return true;
+}
+
+fn rowsOf(queue: anytype) !void {
     const jobs = queue.jobs.items;
     const a = queue.scratch;
     // Foreign functions follow the jobs.

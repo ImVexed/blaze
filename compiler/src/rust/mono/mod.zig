@@ -2239,8 +2239,7 @@ pub const Queue = struct {
             if (self.out.explain) |log| try natives.describe(log);
             while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         }
-        try @import("effects/mod.zig").check(self);
-        try @import("effects/callbacks.zig").check(self);
+        _ = try @import("effects/mod.zig").check(self);
         // What the imports do is known by their names, so nobody has to ask these.
         try nonshared.define(self);
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
