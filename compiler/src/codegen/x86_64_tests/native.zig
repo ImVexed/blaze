@@ -911,3 +911,33 @@ test "x86 native caller saves survive unwinding landing pads and r15 holds value
         try expect(writes_r15);
     }
 }
+
+test "x86 a leaf keeps eleven values in registers, beside a division and a shift by a variable" {
+    const decode = @import("../x86_64/regalloc_decode.zig");
+    const regalloc_check = @import("../regalloc_check.zig");
+    // The division works in rdx and the shift in rcx, so nine are left beside both.
+    for ([_]bool{ false, true }, [_]usize{ 11, 9 }) |works, live| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try builder("pressure");
+        defer b.deinit();
+        const p = try b.reinterpret(try b.param(0), .ptr);
+        var held: [11]ssa.ValueId = undefined;
+        for (held[0 .. live - 1], 0..) |*v, i| v.* = try b.load64(p, @intCast(8 * i));
+        var sum = try b.load64(p, 800);
+        if (works) sum = try b.shl(try b.binop(.urem, .u64, sum, held[0]), held[1]);
+        for (held[0 .. live - 1]) |v| sum = try b.bitXor(sum, v);
+        for (held[0 .. live - 1]) |v| sum = try b.sub(sum, v);
+        try b.ret(sum);
+        _ = try m.addFunction(a, try b.finish());
+        var code = try x.compileModule(a, &m, .native);
+        defer code.deinit(a);
+        const decoder = decode.Decoder{ .code = code.functionBytes(0) };
+        var pos: u32 = 0;
+        while (pos < decoder.code.len) {
+            const step = decoder.decode(pos).?;
+            try expect(step.kind != .load or step.base != regalloc_check.SP);
+            pos = step.next;
+        }
+    }
+}

@@ -1025,7 +1025,7 @@ fn ArchConfig(comptime win: bool) type {
         pub const LINK_REGISTER = false;
         pub const THREAD_LOST: ?u16 = null;
 
-        /// All vector operations except `cas128` use only scratch GPRs (`rax`, `r10`, `r11`).
+        /// All vector operations except `cas128` leave values alone that are not in a register of `worksIn`.
         pub fn vectorKeepsWords(op: ?ssa.VectorOp) bool {
             return if (op) |x| x != .cas128 else false;
         }
@@ -1072,7 +1072,6 @@ fn ArchConfig(comptime win: bool) type {
 
         /// Whether the back end saves live caller-saved registers around calls.
         pub const SAVES = true;
-        pub const NATIVE_CALLER_REGS = CALLER_REGS;
         pub const MAX_FRAME = math.maxInt(u24);
 
         pub fn guardedFrame(_: @This().CodegenMode) bool {
@@ -1086,8 +1085,28 @@ fn ArchConfig(comptime win: bool) type {
         pub const MAX_REGS = 16;
         pub const ARG_REGS: []const u5 = row.gp;
         pub const RESULT_REGS: []const u5 = row.result_gp;
-        // rax, r10, r11 are scratch. Shifts and division own rcx and rdx.
+        // rax, r10, r11 are scratch.
         pub const CALLER_REGS: []const u5 = if (win) &.{ 8, 9 } else &.{ 7, 6, 8, 9 };
+        pub const NATIVE_CALLER_REGS: []const u5 = CALLER_REGS ++ &[_]u5{ 2, 1 };
+
+        /// The registers for values that instruction `i` works in, so that none of them holds one meanwhile. What a
+        /// call or a system call loses is another matter: it takes its arguments out of them first.
+        pub fn worksIn(f: *const ssa.Function, i: usize) u16 {
+            const rcx = 1 << 1;
+            const rdx = 1 << 2;
+            const x = f.insts.get(i);
+            return switch (x.op) {
+                .shl, .lsr, .asr, .ror, .ror32 => if (f.insts.items(.op)[x.rhs] == .const_u64) 0 else rcx,
+                .udiv, .sdiv, .urem, .umulh, .smulh => rdx,
+                .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .thread_addr => rcx,
+                .memchr => rcx | rdx,
+                // Lanes of 64 bits are shifted one by one.
+                .vector => if (ssa.VectorOp.decode(x.aux)) |op| {
+                    return if (op.shifts() == 8) rcx else if (op == .tbl) rcx | rdx else 0;
+                } else 0,
+                else => 0,
+            };
+        }
 
         pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14, 15 };
         pub const CALLEE_REGS_SFI: []const u5 = &.{};
@@ -1121,6 +1140,9 @@ fn ArchConfig(comptime win: bool) type {
         comptime {
             const saved = ssa.convention.set(CALLEE_REGS_NATIVE);
             if (saved & row.clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~row.clobbers.gp != 0) {
+                @compileError("allocator register sets disagree with the calling convention");
+            }
+            if (ssa.convention.set(NATIVE_CALLER_REGS) & ~row.clobbers.gp != 0) {
                 @compileError("allocator register sets disagree with the calling convention");
             }
             const fp_saved = ssa.convention.set(FP_CALLEE_REGS_NATIVE);
@@ -2205,7 +2227,7 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
         var code = try compileModule(a, &m, mode);
         defer code.deinit(a);
         const bytes = code.functionBytes(integer);
-        const add_imm: []const u8 = if (mode == .native) "\x48\x83\xc7\x7f" else "\x49\x83\xc0\x7f";
+        const add_imm: []const u8 = if (mode == .native) "\x48\x83\xc7\x7f" else "\x4c\x8d\x41\x7f";
         const sub_imm: []const u8 = if (mode == .native)
             "\x48\x81\xef\x80\x00\x00\x00"
         else

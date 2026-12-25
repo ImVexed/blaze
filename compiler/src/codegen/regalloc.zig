@@ -953,6 +953,13 @@ pub fn For(comptime Config: type) type {
                 if (self.fp_taken.len != 0) @memset(self.fp_taken, 0);
                 @memset(self.where, .{});
                 @memset(self.slot_of, NONE);
+                if (self.native and @hasDecl(Config, "worksIn")) {
+                    for (0..n) |i| {
+                        var mask: u16 = Config.worksIn(func, i);
+                        const moments = @as(u64, 0b11) << @intCast(alive_.reads(@intCast(i)) % 64);
+                        while (mask != 0) : (mask &= mask - 1) self.taken[@ctz(mask) * chunks + i / 32] |= moments;
+                    }
+                }
                 try self.readCalls(masks);
                 try self.readWishes(moves);
                 return self;
@@ -1334,6 +1341,10 @@ pub fn For(comptime Config: type) type {
             {
                 return 0;
             }
+            if (@hasDecl(Config, "worksIn")) switch (func.insts.items(.op)[pos]) {
+                .call, .call_indirect, .syscall, .vector => {},
+                else => return 0,
+            };
             const masks = callee_clobbers orelse return 0xffff;
             const target = func.insts.items(.aux)[pos];
             // A mask says what survives a return, not what survives unwinding.
