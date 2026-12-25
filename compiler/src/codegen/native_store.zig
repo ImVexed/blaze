@@ -10,6 +10,7 @@ const S = []const u8;
 const Io = std.Io;
 
 const Callees = @import("common.zig").Callees;
+const Bodies = @import("bodies.zig").Bodies;
 const pack = @import("pack.zig");
 pub const Goal = pack.Goal;
 pub const Options = pack.Options;
@@ -44,12 +45,12 @@ pub const Inventory = struct {
     /// Stream borrowed native rows instead of retaining a size report.
     stream: ?struct { context: *anyopaque, emit: *const fn (*anyopaque, pack.Key, pack.Key, S) void } = null,
 
-    fn collect(inv: *Inventory, p: *const pack.Store, results: anytype) A.Error!void {
+    fn collect(inv: *Inventory, p: *const pack.Store, m: *const ssa.Module, bodies: ?Bodies, results: anytype) A.Error!void {
         // A local pack can contain unrelated rows. Export from the build.
         if (inv.stream) |sink| {
             var seen: std.AutoHashMapUnmanaged(pack.Key, void) = .empty;
             var w: squeeze.Writer = .{ .by = {}, .a = p.a };
-            for (p.keys, results) |maybe, *result| {
+            for (p.keys[0..results.len], results) |maybe, *result| {
                 const key = maybe orelse continue;
                 if ((try seen.getOrPut(p.a, key)).found_existing) continue;
                 w.bytes.clearRetainingCapacity();
@@ -57,10 +58,19 @@ pub const Inventory = struct {
             }
             return;
         }
-        inv.functions = try inv.a.alloc(Function, results.len);
-        for (results, inv.functions) |*result, *row| {
+        inv.functions = try inv.a.alloc(Function, m.functions.items.len);
+        var callees: Callees = .{};
+        defer callees.deinit(p.a);
+        const none: std.meta.Child(@TypeOf(results)) = .{ .frame = 0 };
+        for (m.functions.items, inv.functions, 0..) |*f, *row, i| {
+            const at = if (bodies) |b| b.group[i] else i;
+            const result = if (at == Bodies.none) &none else &results[at];
             // Both backends have already checked every frame.
             const code = result.save(result.frame catch unreachable);
+            if (f.machine == null) {
+                try callees.read(p.a, f);
+                std.debug.assert(code.rebind(callees));
+            }
             const bytes = if (@hasField(@TypeOf(code), "words")) std.mem.sliceAsBytes(code.words) else code.bytes;
             var hash = Hash.init(.{});
             add(&hash, code);
@@ -83,8 +93,9 @@ pub const Store = struct {
         var batch: pack.Batch = .{ .domain = s.pack.domain };
         for (order) |i| {
             std.debug.assert(i < m.functions.items.len);
-            var callees: Callees = try .of(a, &m.functions.items[i]);
+            var callees: Callees = .{};
             defer callees.deinit(a);
+            try callees.read(a, &m.functions.items[i]);
             const key = s.keyOf(&m.functions.items[i], callees, masks) orelse continue;
             if (!s.pack.rows.contains(key)) try batch.want(a, key);
         }
@@ -99,8 +110,7 @@ pub const Store = struct {
         var h = Hash.init(.{});
         var body = f.*;
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
-        ssa.digest.nativeBody(&h, body);
-        for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) add(&h, callees.place(id).?);
+        @import("bodies.zig").feed(&h, body, callees);
         if (masks) |table| for (callees.list.items) |id| {
             if (id >= table.len) return null;
             add(&h, table[id]);
@@ -108,9 +118,8 @@ pub const Store = struct {
         return h.finalResult();
     }
 
-    pub fn take(s: *Store, a: A, i: usize, f: *const ssa.Function, masks: ?[]const u32, result: anytype) A.Error!bool {
-        var callees: Callees = try .of(a, f);
-        defer callees.deinit(a);
+    /// `i` is the place of `result` among those that `capture` gets.
+    pub fn take(s: *Store, a: A, i: usize, f: *const ssa.Function, callees: Callees, masks: ?[]const u32, result: anytype) A.Error!bool {
         const key = s.keyOf(f, callees, masks) orelse return false;
         var r = s.pack.lookup(i, key) orelse return false;
         const T = std.meta.Child(@TypeOf(result));
@@ -129,18 +138,10 @@ pub const Store = struct {
         return true;
     }
 
-    /// Names the callees of code that was not in the store, for `take`.
-    pub fn place(s: *const Store, a: A, i: usize, f: *const ssa.Function, result: anytype) A.Error!void {
-        if (s.pack.keys[i] == null) return;
-        var callees: Callees = try .of(a, f);
-        defer callees.deinit(a);
-        result.place(callees);
-    }
-
-    /// After all checks and before addresses are written into the patches.
-    pub fn capture(s: *Store, results: anytype) A.Error!void {
-        if (s.inventory) |inv| try inv.collect(&s.pack, results);
-        return s.pack.publish(results, saveCode);
+    /// After all checks and before addresses are written into the patches. Without `bodies`, one result for each function.
+    pub fn capture(s: *Store, m: *const ssa.Module, bodies: ?Bodies, results: anytype) A.Error!void {
+        if (s.inventory) |inv| try inv.collect(&s.pack, m, bodies, results);
+        return s.pack.publish(results, if (bodies) |b| b.uses else null, saveCode);
     }
 
     fn saveCode(w: *squeeze.Writer, result: anytype) A.Error!bool {

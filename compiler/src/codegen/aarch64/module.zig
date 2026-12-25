@@ -149,8 +149,13 @@ const CompileBatch = struct {
             result.frame = 0;
             return;
         }
+        var callees: types.Callees = .{};
         if (batch.store) |store| {
-            const found = store.take(arena, idx, f, batch.ipra.callee_clobbers, result) catch |err| {
+            callees.read(core.allocator(), f) catch |err| {
+                result.frame = err;
+                return;
+            };
+            const found = store.take(arena, idx, f, callees, batch.ipra.callee_clobbers, result) catch |err| {
                 result.frame = err;
                 return;
             };
@@ -163,10 +168,7 @@ const CompileBatch = struct {
             return;
         };
         if (f.machine != null) return;
-        if (batch.store) |store| store.place(arena, idx, f, result) catch |err| {
-            result.frame = err;
-            return;
-        };
+        if (batch.store != null) result.place(callees);
         if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = error.NoUnwindTables;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
@@ -336,7 +338,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
             total += result.words.items.len;
             if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
         }
-        if (store) |s| try s.capture(results);
+        if (store) |s| try s.capture(module, null, results);
         const padded = std.mem.alignForward(usize, total, @max(1, module.rodata_alignment / 4));
         if (padded > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
         try out.words.ensureTotalCapacity(allocator, padded + (module.rodata.items.len + 3) / 4);

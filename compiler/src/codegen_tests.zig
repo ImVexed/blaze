@@ -15,6 +15,7 @@ comptime {
     _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/alive.zig");
     _ = @import("codegen/assembler.zig");
+    _ = @import("codegen/bodies.zig");
     _ = @import("codegen/carries.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");

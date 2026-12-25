@@ -80,9 +80,11 @@ pub const Store = struct {
     domain: Key,
     paths: [2]S,
     rows: std.AutoHashMapUnmanaged(Key, Row) = .empty,
+    /// By result.
     keys: []?Key,
-    /// By function, whether a row was there and could be read.
+    /// By result, whether a row was there and could be read.
     found: []bool,
+    /// The functions whose results were here.
     hits: usize = 0,
 
     pub fn openPack(a: A, io: Io, home: S, options: Options, target: []const u8, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
@@ -139,24 +141,27 @@ pub const Store = struct {
         return if (s.found[i]) s.rows.get(s.keys[i].?) else null;
     }
 
-    pub fn publish(s: *Store, results: anytype, comptime encode: anytype) A.Error!void {
+    /// `uses`: how many functions each result is of, if not one.
+    pub fn publish(s: *Store, results: anytype, uses: ?[]const u32, comptime encode: anytype) A.Error!void {
+        const keys = s.keys[0..results.len];
         var outside: usize = 0;
         var made: usize = 0;
-        for (s.keys, 0..) |maybe, i| {
+        for (keys, 0..) |maybe, i| {
             if (maybe == null) continue;
+            const functions = if (uses) |n| n[i] else 1;
             if (s.row(i)) |old| {
-                s.hits += 1;
+                s.hits += functions;
                 if (old.base) continue;
-            } else made += 1;
+            } else made += functions;
             outside += 1;
         }
         if (made == 0) return;
-        const replace = outside > s.keys.len / 8;
+        const replace = outside > keys.len / 8;
         var w: squeeze.Writer = .{ .by = {}, .a = s.a };
         var seen: std.AutoHashMapUnmanaged(Key, void) = .empty;
         var misses: usize = 0;
         var payload_bytes: usize = 0;
-        for (s.keys, results, 0..) |maybe, *result, i| {
+        for (keys, results, 0..) |maybe, *result, i| {
             const key = maybe orelse continue;
             const old = s.row(i);
             if (!replace and old != null and old.?.base) continue;
@@ -278,7 +283,7 @@ test "native pack keeps the code of a program whatever its size" {
         var s: Store = .{ .a = a, .io = t.io, .options = .{ .name = "large" }, .domain = @splat(8), .paths = .{ path, "" }, .keys = &keys, .found = &found };
         if (try publication.read(t.io, Io.Dir.cwd(), path, a, .@"1")) |bytes| try s.read(bytes, true);
         for (results, 0..) |x, i| if (s.lookup(i, @splat(x))) |r| try t.expectEqual(x, r.bytes[r.bytes.len - 1]);
-        try s.publish(&results, large);
+        try s.publish(&results, null, large);
         try t.expectEqual(hits, s.hits);
     }
 }

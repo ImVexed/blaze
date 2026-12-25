@@ -70,7 +70,7 @@ pub const Loc = struct {
 pub const CallPatch = struct {
     word_idx: u32,
     callee: FnId,
-    /// Of `callee` in `Callees`. Only the native store sets it.
+    /// Of `callee` in `Callees`, so that the code serves each function with the same body.
     place: u32 = ssa.NONE,
 
     pub fn settle(p: *CallPatch, callees: Callees) void {
@@ -98,11 +98,11 @@ pub const Callees = struct {
         c.places.deinit(a);
     }
 
-    pub fn of(a: Allocator, f: *const Function) Allocator.Error!Callees {
-        var out: Callees = .{};
-        errdefer out.deinit(a);
-        for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) try out.add(a, id);
-        return out;
+    /// Those of `f` in place of what is here.
+    pub fn read(c: *Callees, a: Allocator, f: *const Function) Allocator.Error!void {
+        c.list.clearRetainingCapacity();
+        c.places.clearRetainingCapacity();
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) try c.add(a, id);
     }
 
     fn add(c: *Callees, a: Allocator, id: FnId) !void {

@@ -46,7 +46,7 @@ pub const Session = struct {
 
     fn close(context: *anyopaque, m: *const ssa.Module) !void {
         const s = of(context);
-        try s.round.?.store.publish(m.functions.items, encode);
+        try s.round.?.store.publish(m.functions.items, null, encode);
         s.hits += s.round.?.store.hits;
         s.deinit();
     }
