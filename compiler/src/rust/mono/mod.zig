@@ -723,7 +723,7 @@ pub const Queue = struct {
             const p: *Program = @ptrCast(@alignCast(context));
             // A line is no part of what `facts.zig` compares.
             if (p.queue.q.reads) |r| r.touch(.faulty);
-            try p.queue.locations.at(p.queue, site, true);
+            try p.queue.locations.read(p.queue, site);
             return p.queue.pool.locations.get(site).?;
         }
 

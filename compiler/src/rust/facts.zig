@@ -250,6 +250,15 @@ pub const Facts = struct {
         return out.end();
     }
 
+    /// Nothing is called as one of `gone` was, so whoever read what one of them said finds no such name.
+    pub fn forget(f: *const Facts, gone: []const Def) void {
+        for (gone) |d| {
+            const at = f.position(d).?;
+            @constCast(f.names)[at] = 0;
+            @memset(@constCast(f.digests)[at * parts ..][0..parts], 0);
+        }
+    }
+
     /// By `bucketName`, what each bucket that has something of the program's own holds.
     pub fn buckets(f: *const Facts, a: A) A.Error!IdMap(u128, u128) {
         var out: IdMap(u128, u128) = .empty;

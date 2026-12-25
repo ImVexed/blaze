@@ -53,7 +53,8 @@ const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, 
 const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
 
 /// What makes a check with no fault the last one until something changes.
-const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *files.Witness };
+/// `crates` is the key of the image of the package: see `program_image.zig`.
+const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *files.Witness, crates: [32]u8 };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -325,9 +326,13 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
     const also = if (how.records) |x| try x.choose(a, &p, w) else null;
-    const judged = try a.create(verdicts.Own);
-    judged.* = .{};
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (opened.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
+    const judged = if (opened.program) |x| &x.own else blk: {
+        const own = try a.create(verdicts.Own);
+        own.* = .{};
+        break :blk own;
+    };
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
+    if (opened.program) |x| x.checked();
     const whole = now() - built;
     if (timing()) std.debug.print("us read through names {d} check incl world {d} worker types {d} flow {d} bodies made {d}\n", .{ (built - start) / 1000, whole / 1000, found.typed_ns / 1000, found.flow_ns / 1000, db.memo.bodies.load(.monotonic) });
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
@@ -412,10 +417,11 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
         const record = try a.create(Settled);
-        record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file, build_of);
+        const by = try @import("../store/artifact_cache.zig").compilerId(io);
+        record.* = .of(io, home, below.key, by, &ready, dir, file, build_of);
         const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.reader(io), .{ .pool = workers })) {
-            .yes => reuse: {
-                if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made, how.select, .{ .pool = workers })) break :reuse null;
+            .yes => |x| reuse: {
+                if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made, how.select, .{ .pool = workers })) break :reuse x;
                 if (how.from == .built) {
                     how.from.built.dir = dir;
                     how.from.built.alone = file != null;
@@ -434,7 +440,9 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         }
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) for ([_]S{ "Cargo.toml", "package.bl" }) |of_package| try witness.note(try std.fs.path.join(a, &.{ u.package.dir, of_package }));
-        settling = .{ .record = record, .compared = compared, .witness = witness };
+        // A check and all builds of one package read the same crates.
+        const crates = if (how.from == .kept) record.key else Settled.of(io, home, below.key, by, &ready, dir, file, if (how.tests) "tests" else "").key;
+        settling = .{ .record = record, .compared = compared, .witness = witness, .crates = crates };
     };
     var own: Own = .{};
     const mixed = ready.plan.mixed(options.target);
@@ -459,9 +467,9 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     if (all) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
         // The image holds one plan, and a mixed one is checked as two.
-        if (how.from == .kept and !mixed) if (settling) |s| {
+        if (!mixed) if (settling) |s| {
             const image = try a.create(ProgramImage);
-            image.* = .{ .key = s.record.key, .compared = s.compared, .witness = witness };
+            image.* = .{ .key = s.crates, .compared = s.compared, .against = s.record.against, .witness = witness };
             above.program = image;
         };
     }
@@ -475,6 +483,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     if (all) |l| if (l.dependencies) |d| for (d.db.crates.unkept, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
+    if (above.program) |x| if (timing() or @import("../fast/os_fast.zig").why()) std.debug.print("{f}\n", .{x});
     const db = mapped orelse blk: {
         const db = try a.create(session.Database);
         db.* = try p.front.queries(@intCast(workers.threadCount()));
@@ -1327,12 +1336,13 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
     defer lease.release();
     const made = try make(a, io, try store(o), testLibrary(), o, lease.pool, w);
     // The program does not wait for this.
-    defer if (made.library) |l| done(l, w, o.stays);
+    defer made.leave(w, o.stays);
     const args = launch orelse {
         if (@TypeOf(sink) != void and made.status == 0) {
             for (made.programs) |file| try sink.program(file);
             for (made.modules) |file| try sink.program(file);
         }
+        if (made.program) |p| if (made.status == 0) try w.print("{f}\n", .{p});
         for (made.programs) |file| try w.print("built {s}\n", .{file});
         for (made.modules) |file| try w.print("built {s}\n", .{file});
         try w.flush();
@@ -1435,7 +1445,7 @@ fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requ
     }
     o.select = try passed.Filter.of(a, args);
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
-    defer if (made.library) |l| done(l, w, o.stays);
+    defer made.leave(w, o.stays);
     if (made.status != 0) return made.status;
     var with_rows = asked;
     with_rows.build = o;
@@ -1704,12 +1714,31 @@ pub const Made = struct {
     plan: ?session.Plan = null,
     times: Times = .{},
     library: ?*Library = null,
+    program: ?*ProgramImage = null,
 
     /// `programs` stay. The next build of this process needs this.
     pub fn close(m: Made, w: *Io.Writer) void {
         const l = m.library orelse return;
+        m.keepProgram(l, w);
+        if (m.program) |p| p.close();
         keep(l, w);
         l.close();
+    }
+
+    /// Writes what the next build takes from this one. Nothing asks about the program any more.
+    pub fn leave(m: Made, w: *Io.Writer, stays: bool) void {
+        const l = m.library orelse return;
+        m.keepProgram(l, w);
+        if (stays or active != null) if (m.program) |p| p.close();
+        done(l, w, stays);
+    }
+
+    fn keepProgram(m: Made, l: *Library, w: *Io.Writer) void {
+        const p = m.program orelse return;
+        const x = &(p.left orelse return);
+        var arena: Arena = .init(general);
+        defer arena.deinit();
+        p.keep(arena.allocator(), general, l, &x.front, x.db, &x.report, x.lanes) catch |err| w.print("the next build reads the package again, because its image is not written: {t}\n", .{err}) catch {};
     }
 };
 
@@ -1778,8 +1807,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const u = l.package.plan.units[i];
         if (ownLibrary(&u, l.dir)) try writeInputs(a, io, try placeFor(a, io, l.dir, try std.fmt.allocPrint(a, "{s}/target/blaze/{s}.{s}.inputs", .{ l.dir, u.crate_name, name })), s.witness);
     };
-    if (l.own.status != 0) return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library };
-    if (!l.report.starts() and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
+    if (l.own.status != 0) return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library, .program = l.program };
+    if (!l.report.starts() and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library, .program = l.program };
     const clean = try cleanUnits(a, &l.package.plan, l.report.runs);
     var bins: std.ArrayList(usize) = .empty;
     var starts = false;
@@ -1803,28 +1832,28 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         // As for cargo, a package without tests has passed them.
         const none = o.tests and o.bin == null;
         if (!none) if (o.rows) |result| try result.add(.{ .crate = o.bin orelse l.name, .file = l.dir, .code = "missing_target", .message = "no matching program to build" });
-        return .{ .status = if (none) l.report.status() else 1, .plan = l.package.plan, .library = l.library };
+        return .{ .status = if (none) l.report.status() else 1, .plan = l.package.plan, .library = l.library, .program = l.program };
     }
     const asked = bins.items.len;
     if (starts) for (l.package.plan.units, 0..) |u, i| if (u.target.kind == .bin and !u.harness) try bins.append(a, i);
     if (entries.len != 0 and !executable.loads(target)) {
         try w.print("not built: `{s}`: a module can be built for {s} only\n", .{ l.db.crates.unkept[entries[0].crate].text(l.db.crates.unkept[entries[0].crate].row(entries[0]).name), Target.aarch64_macos.triple() });
         // Its programs do not need it: they load the module while they run.
-        if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library };
+        if (asked == 0) return .{ .status = 2, .plan = l.package.plan, .library = l.library, .program = l.program };
         entries = &.{};
     }
     if (o.profile != null and (asked != 1 or entries.len != 0)) {
         try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
-        return .{ .status = 1, .library = l.library };
+        return .{ .status = 1, .library = l.library, .program = l.program };
     }
     if (o.result != null and (asked != 1 or entries.len != 0 or o.tests or o.goal == .size or o.profile != null or o.output != null)) return error.InvalidTarget;
     if (o.explain != null and (asked != 1 or entries.len != 0)) {
         try w.writeAll("An explanation describes one program. Select it with --bin NAME.\n");
-        return .{ .status = 1, .library = l.library };
+        return .{ .status = 1, .library = l.library, .program = l.program };
     }
     if (o.output != null and asked + entries.len != 1) {
         try w.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
-        return .{ .status = 1, .library = l.library };
+        return .{ .status = 1, .library = l.library, .program = l.program };
     }
     if (l.library) |x| if (x.dependencies) |*d| d.settle(general) catch |err| try w.print("the bodies of the dependencies stay in memory: {t}\n", .{err});
     var made: std.ArrayList(S) = .empty;
@@ -1877,7 +1906,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                 const data = if (image.* == .aarch64_macos) try machMap(a, profile.template, image, bytes, dest.owners) else profile.template;
                 writeSideFile(io, profile.file, data) catch |err| {
                     try notDone(a, w, "write", profile.file, err);
-                    return .{ .status = 2, .library = l.library };
+                    return .{ .status = 2, .library = l.library, .program = l.program };
                 };
             } else dest.write(a, io, image, p.product.entry) catch |err| {
                 const origin = failed orelse return err;
@@ -1888,7 +1917,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         }
         if (o.explain) |file| writeSideFile(io, file, explanation.bytes) catch |err| {
             try notDone(a, w, "write", file, err);
-            return .{ .status = 2, .library = l.library };
+            return .{ .status = 2, .library = l.library, .program = l.program };
         };
         if (o.tests) try passed.note(a, io, out, p.tests, if (at < asked) l.package.plan.built[i].?.cases else null, if (p.reach) |*g| (if (at < asked) g else null) else null);
         times.write += now() - start;
@@ -1915,8 +1944,11 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (l.report.status() != 0) std.debug.print("no record: a condition is open\n", .{});
     }
     // An open condition is told at each build, so this one is not remembered as done.
-    if (status == 0 and l.report.status() == 0 and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = try o.named(a, made.items, output), .started = started.items, .modules = try o.named(a, modules.items, output) }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
-    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
+    if (status == 0 and l.report.status() == 0 and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a), .{ .made = try o.named(a, made.items, output), .started = started.items, .modules = try o.named(a, modules.items, output) }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    if (status == 0 and l.report.status() == 0) if (l.program) |x| {
+        x.left = .{ .front = l.package.front, .db = l.db, .report = l.report, .lanes = workers.threadCount() };
+    };
+    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library, .program = l.program };
 }
 
 const ProfileMap = struct {

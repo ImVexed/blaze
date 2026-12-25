@@ -20,6 +20,8 @@ This is the state of the branch `lead/v1-linux` on 23 December 2026. It started 
 | Instances above 1 GiB are read | They were written and then refused with StreamTooLong, so the second build of a very large program failed. |
 | A finished build has a record also with `-o`, with C archives and with macros that read their package | Without one, an unchanged build read, checked and linked everything again. |
 | What the tests reach is kept beside their program | Another filter built the whole program again. |
+| Each thread fills its own chunk of the shared arena | With 32 threads most of the time went into page faults on the same page table. |
+| A build puts edited functions into the crates of the last one | It read, named and checked every crate of the program again after each edit. Only `check` used their image. |
 
 The rows on nested statics, native code and instances have been tried only on small programs: a static behind 140 calls builds and runs, and the tests of the topics `any number of calls`, `native pack`, `instances`, `splice`, `capture` and `duplicate` pass. The whole test suite was not run on this branch.
 
@@ -30,4 +32,4 @@ The rows on nested statics, native code and instances have been tried only on sm
 ## How to resume
 
 1. Build with Zig 0.17.1 in `compiler/`: `zig build install host-tools -Doptimize=fast -Dcpu=x86_64_v3`. This takes about 30 minutes on one core. Without `-Dcpu` the program runs only on processors like the one that built it.
-2. In a container set `BLAZE_SANDBOX=container`. `BLAZE_TIMES=1` prints the phases. `BLAZE_WHY=1` prints unproven debts, why an unchanged build was made again and, for an edit that was not spliced, the line of the rule that refused it.
+2. In a container set `BLAZE_SANDBOX=container`. `BLAZE_TIMES=1` prints the phases. `BLAZE_WHY=1` prints unproven debts and why an unchanged build was made again. Each build says how many edited functions it put into the crates of an earlier build, or why it read the whole package again.

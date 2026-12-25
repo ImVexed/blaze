@@ -65,6 +65,11 @@ const Row = extern struct {
             };
         }
 
+        /// Whether a build wrote it, and so read nothing of it.
+        fn made(k: Kind) bool {
+            return k == .program or k == .started or k == .module;
+        }
+
         fn whole(k: Kind) bool {
             return k == .file or k == .lines;
         }
@@ -116,6 +121,8 @@ pub const Settled = struct {
     hashes: ?*host.Known = null,
     /// What `holds` found that a build wrote.
     built: Programs = .{},
+    /// What `holds` found against the record.
+    against: Against = .{},
     /// A check with no errors can still owe the user a warning on every hit.
     unchecked_lints: bool = false,
 
@@ -150,27 +157,36 @@ pub const Settled = struct {
         return std.fmt.allocPrint(a, "{s}/.blaze/store/settled-1/{x:0>3}", .{ s.home, s.slot });
     }
 
+    pub const Against = struct {
+        file: S = "",
+        why: S = "",
+
+        pub fn format(x: Against, w: *Io.Writer) Io.Writer.Error!void {
+            try w.print("{s}{s}{s}", .{ x.file, if (x.file.len == 0) "" else " ", x.why });
+        }
+    };
+
     /// All files of a check without a fault, each compared with what it is now. Only `holds` makes one, after it looked at
     /// every file, so nobody can take a comparison that was given up for one that found nothing.
     pub const Compared = struct {
         /// Every file that the check read or looked for.
         files: std.StringHashMapUnmanaged(Row),
-        /// Those of `files` that say something else now. Never empty.
+        /// Those of `files` that say something else now.
         edited: std.StringHashMapUnmanaged(void),
         /// Packages that a macro could read, none of which changed.
         trees: Trees,
     };
     const Trees = std.StringArrayHashMapUnmanaged([32]u8);
-    pub const Held = union(enum) { no, edited: Compared, yes };
+    pub const Held = union(enum) { no, edited: Compared, yes: Compared };
 
     /// Whether the check with this key found nothing, and none of its files changed since, or only sources. `corpus` has the outputs of
     /// the library's scripts, and `reader` reads the sources of the package.
     pub fn holds(s: *Settled, a: A, corpus: S, reader: files.Reader, team: Team) !Held {
-        const bytes = try publication.read(s.io, Io.Dir.cwd(), try s.path(a), a, .@"1") orelse return no("there is no record", "");
-        if (bytes.len < @sizeOf(Head)) return no("the record is damaged", "");
+        const bytes = try publication.read(s.io, Io.Dir.cwd(), try s.path(a), a, .@"1") orelse return s.no("there is no record", "");
+        if (bytes.len < @sizeOf(Head)) return s.no("the record is damaged", "");
         const head = std.mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
-        if (!std.mem.eql(u8, &head.key, &s.key)) return no("the record is of another compiler, plan or program", "");
-        if (!std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return no("the record is damaged", "");
+        if (!std.mem.eql(u8, &head.key, &s.key)) return s.no("the record is of another compiler, plan or program", "");
+        if (!std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return s.no("the record is damaged", "");
         if (head.unchecked_lints > 1) return error.CorruptCheckRecord;
         s.unchecked_lints = head.unchecked_lints == 1;
         const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
@@ -182,7 +198,7 @@ pub const Settled = struct {
         if (head.uses > bytes.len - @sizeOf(Head)) return error.CorruptCheckRecord;
         var at: usize = @sizeOf(Head) + @as(usize, @intCast(head.uses));
         const uses = std.json.parseFromSliceLeaky(Uses, a, bytes[@sizeOf(Head)..at], .{}) catch return error.CorruptCheckRecord;
-        if (!try uses.current(a, s.io, corpus)) return no("the outputs of the library's scripts changed", "");
+        if (!try uses.current(a, s.io, corpus)) return s.no("the outputs of the library's scripts changed", "");
         for (0..count) |_| {
             const end = std.mem.findScalarPos(u8, bytes, at, 0) orelse return error.CorruptCheckRecord;
             if (bytes.len - end - 1 < @sizeOf(Row)) return error.CorruptCheckRecord;
@@ -200,14 +216,20 @@ pub const Settled = struct {
         try s.known.ensureTotalCapacity(a, @intCast(rows.len));
         for (rows) |row| s.known.putAssumeCapacity(row.file, row.row);
         var written = false;
+        var lost = false;
         for (rows, looks) |*row, *x| if (x.changed) {
+            if (row.row.kind.made()) {
+                x.changed = false;
+                lost = true;
+                continue;
+            }
             if (s.onlyWritten(row)) {
                 bytes[row.at..][0..@sizeOf(Row)].* = std.mem.toBytes(row.row);
                 x.changed = false;
                 written = true;
-            } else if (!row.row.kind.editable()) return no("changed", row.file);
+            } else if (!row.row.kind.editable()) return s.no("changed", row.file);
         };
-        for (trees.keys(), trees.values()) |dir, is| if (!try s.same(a, dir, is)) return no("has another file, and a macro could read it", dir);
+        for (trees.keys(), trees.values()) |dir, is| if (!try s.same(a, dir, is)) return s.no("has another file, and a macro could read it", dir);
         var edited: std.StringHashMapUnmanaged(void) = .empty;
         for (rows, looks) |*row, x| if (x.changed) {
             var witness: files.Witness = .{ .a = a, .io = s.io };
@@ -218,8 +240,8 @@ pub const Settled = struct {
                 continue;
             }
             // Whoever checks it reads it again and says why it cannot be read.
-            const text_ = again_.ofAny(a, row.file) catch |err| return if (err == error.OutOfMemory) err else .no;
-            const tokens = try tokensOf(a, text_) orelse return .no;
+            const text_ = again_.ofAny(a, row.file) catch |err| return if (err == error.OutOfMemory) err else s.no("cannot be read", row.file);
+            const tokens = try tokensOf(a, text_) orelse return s.no("has a token that nobody can read", row.file);
             if (!std.mem.eql(u8, &tokens, &row.row.tokens)) {
                 try edited.put(a, row.file, {});
                 continue;
@@ -228,13 +250,14 @@ pub const Settled = struct {
             bytes[row.at..][0..@sizeOf(Row)].* = std.mem.toBytes(row.row);
             written = true;
         };
-        if (edited.count() != 0) return .{ .edited = .{ .files = s.known, .edited = edited, .trees = trees } };
+        const compared: Compared = .{ .files = s.known, .edited = edited, .trees = trees };
+        if (edited.count() != 0 or lost) return .{ .edited = compared };
         if (written) {
             bytes[0..32].* = sum(bytes[32..]);
             try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{bytes}, .{ .kind = .private, .make_path = true });
         }
         s.built = try programsOf(a, rows);
-        return .yes;
+        return .{ .yes = compared };
     }
 
     /// A file of the record, and where its row starts.
@@ -274,8 +297,9 @@ pub const Settled = struct {
     }
 
     /// Says with `BLAZE_WHY` what stands against a record.
-    fn no(why: S, file: S) Held {
-        if (@import("../fast/os_fast.zig").why()) std.debug.print("not settled: {s}{s}{s}\n", .{ file, if (file.len == 0) "" else " ", why });
+    fn no(s: *Settled, why: S, file: S) Held {
+        s.against = .{ .file = file, .why = why };
+        if (@import("../fast/os_fast.zig").why()) std.debug.print("not settled: {f}\n", .{s.against});
         return .no;
     }
 
@@ -312,14 +336,14 @@ pub const Settled = struct {
         return out;
     }
 
-    /// Only for a check that found and skipped nothing. With `built`, the programs of a build, the tokens of a file stand
-    /// for nothing: a program has the lines of its panics.
+    /// Only for a check that found and skipped nothing. With `built`, the programs of a build, the tokens of a source do
+    /// not stand for it: a program has the lines of its panics.
     pub fn keep(s: *const Settled, a: A, uses: Uses, w: *const files.Witness, crates: []const *const Crate, built: ?Programs) !void {
         if (w.unsure) {
-            _ = no("a file changed while it was read", "");
+            if (@import("../fast/os_fast.zig").why()) std.debug.print("not settled: a file changed while it was read\n", .{});
             return;
         }
-        const shapes = if (built == null) try plain(a, crates) else std.StringHashMapUnmanaged(Source).empty;
+        const shapes = try plain(a, crates);
         var out: std.ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
         try out.appendSlice(a, std.mem.asBytes(&Head{
@@ -336,7 +360,7 @@ pub const Settled = struct {
             if (is) |x| {
                 row.is = x;
                 row.kind = .file;
-                if (shapes.get(file)) |source| if (source.lines) {
+                if (shapes.get(file)) |source| if (source.lines or built != null) {
                     row.kind = .lines;
                 } else {
                     const old = s.known.get(file);

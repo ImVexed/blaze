@@ -59,20 +59,24 @@ pub const Text = struct {
         }.order);
     }
 
+    pub fn asked(t: *const Text) void {
+        if (t.placed) |placed| placed.store(true, .monotonic);
+    }
+
     /// From 1.
     pub fn line(t: *const Text, offset: u32) u32 {
-        if (t.placed) |placed| placed.store(true, .monotonic);
+        t.asked();
         return @intCast(upTo(t.lines, offset));
     }
 
     pub const At = struct { line: u32, column: u32 };
     /// Both from 1; columns count characters.
     pub fn place(t: *const Text, offset: u32) At {
-        if (t.placed) |placed| placed.store(true, .monotonic);
+        t.asked();
         return t.noted(offset);
     }
 
-    /// `place` for one who notes in `Crate.lines` that it asked.
+    /// `place` for one who notes in `Crate.lines` that it asked, or asks in each build again.
     pub fn noted(t: *const Text, offset: u32) At {
         const n: u32 = @intCast(upTo(t.lines, offset));
         const start = t.lines[n - 1];
