@@ -295,6 +295,32 @@ test "rust.reuse changing a declared bound rechecks just the headers that inheri
     try t.expectEqualStrings("named unnamed", again.bodies);
 }
 
+test "rust.reuse inferred named constants read the initializer before a caller reuses their type" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(mut self); }
+        \\fn read_value() -> bool { VALUE }
+        \\fn independent() -> i32 { 3 }
+        \\const VALUE =
+    ;
+    const yes = head ++ " true;";
+    const other = head ++ " 9u8;";
+    const first = try Run.in(a, .blaze2027, yes, &.{}, .flow);
+    errdefer std.debug.print("{s}", .{first.report});
+    try t.expectEqual(0, first.status);
+    const before = try first.left(a, &.{});
+    const change = try Run.in(a, .blaze2027, other, before, .flow);
+    try t.expectEqual(1, change.status);
+    try t.expectEqualStrings((try Run.in(a, .blaze2027, other, null, .flow)).report, change.report);
+    try t.expect(std.mem.find(u8, change.bodies, "read_value") != null);
+    try t.expect(std.mem.find(u8, change.bodies, "independent") == null);
+    const back = try Run.in(a, .blaze2027, yes, try change.left(a, before), .flow);
+    try t.expectEqualStrings(first.report, back.report);
+}
+
 test "rust.reuse Blaze checks a found name again when a second item appears and disappears" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -756,6 +782,23 @@ test "rust.reuse deterministic edit fuel" {
     try t.expectEqual(EditRun{ .count = 160, .seed = 1, .verbose = false }, try EditRun.parse(null, null));
     try t.expectEqual(EditRun{ .count = 1, .seed = 0, .verbose = true }, try EditRun.parse("1", "0"));
     try t.expectError(error.EmptyEditRun, EditRun.parse("0", null));
+}
+
+test "rust.reuse moving a constant or static across its dependency keeps a cycle visible" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ "const", "static" }, .{ "X", "Y X" }) |kind, checked| {
+        const x = kind ++ " X: usize = Y;";
+        const y = kind ++ " Y: usize = X;";
+        const first = try Run.of(a, prelude ++ x ++ y, &.{});
+        const edited = prelude ++ y ++ x;
+        const fresh = try Run.of(a, edited, null);
+        try std.testing.expect(std.mem.indexOf(u8, fresh.report, "E0391") != null);
+        const again = try Run.of(a, edited, try first.left(a, &.{}));
+        try std.testing.expectEqualStrings(fresh.report, again.report);
+        try std.testing.expectEqualStrings(checked, again.bodies);
+    }
 }
 
 test "rust.reuse after any edits the report is that of a check from nothing" {

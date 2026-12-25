@@ -32,6 +32,7 @@ pub const Member = struct {
 
 pub const members = [_]Member{
     .{ .dir = "bench/wasm/blood" },
+    .{ .dir = "bench/zoekt/blood" },
     .{ .dir = "bench/1brc" },
     .{ .dir = "bench/jsonbench" },
     .{ .dir = "bench/bvr", .manifest = "Package { name: \"bvr_rows\", src: \".\", deps: [Dep { name: \"tls\", caps: [.Fs] }], caps: [.Fs, .Env, .Stdio, .Process] }\n" },
@@ -50,6 +51,7 @@ pub const fetched = [_]Fetched{
 
 /// Generated, fixed-size corpora from the pinned release's bench/wasm/fixtures/SHA256SUMS.
 pub const generated = [_]struct { name: S, sha256: S }{
+    .{ .name = "rand_4mb.bin", .sha256 = "aec939e1948e860ea9ef40c85e67cbd926945a5425d08f41dea8072b1c581d61" },
     .{ .name = "csv_18k.csv", .sha256 = "e4eb5f0837737c2e8a1e1ceac551c94cfc59e18b9e5967b2f47a0b072357c7a0" },
     .{ .name = "regex_corpus.txt", .sha256 = "3f073a2fb8cfc9200feb4cd3dc8bd9c286ed16825bc9a8a6c012606ad4394927" },
     .{ .name = "ndjson_64k.ndjson", .sha256 = "213f0767f6388366c04fc3a34e01aae9d3163042a8a93006f2605754ae10000d" },
@@ -135,6 +137,21 @@ fn wasm(comptime name: S, comptime file: S, comptime turns: u64) Row {
     };
 }
 
+/// Round zero emits every range in order. Positive rounds instead print clock readings.
+fn zoekt(comptime mode: S, comptime documents: u64) Row {
+    const inputs = &[_]S{ "zoekt-corpus", "zoekt-queries" };
+    return .{
+        .suite = "zoekt",
+        .name = mode,
+        .ours = .{ .job = "zoekt" },
+        .rival = .{ .blood_app = "zoekt.main" },
+        .args = &.{ inputs[0], inputs[1], mode, "0" },
+        .inputs = inputs,
+        .scale = documents,
+        .note = "whole corpus, twelve queries and complete ordered hit ranges",
+    };
+}
+
 /// One row for each workload that a suite of Blood's names, while we have no program for it.
 fn missing(comptime suite: S, comptime names: []const S, comptime note: S) [names.len]Row {
     var all: [names.len]Row = undefined;
@@ -152,17 +169,17 @@ pub const rows = [_]Row{
     with(cli("cli-bfd", "by extension", "find-files", "bfd", &.{ "-t", "f", "-e", "log", ".", "tree" }, &.{"tree"}, 20), .{ .any_order = true }),
     with(cli("cli-bfd", "by name", "find-files", "bfd", &.{ "-t", "f", "file_07", "tree" }, &.{"tree"}, 20), .{ .any_order = true }),
     cli("cli-bjq", "one field", "jq", "bjq", &.{ "-r", ".level", "events.ndjson" }, &.{"events.ndjson"}, 12),
-    cli("cli-bjq", "select and build", "jq", "bjq", &.{ "-c", "select(.status >= 400) | {id, level, ms}", "events.ndjson" }, &.{"events.ndjson"}, 4),
+    cli("cli-bjq", "select and build", "jq", "bjq", &.{ "-c", "select(.status >= 400) | {id, level, ms}", "events.ndjson" }, &.{"events.ndjson"}, 8),
     cli("cli-bjq", "filter an array", "jq", "bjq", &.{ "-r", ".[] | select(.status >= 500) | .id", "array15m.json" }, &.{"array15m.json"}, 8),
     cli("cli-bawk", "sum a column", "line-script", "bawk2", &.{ "-F", "\\t", "{s+=$3} END{printf \"%.0f\\n\", s}", "rows500k.tsv" }, &.{"rows500k.tsv"}, 8),
     cli("cli-bawk", "count rows", "line-script", "bawk2", &.{ "-F,", "NR>1 && $5==500 {n++} END{print n}", "rows500k.csv" }, &.{"rows500k.csv"}, 8),
     with(cli("cli-bdiff", "unified", "file-diff", "bdiff", &.{ "-u", "--label", "old", "--label", "new", "old50k.txt", "new50k.txt" }, &.{ "old50k.txt", "new50k.txt" }, 160), .{ .exit = 1 }),
-    cli("cli-bwc", "lines", "wc", "bwc", &.{ "-l", log }, &.{log}, 16),
+    cli("cli-bwc", "lines", "wc", "bwc", &.{ "-l", log }, &.{log}, 32),
     // With one byte for each character, the size of the file is the answer.
-    with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 16), .{ .locale = "en_US.UTF-8" }),
+    with(cli("cli-bwc", "characters", "wc", "bwc", &.{ "-m", log }, &.{log}, 32), .{ .locale = "en_US.UTF-8" }),
     cli("cli-bwc", "words", "wc", "bwc", &.{ "-w", "rows500k.tsv" }, &.{"rows500k.tsv"}, 48),
     cli("bsed", "replace", "line-edit", "bsed", &.{ "s/ERROR/FATAL/g", log }, &.{log}, 16),
-    cli("bsed", "delete", "line-edit", "bsed", &.{ "/DEBUG/d", log }, &.{log}, 8),
+    cli("bsed", "delete", "line-edit", "bsed", &.{ "/DEBUG/d", log }, &.{log}, 16),
     cli("bsed", "print", "line-edit", "bsed", &.{ "-n", "/ERROR/p", log }, &.{log}, 16),
     cli("bsed", "several expressions", "line-edit", "bsed", &.{ "-E", "-e", "s/svc-([0-9]+)/S\\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log }, &.{log}, 4),
     cli("bsort", "by bytes", "sort-lines", "bsort", &.{ "--parallel=1", log }, &.{log}, 3),
@@ -228,7 +245,7 @@ pub const rows = [_]Row{
     turning("bvr", "vec_sort_str", 30),
     turning("bvr", "str_join", 4),
     turning("bvr", "vec_sort_u64", 80),
-    turning("bvr", "bytes_push", 30),
+    turning("bvr", "bytes_push", 60),
     turning("bvr", "map_insert_u64", 3),
     turning("bvr", "vec_index_write", 50),
     turning("bvr", "vec_push_pop", 30),
@@ -274,13 +291,18 @@ pub const rows = [_]Row{
     wasm("csv_count", "csv_18k.csv", 3000),
     with(wasm("regex_teddy", "regex_corpus.txt", 1400), .{ .same_work = false, .note = "leftmost-longest on Node/V8: Blaze Aho-Corasick, Blood Teddy" }),
     wasm("json_ndjson", "ndjson_64k.ndjson", 200),
+    wasm("blake3_4mb", "rand_4mb.bin", 700),
+    wasm("sha256_4mb", "rand_4mb.bin", 280),
 }
     // Whole suites that measure a library from inside, or a system around the program: every workload by its name there.
     ++ missing("ui", &.{ "short", "typical", "typical_memo", "long", "adversarial", "noop_warm_frame", "steady_hover" }, "nearest: packages/ui with graphics") //
-    ++ missing("zoekt", &.{ "scan", "index" }, "nearest: packages/ripgrep and automaton; the trigram index is missing") //
+    ++ [_]Row{
+        // One 8192-document corpus clears startup for the index. The scan needs three.
+        zoekt("scan", 3 * 8192),
+        zoekt("index", 8192),
+    } //
     ++ missing("tasks", &.{ "packed", "nested" }, "waves of 4,096 buffers; nearest: packages/parallel") //
     ++ missing("ingress", &.{ "steady", "overload", "storm", "recovery" }, "nearest: packages/net, live and rate") //
-    ++ missing("wasm", &.{ "blake3_4mb", "sha256_4mb" }, "Blaze has a wasm target; the driver is missing") //
     ++ missing("bsqlite", &.{
         "PK",         "PREPARE",   "COUNT",      "SUM",           "FILTERED_AGG",  "GROUP_BY",     "TOP_K",        "FULL_SORT", "IN_NOT_IN",             "JOIN",           "WINDOW",
         "INDEXED_EQ", "RANGE_SUM", "RANGE_ROWS", "APPEND_INSERT", "RANDOM_INSERT", "PLAIN_UPDATE", "ARITH_UPDATE", "DELETE",    "WAL_AUTOCOMMIT_INSERT", "SPILLED_UPDATE", "CREATE_INDEX",
@@ -309,15 +331,22 @@ pub const rows = [_]Row{
     ++ missing("concurrency-arena", &.{ "normal", "http", "ws", "workflows" }, "nearest: packages/http, ws and tasks") //
     ++ missing("scheduler-eval", &.{ "w1 compute scaling", "w2 fork and join", "w3 mixed blocking", "w4 channels", "w5 server shards", "w6 mutex storm", "w7 preemption", "w8 fork flood", "w9 dead connections", "w10 process limit", "w11 cancelled agents", "w12 caller runs", "w13 locked shards", "w14 wake-ups", "w15 join order", "w16 drain" }, "nearest: packages/parallel and tasks") //
     // More public package APIs.
-    ++ missing("packages", &.{"binfmt"}, "nearest: packages/machine and link; no reader with a public function of the same job") //
-    // Both jobs consume the entire file of random words, including the two header words.
     ++ [_]Row{
+        with(pair("binfmt", 1), .{ .note = "Mach-O UUID extraction from thin 64-bit headers, including missing IDs" }),
+        // Both jobs consume the entire file of random words, including the two header words.
         wordFile("math", 18, "all Vec3 cross products, Blaze gpu and Blood math"),
         wordFile("proto", 32, "all unsigned varint lengths, Blaze leb128 and Blood proto"),
     } //
     ++ missing("packages", &.{"quic"}, "theirs reads headers and varints and has no connection; ours reads whole packets in a connection only") //
     ++ missing("packages", &.{"shader"}, "we have no parser of a shading language") //
-    ++ missing("packages", &.{"xz"}, "we have no xz package");
+    ++ missing("packages", &.{"xz"}, "we have no xz package") //
+    ++ [_]Row{
+        // Exercise the planned RFC 4180 suite with quoted commas, doubled quotes and multiline fields.
+        cli("bcsv", "select", "csv-rows", "bcsv", &.{ "select", "note,id,region", quoted }, &.{quoted}, 3),
+        cli("bcsv", "to-json", "csv-rows", "bcsv", &.{ "to-json", quoted }, &.{quoted}, 3),
+    };
+
+const quoted = "quoted500k.csv";
 
 fn wordFile(comptime name: S, comptime scale: u64, comptime note: S) Row {
     return with(pair(name, scale), .{ .args = &.{"ordered-insert"}, .inputs = &.{"ordered-insert"}, .note = note });
@@ -369,11 +398,12 @@ test "find and replace uses the real Blood filter and checks complete output" {
     try std.testing.expectEqual(2, count);
 }
 
-test "cross products and varint lengths compare the full word file in order" {
+test "Mach-O UUIDs, cross products and varint lengths compare a whole file in order" {
     var count: usize = 0;
     for (rows) |row| {
         if (!std.mem.eql(u8, row.suite, "packages")) continue;
-        if (!std.mem.eql(u8, row.name, "math") and !std.mem.eql(u8, row.name, "proto")) continue;
+        const binfmt = std.mem.eql(u8, row.name, "binfmt");
+        if (!binfmt and !std.mem.eql(u8, row.name, "math") and !std.mem.eql(u8, row.name, "proto")) continue;
         try std.testing.expect(row.ours != null and row.ours.? == .job);
         try std.testing.expect(row.rival != null and row.rival.? == .blood_job);
         try std.testing.expectEqualStrings(row.name, row.ours.?.job);
@@ -381,26 +411,71 @@ test "cross products and varint lengths compare the full word file in order" {
         try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
         try std.testing.expect(row.our_args == null and row.args.len == 1 and row.inputs.len == 1);
         try std.testing.expectEqualStrings(row.inputs[0], row.args[0]);
-        try std.testing.expectEqualStrings("ordered-insert", row.inputs[0]);
+        try std.testing.expectEqualStrings(if (binfmt) "binfmt" else "ordered-insert", row.inputs[0]);
+        if (binfmt) try std.testing.expect(std.mem.find(u8, row.note, "Mach-O UUID") != null);
         count += 1;
     }
-    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqual(3, count);
+}
+
+test "quoted CSV projection and JSON conversion compare all rows in order" {
+    const commands = [_]S{ "select", "to-json" };
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "bcsv")) continue;
+        if (row.inputs.len != 1 or !std.mem.eql(u8, row.inputs[0], "quoted500k.csv")) continue;
+        try std.testing.expect(count < commands.len);
+        try std.testing.expectEqualStrings(commands[count], row.args[0]);
+        try std.testing.expectEqualStrings(row.inputs[0], row.args[row.args.len - 1]);
+        try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
+        try std.testing.expect(row.our_args == null and row.check_args == null);
+        try std.testing.expect(row.scale >= 1);
+        count += 1;
+    }
+    try std.testing.expectEqual(commands.len, count);
+}
+
+test "Zoekt compares every byte range on the same documents and queries" {
+    const modes = [_]S{ "scan", "index" };
+    const sizes = [_]u64{ 3 * 8192, 8192 };
+    var count: usize = 0;
+    for (rows) |row| {
+        if (!std.mem.eql(u8, row.suite, "zoekt")) continue;
+        try std.testing.expect(count < modes.len);
+        try std.testing.expectEqualStrings(modes[count], row.name);
+        try std.testing.expect(row.ours != null and row.rival != null);
+        try std.testing.expect(row.ours.? == .job and row.rival.? == .blood_app);
+        try std.testing.expectEqualStrings("zoekt", row.ours.?.job);
+        try std.testing.expectEqualStrings("zoekt.main", row.rival.?.blood_app);
+        try std.testing.expect(row.same_work and !row.any_order and row.exit == 0);
+        try std.testing.expect(row.our_args == null and row.args.len == 4 and row.inputs.len == 2);
+        for (row.inputs, row.args[0..2]) |file, arg| try std.testing.expectEqualStrings(file, arg);
+        try std.testing.expectEqualStrings(row.name, row.args[2]);
+        try std.testing.expectEqualStrings("0", row.args[3]);
+        try std.testing.expectEqual(sizes[count], row.scale);
+        count += 1;
+    }
+    try std.testing.expectEqual(modes.len, count);
 }
 
 test "Wasm jobs use one pinned input for both modules at every scale" {
     var count: usize = 0;
     for (rows) |row| {
-        if (!std.mem.eql(u8, row.suite, "wasm") or row.ours == null) continue;
+        if (!std.mem.eql(u8, row.suite, "wasm")) continue;
+        try std.testing.expect(row.ours != null and row.rival != null);
         try std.testing.expect(row.ours.? == .wasm_job);
         try std.testing.expect(row.rival.? == .blood_wasm_job);
         try std.testing.expectEqualStrings(row.name, row.args[0]);
         try std.testing.expectEqualStrings("{scale+1}", row.args[1]);
         try std.testing.expectEqualStrings(row.inputs[0], row.args[2]);
         try std.testing.expect(row.our_args == null);
+        if (std.mem.endsWith(u8, row.name, "_4mb")) {
+            try std.testing.expectEqualStrings("rand_4mb.bin", row.inputs[0]);
+        }
         for (generated) |pin| {
             if (std.mem.eql(u8, row.inputs[0], pin.name)) break;
         } else return error.MissingFixture;
         count += 1;
     }
-    try std.testing.expectEqual(4, count);
+    try std.testing.expectEqual(6, count);
 }

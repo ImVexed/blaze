@@ -157,9 +157,9 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     try out.insts.ensureTotalCapacity(a, source.insts.len + 4 * count);
 
     // Every edge writes the phi's second home, and the block copies it when all its phis are there.
-    // So a phi may read another phi of its block, and an edge needs no block of its own. Phis of several blocks have one
-    // such home together, unless some block would write two values to it: whoever leaves a loop reads what the next turn
-    // would have read, and no turn copies it for him.
+    // So a phi may read another phi of its block, and an edge needs no block of its own.
+    // The exit and the next turn of a loop can share a write. Keep unrelated joins
+    // independent so that one loop's register choices do not constrain another.
     const incoming = try a.alloc(Id, source.insts.len);
     defer a.free(incoming);
     var all_phis: std.ArrayList(Id) = .empty;
@@ -216,6 +216,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
                 for (block.inst_start + 1..body) |p| {
                     if (ops[p] == .phi and tys[p].isVector()) try b.vector(.vload128, .void, &.{ incoming[p], @intCast(p) });
                 }
+                try readExit(&b, @intCast(n), incoming, uses);
             }
             if (phis and at == moves) {
                 const targets: [2]u32 = switch (last) {
@@ -303,15 +304,57 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     return b.out;
 }
 
+/// The backedge already wrote the next values. An exit with just that
+/// predecessor can read them too, ending the live ranges at the copies
+/// instead of carrying both names for the same vector out of the loop.
+fn readExit(b: *Builder, n: ssa.BlockId, incoming: []const Id, uses: []const u32) !void {
+    const f = b.source;
+    const preds = f.predsOf(n);
+    if (preds.len != 1 or preds[0] == n) return;
+    const pred = preds[0];
+    const loop = f.blocks.items[pred];
+    const end = f.insts.get(loop.inst_end - 1);
+    if (end.op != .branch or (end.rhs != pred and end.aux != pred)) return;
+    const ops = f.insts.items(.op);
+    var p = loop.inst_start + 1;
+    while (ops[p] == .phi) : (p += 1) {
+        if (!f.insts.items(.ty)[p].isVector()) continue;
+        for (f.phiArgsOf(p)) |inc| {
+            if (inc.block != pred or uses[inc.value] < 2) continue;
+            if (inc.value <= p or inc.value >= loop.inst_end or ops[inc.value] == .phi) continue;
+            try b.vector(.vload128, .void, &.{ incoming[p], inc.value });
+        }
+    }
+}
+
+test "unrelated vector joins leave their registers independent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Function = .{ .name = "joins" };
+    for (0..2) |i| try f.insts.append(a, .{ .op = .phi, .ty = .u64x2, .lhs = @intCast(i * 2), .rhs = 2 });
+    for (0..4) |i| try f.phi_incomings.append(a, .{ .block = @intCast(i), .value = @intCast(i + 2) });
+    const inc = &f.phi_incomings.items[2];
+    const incoming = [_]Id{ 7, NONE };
+    try std.testing.expect(!together(&f, &incoming, &.{0}, 7, 1));
+    inc.block = 1;
+    try std.testing.expect(!together(&f, &incoming, &.{0}, 7, 1));
+    inc.value = 3;
+    try std.testing.expect(together(&f, &incoming, &.{0}, 7, 1));
+}
+
 /// Whether `p` can get its values through `home`, as those of `before` do that have it.
 fn together(f: *const Function, incoming: []const Id, before: []const Id, home: Id, p: Id) bool {
+    var shared = false;
     for (before) |q| {
         if (incoming[q] != home) continue;
         for (f.phiArgsOf(q)) |x| for (f.phiArgsOf(p)) |y| {
-            if (x.block == y.block and x.value != y.value) return false;
+            if (x.block != y.block) continue;
+            if (x.value != y.value) return false;
+            shared = true;
         };
     }
-    return true;
+    return shared;
 }
 
 const arm = @import("aarch64/vector_registers.zig");
@@ -849,7 +892,7 @@ pub fn split(a: Allocator, scratch: Allocator, f: *const Function, masks: []cons
     return null;
 }
 
-fn useCounts(scratch: Allocator, f: *const Function) ![]u32 {
+pub fn useCounts(scratch: Allocator, f: *const Function) ![]u32 {
     const counts = try scratch.alloc(u32, f.insts.len);
     @memset(counts, 0);
     for (0..f.insts.len) |i| {
@@ -1285,11 +1328,17 @@ test "vector values that go round a loop and swap have registers, and none acros
 }
 
 test "who leaves a loop reads what the next turn would read, without a copy in each turn" {
+    try expectSharedExit(true);
+    try expectSharedExit(false);
+}
+
+fn expectSharedExit(can_skip: bool) !void {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // Without a turn the sum is the one from before, so the block behind the loop has a phi of its own.
+    // A loop that can be skipped has another phi on exit. Otherwise the
+    // exit reads the sum itself, keeping it live across the backedge copy.
     var b = try ssa.SsaBuilder.init(a, "leave", &.{ .ptr, .u64 }, .void);
     const entry = try b.createBlock();
     const head = try b.createBlock();
@@ -1299,7 +1348,7 @@ test "who leaves a loop reads what the next turn would read, without a copy in e
     const n = try b.param(1);
     try b.writeVar(0, entry, try b.load128(.u8x16, p, 0));
     try b.writeVar(1, entry, n);
-    try b.branch(n, head, done);
+    if (can_skip) try b.branch(n, head, done) else try b.jump(head);
     b.switchToBlock(head);
     const sum = try b.readVar(0, head);
     const left = try b.sub(try b.readVar(1, head), try b.constU64(1));
@@ -1318,7 +1367,10 @@ test "who leaves a loop reads what the next turn would read, without a copy in e
     for (turn.inst_start..turn.inst_end) |i| if (f.insts.items(.op)[i] == .vector) {
         const args = f.callArgsOf(@intCast(i));
         const op = ssa.VectorOp.decode(f.insts.items(.aux)[i]).?;
-        if (op == .vload128 and f.insts.items(.op)[args[0]] == .stack_alloc) try t.expectEqual(regs[args[0]], regs[args[1]]);
+        if (op == .vload128 and f.insts.items(.op)[args[0]] == .stack_alloc) {
+            try t.expect(regs[args[0]] != 0);
+            try t.expectEqual(regs[args[0]], regs[args[1]]);
+        }
     };
 }
 

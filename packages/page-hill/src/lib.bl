@@ -5,6 +5,43 @@
 
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 mod browser;
+mod shaders;
+
+const WIDTH: usize = 1024;
+const CELLS: usize = 220;
+
+#[test]
+fn one_module_advances_and_draws_every_grain() {
+    let mut gpu = std::string::String::new();
+    shaders::emit(mut gpu).unwrap();
+    for term in ["grad(g.xy)", "r(k+vec2(17.3))", "hill(p+vec2(e,0.))", "smoothstep(-.42,0.,z)"] {
+        assert!(gpu.contains(term));
+    }
+    assert!(gpu.len() <= shaders::CAPACITY);
+    assert_eq!(gpu.matches("@compute").count(), 1);
+    assert_eq!(gpu.matches("@vertex").count(), 5);
+    assert_eq!(gpu.matches("@fragment").count(), 4);
+    assert_eq!(shaders::GROUPS * shaders::LANES, WIDTH * WIDTH);
+    assert!(gpu.contains(&std::format!("@workgroup_size({})", shaders::LANES)));
+}
+
+/// The projection measures both axes in units of half the CSS height.
+/// Pointer capture can continue outside the canvas.
+fn coordinates(client_x: f64, client_y: f64, left: f64, top: f64,
+    width: f64, height: f64) -> Option<(f64, f64)> {
+    if width <= 0.0 || height <= 0.0 { return None; }
+    Some(((2.0 * (client_x - left) - width) / height, 1.0 - 2.0 * (client_y - top) / height))
+}
+
+/// The shadow, each cell and each wall segment take two triangles.
+fn drawing(canvas: page_cad::Canvas, count: usize, first: bool) -> [f32; 7] {
+    const QUAD: usize = 6;
+    [
+        canvas.width as f32, canvas.height as f32, QUAD as f32,
+        (CELLS * CELLS * QUAD) as f32, (CELLS * 4 * QUAD) as f32,
+        count as f32, first as u32 as f32,
+    ]
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 type Wave(rate: f64, cosine: bool)
@@ -89,6 +126,24 @@ fn gradient(a: Wave, b: Wave, x: f64, y: f64) -> (f64, f64) {
 
 #[cfg(test)]
 extern crate std;
+
+#[test]
+fn the_pointer_uses_css_height_on_both_axes() {
+    let centre = coordinates(205.5, 105.0, 5.5, 5.0, 400.0, 200.0);
+    assert_eq!(centre, Some((0.0, 0.0)));
+    assert_eq!(coordinates(5.5, 5.0, 5.5, 5.0, 400.0, 200.0), Some((-2.0, 1.0)));
+    assert_eq!(coordinates(405.5, 305.0, 5.5, 5.0, 400.0, 200.0), Some((2.0, -2.0)));
+    assert_eq!(coordinates(0.0, 0.0, 0.0, 0.0, 390.0, 0.0), None);
+}
+
+#[test]
+fn the_hill_draws_every_cell_and_uploads_only_live_grains() {
+    let canvas = page_cad::canvas(390, 355, 3.0);
+    assert_eq!(drawing(canvas, WIDTH * WIDTH, true),
+        [780.0, 710.0, 6.0, 290400.0, 5280.0, 1048576.0, 1.0]);
+    let live = drawing(canvas, 30 * WIDTH, false);
+    assert_eq!(&live[5..], &[30720.0, 0.0]);
+}
 
 #[test]
 fn partials_agree_with_the_surface() {

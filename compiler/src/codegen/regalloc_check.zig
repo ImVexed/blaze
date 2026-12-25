@@ -47,6 +47,8 @@ pub const Step = struct {
     joins: bool = false,
     /// The high word of vector register `a` moves to the low word of `rd`.
     upper: bool = false,
+    /// A vector product reads just the low double of b.
+    rhs_lane_zero: bool = false,
     /// An access of the shared address of an operation that also has a private one.
     shared: bool = false,
     flags_in: bool = false,
@@ -381,6 +383,7 @@ pub fn For(comptime Isa: type) type {
         shared: u28 = 0,
         /// The low and the high word of a pair, and where a target without vector registers puts them.
         words: ?struct { data: [2]u28, to: u32 } = null,
+        lane_scalar: ?u32 = null,
         stored: usize = 0,
         halves: u4 = 0,
         own_consts: bool = false,
@@ -671,7 +674,14 @@ pub fn For(comptime Isa: type) type {
                 .res => if (cell.val >> 4 < c.begin) return c.fail(.stale_scratch, r, NONE, cell) else FROM_CALL,
                 .constant => blk: {
                     if (cell.val < c.const_begin) return c.fail(.stale_scratch, r, NONE, cell);
-                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) break :blk @as(u28, 1) << @intCast(k);
+                    for (c.ids[0..c.n], 0..) |v, k| if (c.holds(cell, id(v)) == true) {
+                        // A repeated floating input can stay in a spare register.
+                        // Only its first, fresh read proves the literal's bits.
+                        // Later reads must still name this operand.
+                        if (r >= FP and r < FLAGS and c.in.locs[v].tag == .remat and c.in.f.insts.items(.ty)[v].isFloat())
+                            c.s.regs[r] = id(v);
+                        break :blk @as(u28, 1) << @intCast(k);
+                    };
                     if (!c.own_consts and c.own != c.consts.items[cell.val] and c.farOffset() != c.consts.items[cell.val] and !c.reductionConstant(r, c.consts.items[cell.val])) return c.fail(.wrong_constant, r, NONE, cell);
                     break :blk 0;
                 },
@@ -776,9 +786,18 @@ pub fn For(comptime Isa: type) type {
                 .none, .indirect => return,
                 .arguments => {
                     if (op == .call or !c.inlineCall(i)) return;
-                    for (c.in.f.callArgsOf(i)) |v| c.group_deps[i] |= try c.operand(v);
-                    c.must |= c.group_deps[i];
                     const args = c.in.f.callArgsOf(i);
+                    if (op == .vector and c.vectorOp(i) == .vmul_f64x2 and args.len == 3 and c.deferred[args[1]] and c.ops[args[1]] == .stack_alloc) {
+                        const scalar = c.in.f.callArgsOf(args[1] + 1)[0];
+                        const l = try c.operand(args[0]);
+                        const r = try c.operand(scalar);
+                        c.lane_scalar = scalar;
+                        c.group_deps[i] = l | r | try c.operand(args[2]);
+                        c.must |= c.group_deps[i];
+                        return c.pair(.arith, l, r);
+                    }
+                    for (args) |v| c.group_deps[i] |= try c.operand(v);
+                    c.must |= c.group_deps[i];
                     if (op == .encoded and args.len > 1) try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
                     if (c.vectorOp(i)) |v| if (v.ordered()) {
                         const l = try c.operand(args[0]);
@@ -932,6 +951,11 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn step(c: *Self, s: Step) Error!void {
+            if (s.rhs_lane_zero) {
+                const scalar = c.lane_scalar orelse return c.fail(.wrong_value, s.b, NONE, .junk);
+                try c.expect(s.b, id(scalar), .wrong_value);
+                c.lane_scalar = null;
+            }
             switch (s.kind) {
                 .nop, .jump, .jump_reg, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
                 .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.settled(s.a) else try c.settled(s.a)),
@@ -1567,6 +1591,17 @@ pub fn For(comptime Isa: type) type {
                 .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler }))) c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
                 else => {
+                    // A private broadcast may fold into the product. Defer the
+                    // freshly allocated slot so any ordinary use still fails.
+                    if (op == .vector and last == first + 1 and c.vectorOp(first) == .vsplat64) {
+                        const args = c.in.f.callArgsOf(first);
+                        if (args.len == 2 and first != 0 and args[1] == first - 1 and c.ops[args[1]] == .stack_alloc and
+                            args[1] < c.in.vectors.len and c.in.vectors[args[1]] != 0 and c.in.f.insts.items(.ty)[args[0]] == .f64)
+                        {
+                            c.deferred[args[1]] = true;
+                            return;
+                        }
+                    }
                     // A copy between two slots of one register: the register is the other slot from now on.
                     if (last == first + 1) if (c.copied()) |slots| {
                         try c.expect(FP + @as(u32, c.in.vectors[slots[0]]), .{ .tag = .object, .val = slots[0] }, .wrong_value);
@@ -1667,6 +1702,7 @@ pub fn For(comptime Isa: type) type {
         }
 
         fn commit(c: *Self, pair_call: bool) Error!void {
+            if (c.lane_scalar) |v| return c.fail(.operand_not_read, NONE, v, .junk);
             const end = c.last - 1;
             const missing = c.must & ~c.const_leaves & ~c.seen;
             switch (c.ops[end]) {
@@ -1710,7 +1746,9 @@ pub fn For(comptime Isa: type) type {
                 written |= @as(u28, 1) << @intCast(k);
             };
 
-            const compared = c.answers();
+            const overflow = ssa.overflow.group(c.in.f, c.first, c.last - 1) != null;
+            const flags = c.s.regs[FLAGS];
+            const compared = c.answers(overflow);
             const tys = c.in.f.insts.items(.ty);
             var i = c.first;
             var loads: u32 = 0;
@@ -1719,6 +1757,14 @@ pub fn For(comptime Isa: type) type {
                 if (!op.producesValue() or tys[i] == .void) continue;
                 const loc = c.home(i) orelse continue;
                 const cell = c.at(loc);
+                if (overflow) {
+                    // Both results depend on the same operands. The arithmetic
+                    // writes its word and flags together. A boolean written
+                    // after that may reuse any register, even the word's.
+                    if (!compared or cell.tag != .temp) continue;
+                    const result = if (cell.val > flags.val) c.last - 1 else c.first;
+                    if (i != result) continue;
+                }
                 if (try c.isResult(i, cell, loads)) try c.put(loc, id(i)) else if (c.last == c.first + 1 and !(compared and op != .select)) return c.fail(.result_not_in_home, loc, i, cell);
                 if (op == .load64) loads += 1;
             }
@@ -1729,11 +1775,10 @@ pub fn For(comptime Isa: type) type {
 
         /// Whether the flags say now what one comparison of this group says, or what its select asked. From here on they are
         /// a place of that value.
-        fn answers(c: *Self) bool {
+        fn answers(c: *Self, overflow: bool) bool {
             const i = c.last - 1;
             // Arithmetic can produce its carry or its signed overflow flag alongside its result.
-            if (c.first != i and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub)) and
-                ssa.overflow.group(c.in.f, c.first, i) == null) return false;
+            if (c.first != i and !overflow and !(c.first + 1 == i and (c.ops[c.first] == .add or c.ops[c.first] == .sub))) return false;
             const v = switch (c.ops[i]) {
                 .adds_c, .subs_b => i,
                 .select => c.lhs[i],

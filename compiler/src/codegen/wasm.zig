@@ -525,6 +525,83 @@ test "wasm converts comparison results and unsigned narrow words directly to flo
     }
 }
 
+test "wasm bit counts keep shared arithmetic and return the word width for zero" {
+    const Bits = @import("../ir/opt.zig").BitCount;
+    const Build = struct {
+        b: *ssa.SsaBuilder,
+        predecessor: ssa.ValueId = ssa.NONE,
+
+        pub fn binary(e: *@This(), op: ssa.Op, x: u32, y: u32) !u32 {
+            return e.b.binop(op, .u64, x, y);
+        }
+        pub fn immediate(e: *@This(), op: ssa.Op, x: u32, value: u64) !u32 {
+            const result = try e.binary(op, x, try e.b.constU64(value));
+            if (op == .sub and value == 1) e.predecessor = result;
+            return result;
+        }
+    };
+    const a = std.testing.allocator;
+    const Case = enum { first, last, shared, zero };
+    for ([_]Case{ .first, .last, .shared, .zero }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "bits", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = if (case == .zero) try b.constU64(0) else try b.param(0);
+        var e = Build{ .b = &b };
+        const n = if (case == .last) try Bits.highest(&e, x) else try Bits.trailing(&e, x);
+        try b.ret(if (case == .shared) try b.add(n, e.predecessor) else n);
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const bytes = try emit(a, &m, &.{"bits"});
+        defer a.free(bytes);
+        if (case == .last) {
+            try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x20, 0, 0x79 }) != null);
+        } else {
+            // i64.clz followed by i64.sub. The subtraction forming x-1
+            // remains shared with the other reader of the predecessor.
+            try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x79, 0x7d }) != null);
+            try std.testing.expectEqual(2, std.mem.countScalar(u8, bytes, 0x7d));
+        }
+        var multiplier = Writer{ .a = a };
+        defer multiplier.deinit();
+        try multiplier.sleb(0x0101_0101_0101_0101);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, multiplier.bytes.items) == null);
+        var interp = ssa.Interp.init(a, &m, .{});
+        const result = try interp.call(0, &.{.{ .word = 0 }});
+        try std.testing.expectEqual(@as(u64, if (case == .shared) 63 else 64), result.word);
+    }
+}
+
+test "wasm bit counts take only the low word and require a truncated product" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |truncated| {
+        var b = try ssa.SsaBuilder.init(a, "ones", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const mask = try b.constU64(std.math.maxInt(u32));
+        const x = try b.bitAnd(try b.param(0), mask);
+        const halves = try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555));
+        const pairs = try b.bitAnd(try b.sub(x, halves), mask);
+        const m4 = try b.constU64(0x3333_3333);
+        const low = try b.bitAnd(pairs, m4);
+        const high = try b.bitAnd(try b.lsr(pairs, try b.constU64(2)), m4);
+        const groups = try b.bitAnd(try b.add(low, high), mask);
+        const sum = try b.bitAnd(try b.add(groups, try b.lsr(groups, try b.constU64(4))), mask);
+        const bytes = try b.bitAnd(sum, try b.constU64(0x0f0f_0f0f));
+        const product = try b.mul(bytes, try b.constU64(0x0101_0101));
+        try b.ret(try b.lsr(if (truncated) try b.bitAnd(product, mask) else product, try b.constU64(24)));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const image_bytes = try emit(a, &m, &.{"ones"});
+        defer a.free(image_bytes);
+        // local.get 0, i32.wrap_i64, i32.popcnt, i64.extend_i32_u.
+        const selected = std.mem.indexOf(u8, image_bytes, "\x20\x00\xa7\x69\xad") != null;
+        try std.testing.expectEqual(truncated, selected);
+    }
+}
+
 test "wasm module exports an i32 wrapper over wide slots with both extensions" {
     const a = std.testing.allocator;
     var b = try ssa.SsaBuilder.init(a, "sum", &.{ .u64, .u64 }, .u64);
@@ -620,6 +697,91 @@ test "wasm memory takes an address of 32 bits as it is and reserves the export o
     try std.testing.expectEqual(0, std.mem.count(u8, bytes, "\x56\x04\x40\x00\x0b"));
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\x33\x01\x03") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\x3e\x02\x07") != null);
+}
+
+test "wasm unsigned vector comparisons require zero and matching unsigned widths" {
+    const a = std.testing.allocator;
+    const Case = struct {
+        sub: ssa.VectorOp = .vqsub_u8x16,
+        eq: ssa.VectorOp = .veq_u8x16,
+        splat: ssa.VectorOp = .vsplat64,
+        zero: u64 = 0,
+        invert: ?u64 = null,
+        shared: bool = false,
+        retain_eq: bool = false,
+        unsupported: bool = false,
+        want: ?u8 = null,
+    };
+    const all = std.math.maxInt(u64);
+    for ([_]Case{
+        .{ .want = 42 },
+        .{ .invert = all, .want = 40 },
+        .{ .splat = .splat, .invert = 0xff, .want = 40 },
+        .{ .splat = .vsplat32, .invert = 0xffffffff, .want = 40 },
+        .{ .sub = .vqsub_u16x8, .eq = .veq_u16x8, .want = 52 },
+        .{ .sub = .vqsub_u16x8, .eq = .veq_u16x8, .invert = all, .want = 50 },
+        .{ .zero = 1 },
+        .{ .eq = .veq_u16x8 },
+        .{ .sub = .vqsub_i8x16 },
+        .{ .invert = all - 1, .want = 42 },
+        .{ .invert = 0xff, .want = 42 },
+        .{ .shared = true, .invert = all, .want = 40 },
+        .{ .retain_eq = true, .invert = all, .want = 40 },
+        .{ .unsupported = true, .invert = all },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "order", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const first = try b.param(0);
+        const x = try b.v128(.vsplat64, first, ssa.NONE);
+        const y = try b.v128(.vsplat64, try b.param(1), ssa.NONE);
+        const sub = try b.v128(case.sub, x, y);
+        const zero = try b.v128(case.splat, try b.constU64(case.zero), ssa.NONE);
+        const eq = try b.v128(case.eq, zero, sub);
+        const mask = if (case.invert) |bits| try b.v128(.vxor128, try b.v128(case.splat, try b.constU64(bits), ssa.NONE), eq) else eq;
+        const result = if (case.shared or case.retain_eq) try b.v128(.vor128, if (case.shared) sub else eq, mask) else mask;
+        // An unrelated shift with a runtime count still needs the normal backend check.
+        if (case.unsupported) _ = try b.v128(.shrn, x, first);
+        try b.ret(try b.v128(.vword0, result, ssa.NONE));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const bytes = emit(a, &m, &.{"order"}) catch |err| {
+            if (case.unsupported and err == error.UnsupportedWasmOperation) continue;
+            return err;
+        };
+        defer a.free(bytes);
+        try std.testing.expect(!case.unsupported);
+        for ([_]u8{ 40, 42, 50, 52 }) |op| {
+            const want = case.want == op or (case.retain_eq and op == 42);
+            try std.testing.expectEqual(want, std.mem.indexOf(u8, bytes, &.{ 0xfd, op }) != null);
+        }
+        if (case.want != null) {
+            const subtract = if (case.sub == .vqsub_u16x8) "\xfd\x93\x01" else "\xfd\x73";
+            try std.testing.expectEqual(case.shared, std.mem.indexOf(u8, bytes, subtract) != null);
+            const partial = case.invert != null and (case.want == 42 or case.want == 52);
+            try std.testing.expectEqual(partial, std.mem.indexOf(u8, bytes, "\xfd\x51") != null);
+        }
+    }
+}
+
+test "wasm horizontal double sum adds the low lane to the high lane" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.load128(.f64x2, try b.param(0), 0);
+    const sum = try b.v128(.vsum_f64x2, x, ssa.NONE);
+    const both = try b.v128(.vsplat64, sum, ssa.NONE);
+    try b.ret(try b.v128(.vword1, both, ssa.NONE));
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    _ = try m.addFunction(a, try b.finish());
+    const bytes = try emit(a, &m, &.{"sum"});
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x1d\x00\xbf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x1d\x01\xbf\xa0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\xfd\x14") != null);
 }
 
 test "wasm a store reads the bits of a float that already left the operand stack" {

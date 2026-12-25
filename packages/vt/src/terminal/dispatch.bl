@@ -31,6 +31,10 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
         self.print_run(run, crate::page::Text::Ascii);
     }
 
+    fn print_utf8(&mut self, bytes: &[u8]) -> usize {
+        self.append_text(bytes)
+    }
+
     fn print_chars(&mut self, run: &[char]) {
         self.print_decoded(run);
     }
@@ -204,9 +208,16 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
     /// SGR (stream.zig:1381): every attribute onto the cursor's pen, interned in the screen's
     /// style set (the cursor holds one reference).
     fn sgr(&mut self, csi: &Csi<'_>) {
-        let mut st = self.scr().cursor.style;
+        let screen = self.scr();
+        // A lone reset discards the whole pen. A colon introduces a group,
+        // including a malformed trailing colon, so let the parser handle it.
+        if csi.colons == 0 && matches!(csi.params, [] | [0]) {
+            screen.reset_cursor_style();
+            return;
+        }
+        let mut st = screen.cursor.style;
         crate::sgr::apply_all(csi, &mut st);
-        self.scr().set_cursor_style(st);
+        screen.set_cursor_style(st);
     }
 
     /// DECRQSS (stream_handler.zig `dcsCommand`): the setting from the screen shown.
@@ -249,6 +260,12 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let inter = csi.intermediates;
         let params = csi.params;
         match csi.final_byte {
+            // Style changes can bracket every span of text.
+            b'm' => match inter {
+                [] => self.sgr(csi),
+                [b'>'] => self.xtmodkeys(params),
+                _ => self.unsupported(),
+            },
             b'A' | b'k' if none => match def1(csi) {
                 Some(n) => self.cursor_up(n),
                 None => self.unsupported(),
@@ -411,11 +428,6 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                     }
                 }
             }
-            b'm' => match inter {
-                [] => self.sgr(csi),
-                [b'>'] => self.xtmodkeys(params),
-                _ => self.unsupported(),
-            },
             b'n' => self.device_status(inter, params),
             b'p' => match (inter, params) {
                 ([b'?', b'$'], [n]) => self.request_mode(*n),

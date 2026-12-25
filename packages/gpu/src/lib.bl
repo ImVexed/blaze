@@ -95,6 +95,7 @@ pub const fn u64_from_usize(value: usize) -> u64 {
 
 pub mod abi;
 pub mod compute;
+pub mod coverage;
 pub mod cpu;
 pub mod diff;
 pub mod emit;
@@ -102,6 +103,7 @@ pub mod emit_abi;
 pub mod emit_lir;
 pub mod entry;
 pub mod fft;
+pub mod fullscreen;
 pub mod intrinsic;
 pub mod layout;
 pub mod mat;
@@ -114,6 +116,7 @@ pub mod slug;
 pub mod spmd;
 pub mod vec;
 pub mod vessel_blueprint;
+pub mod volume;
 pub mod worklist;
 
 pub use abi::{

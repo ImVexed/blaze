@@ -6,6 +6,178 @@ const Op = ssa.Op;
 const ValueId = ssa.ValueId;
 const regalloc = @import("regalloc.zig");
 const joined = @import("joined.zig");
+const opt = @import("../../ir/opt.zig");
+const vector_homes = @import("../vector_homes.zig");
+
+/// Two loads separated by the arithmetic on the first often get the same
+/// register. Put them together before allocation so the existing pair rule
+/// can see two distinct destinations. Preserve the order of memory and faults.
+pub fn gatherLoads(a: std.mem.Allocator, original: *const Function, lowered: *?Function) !void {
+    if (!opt.passes.runs(.paired_loads)) return;
+    const f = if (lowered.*) |*x| x else original;
+    var plan: opt.Rewrite = .{ .a = a, .base = f.insts.len };
+    defer plan.deinit();
+    const ops = f.insts.items(.op);
+    var i: u32 = 0;
+    while (i < ops.len) : (i += 1) {
+        if (ops[i] != .load64 and ops[i] != .load32) continue;
+        const first = f.insts.get(i);
+        var j = i + 1;
+        // Limit the extra live range to a short chain of word arithmetic.
+        while (j < ops.len and j - i <= 12) : (j += 1) {
+            switch (ops[j]) {
+                .add, .sub, .mul, .umulh, .smulh, .bit_xor, .bit_and, .bit_or, .shl, .lsr, .asr, .ror, .ror32, .const_u64 => continue,
+                else => break,
+            }
+        }
+        if (j >= ops.len or j - i > 12 or ops[j] != first.op) continue;
+        const second = f.insts.get(j);
+        if (first.lhs != second.lhs) continue;
+        const width = first.op.accessWidth();
+        const low = @min(first.rhs, second.rhs);
+        if (@max(first.rhs, second.rhs) - low != width or low % width != 0 or low / width > 63) continue;
+        if (j != i + 1) {
+            const loaded = try plan.emit(second);
+            try plan.stage(i + 1, .insert);
+            try plan.replace(j, loaded);
+        }
+        i = j;
+    }
+    if (plan.edits.items.len == 0) return;
+    if (lowered.* == null) lowered.* = try original.clone(a);
+    _ = plan.commit(a, &lowered.*.?) catch |err| switch (err) {
+        error.OutOfMemory => |full| return full,
+        // Every replacement names a fresh instruction using the earlier base.
+        error.InvalidRewrite => unreachable,
+    };
+}
+
+/// Remove one uniform operand of a commutative operation.
+fn splitSplat(f: *const Function, x: ssa.Inst, word: u64) ?struct { value: ValueId, splat: ValueId } {
+    std.debug.assert(x.op == .v128);
+    for ([2]ValueId{ x.lhs, x.rhs }, [2]ValueId{ x.rhs, x.lhs }) |id, other| {
+        const v = f.insts.get(id);
+        if (v.op == .v128 and v.aux == ssa.VectorOp.vsplat64.encode() and constant(f, v.lhs) == word)
+            return .{ .value = other, .splat = id };
+    }
+    return null;
+}
+
+/// CMTST sets every bit of a lane iff its two operands share a set bit.
+/// Match before assigning vector homes so allocation sees the actual live ranges.
+pub fn testBits(a: std.mem.Allocator, original: *const Function, lowered: *?Function) !void {
+    if (!opt.passes.runs(.masks)) return;
+    const f = if (lowered.*) |*x| x else original;
+    var uses: []u32 = &.{};
+    defer if (uses.len != 0) a.free(uses);
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u32, f.insts.items(.aux), at, ssa.VectorOp.vxor128.encode())) |i| {
+        at = i + 1;
+        const invert = f.insts.get(i);
+        if (invert.op != .v128) continue;
+        const outer = splitSplat(f, invert, std.math.maxInt(u64)) orelse continue;
+        const eq = f.insts.get(outer.value);
+        if (eq.op != .v128) continue;
+        const word: u32 = switch (eq.aux) {
+            ssa.VectorOp.veq_u8x16.encode() => 0x4e208c00,
+            ssa.VectorOp.veq_u16x8.encode() => 0x4e608c00,
+            ssa.VectorOp.veq_u32x4.encode() => 0x4ea08c00,
+            else => continue,
+        };
+        const inner = splitSplat(f, eq, 0) orelse continue;
+        const both = f.insts.get(inner.value);
+        if (both.op != .v128 or both.aux != ssa.VectorOp.vand128.encode()) continue;
+        if (uses.len == 0) uses = try vector_homes.useCounts(a, f);
+        if (uses[outer.value] != 1 or uses[inner.value] != 1) continue;
+        if (lowered.* == null) lowered.* = try original.clone(a);
+        const out = &lowered.*.?;
+        const code: ssa.Encoded = @bitCast(word);
+        std.debug.assert(code.takes(2));
+        const start: u32 = @intCast(out.call_args.items.len);
+        try out.call_args.appendSlice(a, &.{ both.lhs, both.rhs });
+        out.insts.set(i, .{ .op = .encoded, .ty = invert.ty, .lhs = start, .rhs = 2, .aux = code.encode() });
+        // Each edge disappears once. Constants can still feed unrelated comparisons.
+        for ([4]ValueId{ outer.value, inner.value, outer.splat, inner.splat }) |v| {
+            std.debug.assert(uses[v] > 0);
+            uses[v] -= 1;
+            if (uses[v] == 0) out.insts.set(v, .{ .op = .nop, .ty = .void });
+        }
+    }
+}
+
+/// BCAX computes a ^ (b & ~c). Invert a uniform mask once at its definition.
+/// Keep the original for unrelated uses only when two folds pay for the extra MOVI.
+pub fn maskedXor(a: std.mem.Allocator, original: *const Function, lowered: *?Function) !void {
+    if (!opt.passes.runs(.masks)) return;
+    const f = if (lowered.*) |*x| x else original;
+    const Match = struct { at: ValueId, base: ValueId, bits: ValueId, mask: ValueId };
+    var sites: std.ArrayList(Match) = .empty;
+    defer sites.deinit(a);
+    var uses: []u32 = &.{};
+    defer if (uses.len != 0) a.free(uses);
+    var masks: []u32 = &.{};
+    defer if (masks.len != 0) a.free(masks);
+    var at: usize = 1;
+    while (std.mem.findScalarPos(u32, f.insts.items(.aux), at, ssa.VectorOp.vxor128.encode())) |i| {
+        at = i + 1;
+        const x = f.insts.get(i);
+        if (x.op != .v128) continue;
+        // Adjacent operations never extend a live range across a call.
+        const both = f.insts.get(i - 1);
+        if (both.op != .v128 or both.aux != ssa.VectorOp.vand128.encode()) continue;
+        const base = if (x.lhs == i - 1) x.rhs else if (x.rhs == i - 1) x.lhs else continue;
+        for ([2]ValueId{ both.lhs, both.rhs }, [2]ValueId{ both.rhs, both.lhs }) |id, bits| {
+            const mask = f.insts.get(id);
+            if (mask.op != .v128 or mask.aux != ssa.VectorOp.vsplat64.encode()) continue;
+            const word = constant(f, mask.lhs) orelse continue;
+            if (@import("enc.zig").moviSplat(0, ~word, 8) == null) continue;
+            if (uses.len == 0) {
+                uses = try vector_homes.useCounts(a, f);
+                masks = try a.alloc(u32, f.insts.len);
+                @memset(masks, 0);
+            }
+            if (uses[i - 1] != 1) continue;
+            masks[id] += 1;
+            try sites.append(a, .{ .at = @intCast(i), .base = base, .bits = bits, .mask = id });
+            break;
+        }
+    }
+    var plan: opt.Rewrite = .{ .a = a, .base = f.insts.len };
+    defer plan.deinit();
+    // Replace counts with the virtual IDs of the inverses. Never rewrite a
+    // scalar mask, which may still feed word operations elsewhere.
+    for (masks, 0..) |*n, id| {
+        if (n.* == 0) continue;
+        std.debug.assert(n.* <= uses[id]);
+        const private = n.* == uses[id];
+        if (!private and n.* == 1) {
+            n.* = 0;
+            continue;
+        }
+        var inverse = f.insts.get(id);
+        inverse.lhs = try plan.emit(ssa.Inst.makeConst(.u64, ~f.constValueAt(inverse.lhs)));
+        inverse.rhs = inverse.lhs;
+        n.* = try plan.emit(inverse);
+        try plan.stage(@intCast(id), if (private) .replace else .insert);
+    }
+    if (plan.edits.items.len == 0) return;
+    if (lowered.* == null) lowered.* = try original.clone(a);
+    const out = &lowered.*.?;
+    for (sites.items) |site| {
+        if (masks[site.mask] == 0) continue;
+        const code: ssa.Encoded = @bitCast(@as(u32, 0xce200000));
+        std.debug.assert(code.takes(3));
+        const start: u32 = @intCast(out.call_args.items.len);
+        try out.call_args.appendSlice(a, &.{ site.base, site.bits, masks[site.mask] });
+        out.insts.set(site.at, .{ .op = .encoded, .ty = out.insts.items(.ty)[site.at], .lhs = start, .rhs = 3, .aux = code.encode() });
+        out.insts.set(site.at - 1, .{ .op = .nop, .ty = .void });
+    }
+    _ = plan.commit(a, out) catch |err| switch (err) {
+        error.OutOfMemory => |full| return full,
+        // Each splat is edited once. Its replacement has a fresh ID.
+        error.InvalidRewrite => unreachable,
+    };
+}
 
 fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
     const ops = func.insts.items(.op);
@@ -68,6 +240,15 @@ fn canDelay(m: *const mir.MFunc, func: *const Function, a: regalloc.Allocation, 
 
 fn constant(f: *const Function, v: u32) ?u64 {
     return if (f.insts.items(.op)[v] == .const_u64) f.constValueAt(v) else null;
+}
+
+/// A logical instruction can take a shifted register or an immediate.
+/// When selection can use the shift, budget a register for the other input.
+pub fn logicalShift(f: *const Function, v: u32) bool {
+    return switch (f.insts.items(.op)[v]) {
+        .shl, .lsr, .ror => turn(f, v) != null,
+        else => false,
+    };
 }
 
 /// By how many bits the shift `v` of a whole word moves it, if that is known and not nothing.
@@ -362,7 +543,8 @@ fn joinConditions(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, sca
             if (scalars.len != 0 and scalars[x] != .ordinary) return false;
             if (!joined.isJoin(ops[x]) and !joined.isComparison(ops[x])) return false;
             if (chainOf(m, first, x)) |sum| {
-                // What stands inside a longer chain is written there.
+                // Longer chains own their comparisons. In particular a saved
+                // overflow flag has no XORs or AND left to compare again.
                 if (sum + 1 != x or m.get(sum).result != reg(x)) return false;
                 sums[carries] = sum;
                 carries += 1;
@@ -388,7 +570,7 @@ fn chainOf(m: *const mir.MFunc, first: u32, x: u32) ?u32 {
     while (i > first and x - i < longest_chain) {
         i -= 1;
         switch (m.op(i)) {
-            .adds_adc, .subs_sbc => return if (m.get(i).result.id() >= x) i else null,
+            .adds_adc, .subs_sbc, .signed_value => return if (m.get(i).result.id() >= x) i else null,
             else => {},
         }
     }
@@ -468,16 +650,21 @@ fn change(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []
     }
 }
 
-/// The overflow flag answers the sign test of a sum or difference. Nothing else may read
-/// either XOR, the AND or the comparison, and the arithmetic stays where its operands live.
+/// The overflow flag answers the sign test of a sum or difference. Only the
+/// two XORs and the AND must be private. Save the answer for later readers.
 fn signedCheck(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, i: u32, end: u32) bool {
     if (end - i < 6) return false;
     const cmp = i + 4;
     const user = cmp + 1;
-    if (ssa.overflow.group(f, i, cmp) == null or !reads(f, scalars, user, cmp)) return false;
+    if (ssa.overflow.group(f, i, cmp) == null) return false;
     for (i + 1..user) |j| {
-        if (a.use_count[j] != 1 or whole(m, @intCast(j))) return false;
+        if (j != cmp and a.use_count[j] != 1) return false;
+        if (whole(m, @intCast(j))) return false;
         if (scalars.len != 0 and scalars[j] != .ordinary) return false;
+    }
+    if (a.use_count[cmp] != 1 or !reads(f, scalars, user, cmp)) {
+        m.set(i, .{ .op = .signed_value, .result = reg(cmp) });
+        return true;
     }
     const ops = f.insts.items(.op);
     m.set(i, .{ .op = if (ops[i] == .sub) .subs_flags else .adds_flags, .result = reg(cmp) });
@@ -536,7 +723,7 @@ pub fn keepsFlags(m: *const mir.MFunc, f: *const Function, scalars: []const Scal
     };
     return switch (m.op(i)) {
         .folded, .add, .sub, .and_, .orr, .eor, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .ldr_index, .str_index, .fp => true,
-        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => false,
+        .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .neon, .adds_flags, .subs_flags, .signed_value, .adds_adc, .subs_sbc => false,
         .expand => switch (f.insts.items(.op)[i]) {
             .nop, .const_u64, .stack_alloc, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .copy, .reinterpret => true,
             .add, .sub, .mul, .umulh, .smulh, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .ror32 => true,
@@ -681,9 +868,7 @@ fn forward(m: *mir.MFunc, a: regalloc.Allocation, scalars: []const Scalar, first
     }
 }
 
-const Homes = @import("../vector_homes.zig").Given;
-
-pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, vectors: *const Homes, first: u32, end: u32) void {
+pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, vectors: *const vector_homes.Given, first: u32, end: u32) void {
     if (m.rows.len == 0) prepare(m, f);
     const ops = f.insts.items(.op);
     const lhs = f.insts.items(.lhs);
@@ -711,7 +896,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
                 continue;
             },
             .expand => {},
-            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .adds_flags, .subs_flags, .adds_adc, .subs_sbc => continue,
+            .folded, .cmp_branch, .cmp_select, .cmp_value, .cmp_flags, .flag_branch, .flag_select, .ldr_index, .str_index, .ubfx, .sbfx, .bic, .orn, .eon, .minus, .extr, .adds_flags, .subs_flags, .signed_value, .adds_adc, .subs_sbc => continue,
         }
         if (joinConditions(m, f, a, scalars, first, i, end)) continue;
         if (joined.isComparison(ops[i]) and share(m, f, a, scalars, &.{i}, end)) continue;
@@ -764,6 +949,47 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
     if (has_fp) {
         forward(m, a, scalars, first, end);
         @import("../regalloc.zig").floatSlots(m, f, a, vectors, first, end);
+        if (vectors.words != 0) multiplyLanes(m, f, a, first, end);
+    }
+}
+
+/// A broadcast into a private home is redundant when every read can take
+/// lane zero of the original scalar. Never extend a scalar's live range
+/// or exchange operands (the order matters for NaNs).
+fn multiplyLanes(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, first: u32, end: u32) void {
+    const plans = m.rows.items(.vector);
+    const ops = f.insts.items(.op);
+    // Bound the cost even for interleaved broadcasts with escaping addresses.
+    var budget: usize = 32 * @as(usize, end - first);
+    var i = first;
+    while (i < end) : (i += 1) {
+        if (m.op(i) != .neon or plans[i].op != .vsplat64 or plans[i].dst == 0) continue;
+        const args = f.callArgsOf(i);
+        if (args.len != 2) continue;
+        const scalar = args[0];
+        const home = args[1];
+        if (scalar < first or scalar >= i or home != i - 1 or ops[home] != .stack_alloc) continue;
+        const d = @import("arithmetic.zig").floatHome(a.locs[scalar]) orelse continue;
+        const last = a.alive.last[home];
+        if (last <= i or last >= end or last >= a.alive.last[scalar]) continue;
+        if (last - i > budget) return;
+        budget -= last - i;
+        var accounted: u32 = 1; // The broadcast itself writes the home.
+        var j = i + 1;
+        while (j <= last) : (j += 1) {
+            if (m.op(j) != .neon or plans[j].op != .vmul_f64x2) continue;
+            if (plans[j].rhs == plans[i].dst and f.callArgsOf(j)[1] == home) accounted += 1;
+        }
+        if (accounted != a.use_count[home]) continue;
+        std.debug.assert(accounted >= 2);
+        m.rows.items(.op)[i] = .folded;
+        j = i + 1;
+        while (j <= last) : (j += 1) {
+            if (m.op(j) != .neon or plans[j].op != .vmul_f64x2 or f.callArgsOf(j)[1] != home) continue;
+            std.debug.assert(plans[j].rhs == plans[i].dst);
+            plans[j].rhs = d;
+            plans[j].rhs_lane_zero = true;
+        }
     }
 }
 

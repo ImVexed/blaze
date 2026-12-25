@@ -297,7 +297,8 @@ test "planted allocation faults are all refused" {
 
 /// A loop over more vectors than calls leave registers for. Then it returns, or gives its place to itself with `become`.
 fn wide(a: std.mem.Allocator, become: bool) !ssa.Module {
-    const count = 28;
+    // Keep all saved registers busy even when the exit shares the backedge values.
+    const count = 32;
     var m = ssa.Module{};
     errdefer m.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "wide", &.{ .ptr, .u64 }, .void);
@@ -314,7 +315,8 @@ fn wide(a: std.mem.Allocator, become: bool) !ssa.Module {
     for (0..count) |v| {
         const x = try b.readVar(@intCast(v), loop);
         const y = try b.readVar(@intCast((v + 1) % count), loop);
-        try b.writeVar(@intCast(v), loop, try b.v128(.vadd_u32x4, x, y));
+        // Exchanging the two reloads must change what the operation computes.
+        try b.writeVar(@intCast(v), loop, try b.v128(.vsub_u32x4, x, y));
     }
     try b.branch(n, loop, exit);
     b.switchToBlock(exit);
@@ -525,6 +527,45 @@ fn callForms(a: std.mem.Allocator, callee: ssa.FnId) !void {
             if (isa == 0 and callee == 1) try testing.expect(seen[0].lost & 0xffff != seen[0].volatiles & 0xffff);
             try testing.expect(seen[0].code.len != 0);
             if (callee == 0) try testing.expect(std.mem.startsWith(u8, seen[1].code, seen[0].code));
+        }
+    }
+}
+
+test "a reused floating divisor is still the same constant" {
+    const a = testing.allocator;
+    inline for (.{ f32, f64 }) |Float| {
+        const ty: ssa.IrType = if (Float == f32) .f32 else .f64;
+        const Bits = if (Float == f32) u32 else u64;
+        for ([_]Float{ 10, 100.5 }) |number| {
+            var m = ssa.Module{};
+            defer m.deinit(a);
+            var b = try ssa.SsaBuilder.init(a, "divide", &.{ ty, ty }, ty);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            const y = try b.param(1);
+            const scale = try b.constTyped(ty, @as(Bits, @bitCast(number)));
+            const left = try b.fdiv(x, scale);
+            const right = try b.fdiv(y, scale);
+            try b.ret(try b.fsub(left, right));
+            _ = try m.addFunction(a, try b.finish());
+            // A denominator in the bank must still be refused in the numerator's place.
+            const decode = @import("aarch64/regalloc_decode.zig");
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            var planter = Planter(decode){ .a = scratch.allocator() };
+            decode.witness = &planter.witness;
+            defer decode.witness = null;
+            var image = try arm.compileModule(a, &m, .native, .native());
+            defer image.deinit(a);
+            try testing.expect(planter.tried.get(.exchange_operands) >= 2);
+            try testing.expectEqual(0, planter.missed);
+            if (@import("jit.zig").arm_host) {
+                var arena = try @import("jit.zig").JitArena.load(a, &image);
+                defer arena.deinit();
+                const run = try arena.getFn(*const fn (Float, Float) callconv(.c) Float, 0);
+                try testing.expectEqual(@as(Float, 2), run(number * 3, number));
+            }
         }
     }
 }

@@ -134,6 +134,20 @@ jobs:
       - uses: ./.github/actions/library
         with:
           cache: 'true'
+      # A package edit can leave the compiler suite unchanged. Both shards link the same
+      # binary. A manifest hit opens its build configuration in c/ directly.
+      # Restore it together with the manifest and the generated builtin.zig inputs.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: suite-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.system == 'macos-arm64' && matrix.part == 'suite'
+        with:
+          path: &suite-paths |
+            ${{ runner.temp }}/zig-global/b
+            compiler/.zig-cache/c
+            compiler/.zig-cache/h
+            compiler/.zig-cache/o/*/*
+            !compiler/.zig-cache/o/*/*_zcu.o
+          key: mac-suite-stripped-v3-${{ matrix.runner }}-${{ hashFiles('.github/actions/zig/action.yml', 'compiler/src/**', 'compiler/*.zig', 'compiler/*.zon', 'compiler/library.patch', 'project.bl', 'packages/*/package.bl', 'packages/session/src/**', 'packages/rows/src/**', 'packages/channel/src/**', 'packages/view/src/**') }}
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64' && matrix.part == 'tools'
       # LLVM takes 13 GB there for the tests alone, and what does not fit stops the whole machine.
@@ -141,6 +155,7 @@ jobs:
         if: matrix.system == 'linux-arm64'
       # Each Linux integration test builds std with two compiler threads on a four-core runner.
       - env:
+          PART: ${{ matrix.part }}
           SHARD: ${{ matrix.shard }}
           BLAZE_TEST_TIMES: '1'
         run: |
@@ -150,7 +165,27 @@ jobs:
             export BLAZE_EDIT_FUEL=1000
             echo "BLAZE_SEED=$BLAZE_SEED BLAZE_EDIT_FUEL=$BLAZE_EDIT_FUEL"
           fi
-          zig build test-${{ matrix.part }} --summary all ${SHARD:+"-Dshard=$SHARD"}
+          # Zig expects its scratch directory to exist when restoring a local cache.
+          if [[ -d .zig-cache ]]; then mkdir -p .zig-cache/tmp; fi
+          args=("test-$PART" --summary all)
+          if [[ -n "$SHARD" ]]; then args+=("-Dshard=$SHARD"); fi
+          # Linux ARM suite links have reached 14 GiB. Keep Debug checks,
+          # and replay failures with symbols and the original seed.
+          if [[ "$PART" == suite && -n "$SHARD" && ( "$RUNNER_OS" == macOS || "$RUNNER_OS" == Linux ) ]]; then
+            zig build "${args[@]}" -Dstrip=true || {
+              first_status=$?
+              echo "Repeating shard $SHARD with debug information for diagnostics."
+              zig build "${args[@]}" || true
+              exit "$first_status"
+            }
+          else
+            zig build "${args[@]}"
+          fi
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: startsWith(matrix.shard, '1/') && steps.suite-cache.outputs.cache-primary-key != '' && steps.suite-cache.outputs.cache-hit != 'true'
+        with:
+          path: *suite-paths
+          key: ${{ steps.suite-cache.outputs.cache-primary-key }}
 
   # Each pass of the optimizer on many more random programs than `test` has. main tries new ones every time.
   random:

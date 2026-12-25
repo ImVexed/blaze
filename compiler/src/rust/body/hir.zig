@@ -53,8 +53,8 @@ pub const Lit = union(enum) {
         suffix: ?ty.Prim,
         width: ?@FieldType(names.Res, "arbitrary_int") = null,
         negated: bool = false,
-        /// Whether it may wrap, by the attributes around it inside the body. See `overflowing.zig`.
-        wraps: ?bool = null,
+        /// The lint level set by the attributes around it inside the body.
+        wraps: ?@import("../package/model.zig").Overflowing = null,
     },
     /// Decimal text; parsed once the width is known.
     float: struct { text: ids.Symbol, suffix: ?ty.Prim },
@@ -122,8 +122,17 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr, look: Look = .moves },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource, look: Look = .moves },
     loop: struct { body: Expr, source: LoopSource },
-    /// `binds_parameters`: the tail is a whole body, whose temporaries end before what its patterns bind, in every edition.
-    block: struct { record_update: bool = false, binds_parameters: bool = false, stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: bool = false },
+    block: struct {
+        record_update: bool = false,
+        stmts: Range(Stmt),
+        tail: Opt(Expr),
+        is_unsafe: bool,
+        grant: @import("../syntax/hazard.zig").Set = .all,
+        labelled: bool,
+        with: bool = false,
+        /// The compiler binds patterns here. The tail is the entire written body.
+        parameter_scope: bool = false,
+    },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },

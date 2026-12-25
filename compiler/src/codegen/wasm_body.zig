@@ -5,6 +5,7 @@
 //! place of its only branch. A loop with two ways in has no such form. Its function is a loop around a table of blocks.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
+const BitCount = @import("../ir/opt.zig").BitCount;
 const wasm = @import("wasm.zig");
 const vectors = @import("wasm_vectors.zig");
 const Writer = wasm.Writer;
@@ -21,41 +22,7 @@ const groups = 5;
 const max_locals = 50_000;
 
 const void_type = 0x40;
-pub const code = struct {
-    pub const trap = 0x00;
-    pub const block = 0x02;
-    pub const loop = 0x03;
-    pub const if_ = 0x04;
-    pub const else_ = 0x05;
-    pub const end = 0x0b;
-    pub const br = 0x0c;
-    pub const br_if = 0x0d;
-    pub const br_table = 0x0e;
-    pub const ret = 0x0f;
-    pub const call = 0x10;
-    pub const call_indirect = 0x11;
-    pub const return_call = 0x12;
-    pub const return_call_indirect = 0x13;
-    pub const select = 0x1b;
-    pub const get = 0x20;
-    pub const set = 0x21;
-    pub const tee = 0x22;
-    pub const i32_const = 0x41;
-    pub const i64_const = 0x42;
-    pub const i32_eqz = 0x45;
-    pub const i64_eqz = 0x50;
-    pub const i64_gt_u = 0x56;
-    pub const i32_add = 0x6a;
-    pub const i64_add = 0x7c;
-    pub const i64_sub = 0x7d;
-    pub const i64_mul = 0x7e;
-    pub const i64_and = 0x83;
-    pub const i64_shr_s = 0x87;
-    pub const i64_shr_u = 0x88;
-    pub const wrap = 0xa7;
-    pub const extend_s = 0xac;
-    pub const extend_u = 0xad;
-};
+const code = @import("wasm_op.zig");
 
 pub fn write(a: A, w: *Writer, module: *const ssa.Module, f: *const ssa.Function, layout: wasm.Layout, calls: *wasm.Calls) !void {
     if (f.convention != .system) return error.UnsupportedWasmFunction;
@@ -77,7 +44,10 @@ pub fn write(a: A, w: *Writer, module: *const ssa.Module, f: *const ssa.Function
 
     var dom = try ssa.computeDominators(temp, f);
     const structured = reducible(f, &dom);
-    var body: Body = .{ .w = w, .f = f, .module = module, .layout = layout, .calls = calls, .dispatcher = params };
+    var lowered = f.*;
+    var body: Body = .{ .w = w, .f = &lowered, .module = module, .layout = layout, .calls = calls, .dispatcher = params };
+    // Only reachable instructions have had their operands validated.
+    if (dom.rpo_order.len == f.blocks.items.len) body.choices = try selectOperations(temp, f, &lowered);
     try body.assign(temp, params, structured);
     try body.frames();
     if (structured) try body.nest(temp, &dom) else try body.dispatch();
@@ -97,6 +67,92 @@ pub fn group(t: Type) !u8 {
     return first_type - try wasm.valueType(t);
 }
 
+const Choice = union(enum) { ordinary, dead, mask_input, count: Count, compare: vectors.Comparison };
+
+const Count = enum(u8) {
+    low_ones,
+    clz32 = 0x67,
+    popcnt32 = 0x69,
+    clz64 = 0x79,
+    popcnt64 = 0x7b,
+
+    fn select(pattern: BitCount, i: V, x: *Inst) ?Count {
+        const count = pattern.count(i) orelse return null;
+        const src = if (count.kind == .trailing)
+            (if (count.wide) pattern.source(i, u64) else pattern.source(i, u32)).?
+        else
+            count.src;
+        x.* = .{ .op = .copy, .ty = .u64, .lhs = src };
+        return switch (count.kind) {
+            .ones => if (count.wide) .popcnt64 else .popcnt32,
+            .leading => if (count.wide) .clz64 else .clz32,
+            .trailing => .low_ones,
+        };
+    }
+
+    fn emit(count: Count, b: *Body, x: Inst) !void {
+        std.debug.assert(x.op == .copy);
+        std.debug.assert(x.ty == .u64);
+        if (count == .low_ones) {
+            // V8 on arm64 calls a helper for i64.ctz. The mask already
+            // consists of low ones, so its bit length gives the count,
+            // including the all-ones mask for a zero input.
+            try b.w.byte(code.i64_const);
+            try b.w.sleb(64);
+            try b.get(x.lhs, .u64);
+            try b.w.byte(@backingInt(Count.clz64));
+            return b.w.byte(code.i64_sub);
+        }
+        const narrow = @backingInt(count) <= @backingInt(Count.popcnt32);
+        try b.get(x.lhs, if (narrow) .u32 else .u64);
+        try b.w.byte(@backingInt(count));
+        if (narrow) try b.w.byte(code.extend_u);
+    }
+};
+
+fn wordPattern(a: A, f: *const ssa.Function) !BitCount {
+    var pattern = BitCount.init(f);
+    if (std.mem.findScalar(ssa.Op, pattern.ops, .lsr) == null) return pattern;
+    // The identities use word arithmetic with explicit masks. A narrower
+    // operation may truncate earlier, so never look through one.
+    const ops = try a.dupe(ssa.Op, pattern.ops);
+    for (ops, f.insts.items(.ty)) |*op, ty| {
+        if (ty != .u64) op.* = .nop;
+    }
+    pattern.ops = ops;
+    return pattern;
+}
+
+/// Present the actual operands to use counting without changing the caller's SSA.
+fn selectOperations(a: A, f: *const ssa.Function, lowered: *ssa.Function) ![]Choice {
+    var choices: []Choice = &.{};
+    const pattern = try wordPattern(a, f);
+    for (f.insts.items(.op), 0..) |op, i| {
+        if (op != .lsr and op != .v128) continue;
+        var x = f.insts.get(i);
+        const choice: Choice = if (op == .lsr)
+            .{ .count = Count.select(pattern, @intCast(i), &x) orelse continue }
+        else
+            .{ .compare = vectors.comparison(f, &x) orelse continue };
+        if (choices.len == 0) {
+            choices = try a.alloc(Choice, f.insts.len);
+            @memset(choices, .ordinary);
+            lowered.insts = try f.insts.clone(a);
+        }
+        if (choice == .compare) {
+            // Only the matched splat and difference (or splat and equality) may go.
+            // A matched equality keeps its own selection if another reader needs it.
+            const mask = f.insts.get(i);
+            for ([_]V{ mask.lhs, mask.rhs }) |v| {
+                if (choices[v] == .ordinary) choices[v] = .mask_input;
+            }
+        }
+        choices[i] = choice;
+        lowered.insts.set(i, x);
+    }
+    return choices;
+}
+
 pub const Body = struct {
     w: *Writer,
     module: *const ssa.Module,
@@ -108,6 +164,7 @@ pub const Body = struct {
     locals: []u32 = &.{},
     /// How many operands read each value.
     uses: []u32 = &.{},
+    choices: []Choice = &.{},
     /// A word of memory that every reader takes for a float is one from the start.
     floats: []bool = &.{},
     /// Two words and a vector for the operations that take several steps.
@@ -121,6 +178,10 @@ pub const Body = struct {
     nested: Nested = .{},
 
     // Locals
+
+    fn choiceAt(b: *const Body, i: usize) Choice {
+        return if (b.choices.len == 0) .ordinary else b.choices[i];
+    }
 
     fn assign(b: *Body, a: A, params: u32, structured: bool) !void {
         const f = b.f;
@@ -136,6 +197,17 @@ pub const Body = struct {
                 b.uses[input.value] += 1;
             };
         }
+        var has_counts = false;
+        for (b.choices, 0..) |*choice, i| {
+            switch (choice.*) {
+                .count => has_counts = true,
+                .compare, .mask_input => if (b.uses[i] == 0) {
+                    choice.* = .dead;
+                },
+                else => {},
+            }
+        }
+        if (has_counts) try BitCount.prune(a, f, b.choices, b.uses);
         try b.findFloats(a);
 
         var counts: [groups]u32 = @splat(0);
@@ -188,6 +260,7 @@ pub const Body = struct {
 
     /// Whether instruction `i` makes a value that has a local of its own.
     fn holds(b: *const Body, i: usize) bool {
+        if (b.choiceAt(i) == .dead) return false;
         const op = b.f.insts.items(.op)[i];
         const t = b.f.insts.items(.ty)[i];
         return op != .param and op != .const_u64 and op.producesValue() and t != .void and t != .pair64;
@@ -495,7 +568,12 @@ pub const Body = struct {
                 else => {},
             }
             b.again = false;
-            try b.emit(@intCast(i), x);
+            switch (b.choiceAt(i)) {
+                .dead => continue,
+                .ordinary, .mask_input => try b.emit(@intCast(i), x),
+                .count => |count| try count.emit(b, x),
+                .compare => |comparison| try comparison.emit(b, x),
+            }
             if (x.op.producesValue() and x.ty != .void and x.ty != .pair64) try b.set(@intCast(i));
         }
         b.again = false;

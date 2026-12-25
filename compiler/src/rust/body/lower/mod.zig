@@ -14,6 +14,7 @@ const P = h.Pat;
 const List = std.ArrayList;
 const sugar = @import("sugar.zig");
 const builtin = @import("builtin.zig");
+const overflow = @import("../overflowing.zig");
 
 pub const Error = A.Error || error{
     BodyOwner,
@@ -153,8 +154,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
         };
     }
     b.scope.fails = b.success;
-    const inner = try b.expr(body);
-    const whole = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .binds_parameters = true, .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    const whole = try sugar.parameterBody(&b, body, deferred);
     const value = if (b.success) try sugar.succeed(&b, body, whole) else whole;
     if (law) |origin| try contracts.append(a, .{ .condition = value, .origin = origin, .ensures = true, .native = false, .law = true });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
@@ -221,7 +221,7 @@ fn Builder(comptime Names: type) type {
         buffer: ids.Buffer,
         depth: u16 = 0,
         /// What the attributes around the next number say of one that does not fit.
-        wraps: ?bool = null,
+        wraps: ?overflow.Level = null,
         exprs: List(h.Node) = .empty,
         origins: List(h.Origin) = .empty,
         edition: ids.Edition = undefined,
@@ -262,7 +262,7 @@ fn Builder(comptime Names: type) type {
         fn heed(b: *B, attrs: t.List) void {
             if (attrs.len == 0) return;
             const src = b.source();
-            if (@import("../overflowing.zig").said(b.symbols, &src.tokens, &src.tree, src.tree.list(attrs))) |x| b.wraps = x;
+            b.wraps = overflow.Level.scoped(b.wraps, overflow.said(b.symbols, &src.tokens, &src.tree, src.tree.list(attrs)));
         }
         pub fn placeOf(b: *B, i: I) Place {
             return .{ .buffer = b.buffer, .node = i };

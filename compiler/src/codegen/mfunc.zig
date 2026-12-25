@@ -44,6 +44,7 @@ pub const Op = enum(u8) {
     neon,
     adds_flags, // a sum or a difference, whose carry stays in the flags for every reader
     subs_flags,
+    signed_value, // a signed sum or difference with its overflow test saved as a boolean
     adds_adc,
     subs_sbc,
 };
@@ -80,7 +81,8 @@ pub const Vector = packed struct(u56) {
     dst: u5 = 0,
     /// Of an operation with three inputs.
     third: u5 = 0,
-    _: u4 = 0,
+    rhs_lane_zero: bool = false,
+    _: u3 = 0,
     lhs_off: u12 = 0,
     rhs_off: u12 = 0,
 };

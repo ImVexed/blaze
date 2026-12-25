@@ -14,8 +14,8 @@
 //!
 //! # Costs
 //!
-//! For `n` entries: `get`, `insert` and `remove` are `O(log n)` comparisons (at most 5 in
-//! a node) and `O(B log n)` moves; iteration in order walks the leaves and climbs
+//! For `n` entries: `get`, `insert` and `remove` use `O(log n)` comparisons (at most 6 order
+//! comparisons and one equality check per node) and `O(B log n)` moves. Iteration walks the leaves and climbs
 //! by parent pointers, `O(1)` amortized per entry; `retain` is `O(n)` plus `O(log n)` per entry
 //! removed; `split_off` cuts `O(log n)` nodes and counts until one side runs out; `append` inserts
 //! each entry of the other map. Memory: one node per 15 to 31 entries, no per-entry overhead.
@@ -252,17 +252,24 @@ impl<K, V> Leaf<K, V> {
         K: Borrow<Q>,
     {
         let keys = self.keys_init();
-        // The answer is in `below..=below + left`. A step takes the upper half or not, with no branch
-        // for a processor to guess wrong, and the number of steps depends on the node's length alone.
-        let (mut below, mut left) = (0, keys.len());
-        while left > 0 {
-            let half = left.div_ceil(2);
-            let here = keys[below + half - 1].borrow();
-            let take = if or_equal { here <= key } else { here < key };
-            below = if take { below + half } else { below };
-            left -= half;
+        let below = |here: &K| {
+            let here = here.borrow();
+            if or_equal { here <= key } else { here < key }
+        };
+        // A node holds at most 2 * B - 1 keys, so the first and last B overlap.
+        // If the last window starts below the boundary, search it. Otherwise the first B suffice.
+        // The fixed lengths let the compiler turn the search into straight-line comparisons.
+        if let (Some(first), Some((prefix, last))) = (keys.first_chunk::<B>(), keys.split_last_chunk::<B>()) {
+            let right = below(&last[0]);
+            let block = if right { last } else { first };
+            let start = if right { prefix.len() } else { 0 };
+            start + block.partition_point(below)
+        } else if let Some(block) = keys.first_chunk::<MIN>() {
+            // Exactly MIN keys. Only the root can have fewer.
+            block.partition_point(below)
+        } else {
+            keys.partition_point(below)
         }
-        below
     }
 
     /// Appends `(key, val)` at the end of a non-full node.
@@ -1138,11 +1145,12 @@ impl<'a, K, V> SpanRef<'a, K, V> {
     }
 
     /// The entry after the front's leaf, which lies above it.
-    #[inline(never)]
+    #[inline]
     fn climb(&mut self) -> Option<(&'a K, &'a V)> {
-        let at = self.leaf_ref(self.front.leaf).next_kv(self.front.idx)?;
+        let (parent, idx) = self.leaf_ref(self.front.leaf).parent()?;
+        let at = parent.next_kv(idx)?;
         let at_ref = self.at_ref(at);
-        self.front = at_ref.gap_after(at.idx);
+        self.front = at_ref.child(at.idx + 1).first_gap();
         Some(at_ref.leaf().key_val(at.idx))
     }
 
@@ -2442,28 +2450,31 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
 }
 
-/// A leaf at a time.
-impl<'a, K, V> Walk for Iter<'a, K, V> {
-    gen fn run(self) -> (&'a K, &'a V) {
-        let Some(mut span) = self.span else { return };
-        let mut left = self.left;
-        while left > 0 {
-            let Gap { leaf, idx } = span.front;
-            let leaf = span.leaf_ref(leaf).leaf();
-            let end = leaf.len().min(idx + left);
-            for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
-                yield here;
-            }
-            left -= end - idx;
-            span.front.idx = end;
-            if left > 0 {
-                let Some(above) = span.climb() else { return };
-                yield above;
-                left -= 1;
+// Both iterators hold the gaps bounding the remaining entries. Walk straight to
+// the back gap a leaf at a time, even after taking entries from either end.
+macro_rules! walk_entries {
+    ($iter:ident) => {
+        impl<'a, K, V> Walk for $iter<'a, K, V> {
+            gen fn run(self) -> (&'a K, &'a V) {
+                let Some(mut span) = self.span else { return };
+                loop {
+                    let Gap { leaf, idx } = span.front;
+                    let last = leaf == span.back.leaf;
+                    let leaf = span.leaf_ref(leaf).leaf();
+                    let end = if last { span.back.idx } else { leaf.len() };
+                    for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
+                        yield here;
+                    }
+                    if last { return; }
+                    let Some(above) = span.climb() else { return };
+                    yield above;
+                }
             }
         }
-    }
+    };
 }
+
+walk_entries!(Iter);
 
 impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
     #[inline]
@@ -2658,27 +2669,7 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next() }
 }
 
-/// A leaf at a time.
-impl<'a, K, V> Walk for Range<'a, K, V> {
-    gen fn run(self) -> (&'a K, &'a V) {
-        let Some(mut span) = self.span else { return };
-        loop {
-            let Gap { leaf, idx } = span.front;
-            let last = leaf == span.back.leaf;
-            let leaf = span.leaf_ref(leaf).leaf();
-            let end = if last { span.back.idx } else { leaf.len() };
-            for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
-                yield here;
-            }
-            if last {
-                return;
-            }
-            span.front.idx = end;
-            let Some(above) = span.climb() else { return };
-            yield above;
-        }
-    }
-}
+walk_entries!(Range);
 
 impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next_back() }

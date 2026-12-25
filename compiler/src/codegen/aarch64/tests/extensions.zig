@@ -7,6 +7,302 @@ const enc = aarch64.enc;
 const jit = @import("../../tier0_aarch64.zig");
 const builtin = @import("builtin");
 
+test "native pairs adjacent words before a long arithmetic chain reuses the register" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for (std.enums.values(enum { plain, fence, divide, store })) |how| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "words", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const data = try b.param(0);
+        const factor = try b.param(1);
+        var x = try b.load64(data, 0);
+        for (0..4) |_| x = try b.bitXor(try b.mul(x, factor), factor);
+        switch (how) {
+            .plain => {},
+            .fence => try b.atomicFence(),
+            .divide => x = try b.udiv(x, factor),
+            .store => try b.store64(data, x, 8),
+        }
+        const y = try b.load64(data, 8);
+        try b.ret(try b.sub(x, y));
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        var pair = false;
+        for (image.words.items) |w| {
+            if (w & 0xffff8000 == 0xa9400000 and w >> 5 & 31 != 31) pair = true;
+        }
+        try std.testing.expectEqual(how == .plain, pair);
+        var input = [2]u64{ 137, 61 };
+        var want = input[0];
+        for (0..4) |_| want = (want *% 17) ^ 17;
+        if (how == .divide) want /= 17;
+        const result = try jit.runJitRaw(image.words.items, @intFromPtr(&input), 17, 0);
+        try std.testing.expectEqual(if (how == .store) 0 else want -% 61, result);
+    }
+}
+
+test "native NEON broadcasts a scalar double without a trip through an integer" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "broadcast", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const flipped = try b.fneg(try b.reinterpret(try b.param(0), .f64));
+    const both = try b.v128(.vsplat64, flipped, ssa.NONE);
+    try b.ret(try b.v128(.vword1, both, ssa.NONE));
+    _ = try module.addFunction(a, try b.finish());
+    try ssa.validateModule(a, &module);
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+    for (image.words.items) |w| {
+        if (w & 0xfffffc00 == 0x4e080400) break;
+    } else return error.MissingLaneBroadcast;
+    for ([_]u64{ 0, 1, 0x8000000000000000, 0x7ff8000000000007 }) |bits| {
+        const result = try jit.runJitRaw(image.words.items, bits, 0, 0);
+        try std.testing.expectEqual(bits ^ (1 << 63), result);
+    }
+}
+
+const ProductCheck = struct {
+    const machine = @import("../regalloc_decode.zig");
+    const check = @import("../../regalloc_check.zig");
+    witness: machine.Witness = .{ .see = see },
+    seen: bool = false,
+
+    fn see(w: *machine.Witness, in: check.Input, isa: machine.Decoder) void {
+        const self: *ProductCheck = @fieldParentPtr("witness", w);
+        self.plant(in, isa) catch |err| std.debug.panic("checking lane product: {t}", .{err});
+    }
+
+    fn plant(self: *ProductCheck, in: check.Input, isa: machine.Decoder) !void {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const copy = try a.dupe(u32, isa.words);
+        for (isa.words, 0..) |word, i| {
+            if (word & 0xffe0fc00 != 0x4fc09000) continue;
+            // Feed the wrong scalar, then use both lanes of the right register.
+            for ([_]u32{ word ^ (1 << 16), (word & ~@as(u32, 0xffe0fc00)) | 0x6e60dc00 }) |bad| {
+                copy[i] = bad;
+                var fault = check.Fault{};
+                try std.testing.expectError(error.WrongAllocation, check.For(machine.Decoder).run(a, in, .{ .words = copy }, &fault));
+            }
+            self.seen = true;
+            return;
+        }
+    }
+};
+
+test "native NEON multiplies by a live scalar lane without a broadcast" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |only_products| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "scale", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pair = try b.load128(.f64x2, try b.param(0), 0);
+        const scale = try b.fneg(try b.reinterpret(try b.param(1), .f64));
+        const both = try b.v128(.vsplat64, scale, ssa.NONE);
+        const once = try b.v128(.vmul_f64x2, pair, both);
+        const twice = try b.v128(if (only_products) .vmul_f64x2 else .vadd_f64x2, once, both);
+        const sum = try b.v128(.vsum_f64x2, twice, ssa.NONE);
+        try b.ret(try b.reinterpret(try b.fadd(sum, scale), .u64));
+        _ = try module.addFunction(a, try b.finish());
+        try ssa.validateModule(a, &module);
+        var probe = ProductCheck{};
+        if (only_products) ProductCheck.machine.witness = &probe.witness;
+        defer ProductCheck.machine.witness = null;
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        try std.testing.expectEqual(only_products, probe.seen);
+        var broadcasts: u32 = 0;
+        var products: u32 = 0;
+        for (image.words.items) |w| {
+            broadcasts += @intFromBool(w & 0xfffffc00 == 0x4e080400);
+            products += @intFromBool(w & 0xffe0fc00 == 0x4fc09000);
+        }
+        try std.testing.expectEqual(@as(u32, if (only_products) 0 else 1), broadcasts);
+        try std.testing.expectEqual(@as(u32, if (only_products) 2 else 0), products);
+        const v = [2]f64{ 0.25, -3.0 };
+        for ([_]f64{ -0.0, 0.0, -1.5, 0x1p-512 }) |s| {
+            const result = try jit.runJitRaw(image.words.items, @intFromPtr(&v), @bitCast(-s), 0);
+            const x = v[0] * s;
+            const y = v[1] * s;
+            const total = if (only_products) x * s + y * s else (x + s) + (y + s);
+            try std.testing.expectEqual(@as(u64, @bitCast(total + s)), result);
+        }
+    }
+}
+
+test "native NEON horizontal double sum keeps scalar rounding and signed zero" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "fields", &.{.ptr}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const pair = try b.load128(.f64x2, try b.param(0), 0);
+    const sum = try b.v128(.vsum_f64x2, pair, ssa.NONE);
+    try b.ret(try b.reinterpret(try b.fneg(sum), .u64));
+    _ = try module.addFunction(a, try b.finish());
+    var image = try compileModule(a, &module, .native, .native());
+    defer image.deinit(a);
+    // The following arithmetic reads the result in its floating register.
+    for (image.words.items) |w| {
+        if (w & 0xfffffc00 != 0x7e70d800) continue;
+        try std.testing.expect(w & 31 >= 2);
+        break;
+    } else return error.MissingDoubleSum;
+    for ([_][2]f64{ .{ -0.0, -0.0 }, .{ 0.125, -0.5 }, .{ 1, 0x1p-53 }, .{ 0x1p-1074, 0x1p-1074 } }) |v| {
+        const result = try jit.runJitRaw(image.words.items, @intFromPtr(&v), 0, 0);
+        try std.testing.expectEqual(@as(u64, @bitCast(-(v[0] + v[1]))), result);
+    }
+}
+
+test "native NEON masked xor shares the inverse without changing other mask users" {
+    const t = std.testing;
+    const a = t.allocator;
+    for (std.enums.values(enum { fuse, baseline, keep_and, keep_mask, keep_word, uneven })) |how| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "toggle", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const x = try b.load128(.u8x16, p, 0);
+        const y = try b.load128(.u8x16, p, 16);
+        const bits: u64 = if (how == .uneven) 0x0102_0304_0506_0708 else 0x5252_5252_5252_5252;
+        const word = try b.constU64(bits);
+        const mask = try b.v128(.vsplat64, word, ssa.NONE);
+        const first = try b.v128(.vand128, y, mask);
+        const left = try b.v128(.vxor128, x, first);
+        const second = try b.v128(.vand128, mask, x);
+        const right = try b.v128(.vxor128, second, y);
+        try b.store128(p, left, 32);
+        try b.store128(p, right, 48);
+        if (how == .keep_and) try b.store128(p, first, 64);
+        if (how == .keep_mask) try b.store128(p, mask, 64);
+        try b.ret(if (how == .keep_word) word else try b.constU64(0));
+        _ = try module.addFunction(a, try b.finish());
+        try ssa.validateModule(a, &module);
+        const enabled = how != .baseline;
+        var image = try compileModule(a, &module, .native, .{ .sha3 = enabled });
+        defer image.deinit(a);
+        var count: usize = 0;
+        for (image.words.items) |w| if (w & 0xffe08000 == 0xce200000) {
+            count += 1;
+        };
+        const expected: usize = switch (how) {
+            .fuse, .keep_word, .keep_mask => 2,
+            .baseline, .keep_and, .uneven => 0,
+        };
+        try t.expectEqual(expected, count);
+        try ssa.validateModule(a, &module);
+        if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) continue;
+        if (enabled and !@import("../../../cpu_features.zig").native().sha3) continue;
+        var data: [80]u8 = @splat(0);
+        for (data[0..32], 0..) |*byte, i| byte.* = @truncate(i * 79);
+        const result = try jit.runJitRaw(image.words.items, @intFromPtr(&data), 0, 0);
+        try t.expectEqual(if (how == .keep_word) bits else 0, result);
+        for (0..16) |i| {
+            const m: u8 = @truncate(bits >> @intCast(8 * (i % 8)));
+            try t.expectEqual(data[i] ^ (data[16 + i] & m), data[32 + i]);
+            try t.expectEqual(data[16 + i] ^ (data[i] & m), data[48 + i]);
+            if (how == .keep_and) try t.expectEqual(data[16 + i] & m, data[64 + i]);
+            if (how == .keep_mask) try t.expectEqual(m, data[64 + i]);
+        }
+    }
+}
+
+test "native NEON bit test joins integer comparisons in either order" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const widths = [_]ssa.VectorOp{ .veq_u8x16, .veq_u16x8, .veq_u32x4 };
+    for (widths, 0..) |cmp, size| for (0..8) |order| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "intersects", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const x = try b.load128(.u8x16, p, 0);
+        const y = try b.load128(.u8x16, p, 16);
+        const z = try b.v128(.vsplat64, try b.constU64(0), ssa.NONE);
+        const ones = try b.v128(.vsplat64, try b.constU64(std.math.maxInt(u64)), ssa.NONE);
+        const both = if (order & 1 == 0) try b.v128(.vand128, x, y) else try b.v128(.vand128, y, x);
+        const eq = if (order & 2 == 0) try b.v128(cmp, both, z) else try b.v128(cmp, z, both);
+        const ne = if (order & 4 == 0) try b.v128(.vxor128, eq, ones) else try b.v128(.vxor128, ones, eq);
+        try b.ret(try b.v128(.vmask_u8x16, ne, ssa.NONE));
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        const expected = @as(u32, 0x4e208c00) | @as(u32, @intCast(size)) << 22;
+        var found: usize = 0;
+        for (image.words.items) |w| {
+            if (w & 0xffe0fc00 == expected) found += 1;
+        }
+        try std.testing.expectEqual(1, found);
+        // Low and high bits, disjoint nonzero bytes and zeros in distinct lanes.
+        const data = [16]u8{ 1, 0, 6, 0, 1, 2, 4, 8, 0, 0, 0, 0, 0, 0, 0, 128 } ++
+            [16]u8{ 1, 2, 4, 0, 2, 4, 8, 1, 0, 0, 0, 0, 0, 0, 0, 128 };
+        const masks = [_]u64{ 0x8005, 0xc00f, 0xf00f };
+        try std.testing.expectEqual(masks[size], try jit.runJitRaw(image.words.items, @intFromPtr(&data), 0, 0));
+    };
+}
+
+test "native NEON bit test needs exact constants, private intermediates and equality" {
+    const a = std.testing.allocator;
+    for (std.enums.values(enum { nonzero, partial, other, ordered, keep_and, keep_eq, keep_splats })) |how| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "compare", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const x = try b.load128(.u8x16, p, 0);
+        const y = try b.load128(.u8x16, p, 16);
+        const zero = try b.constU64(if (how == .nonzero) 0x100 else 0);
+        const mask = try b.constU64(if (how == .partial) 0xff else std.math.maxInt(u64));
+        const z = try b.v128(.vsplat64, zero, ssa.NONE);
+        const ones = try b.v128(.vsplat64, mask, ssa.NONE);
+        const both = try b.v128(if (how == .other) .vor128 else .vand128, x, y);
+        const eq = try b.v128(if (how == .ordered) .vgt_i8x16 else .veq_u8x16, both, z);
+        const ne = try b.v128(.vxor128, eq, ones);
+        switch (how) {
+            .keep_and => try b.store128(p, both, 32),
+            .keep_eq => try b.store128(p, eq, 32),
+            .keep_splats => {
+                try b.store128(p, z, 32);
+                try b.store128(p, ones, 48);
+            },
+            else => {},
+        }
+        try b.ret(try b.v128(.vmask_u8x16, ne, ssa.NONE));
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+        const found = for (image.words.items) |w| {
+            if (w & 0xffe0fc00 == 0x4e208c00) break true;
+        } else false;
+        try std.testing.expectEqual(how == .keep_splats, found);
+        if (how == .keep_splats and builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var data: [64]u8 = @splat(3);
+            try std.testing.expectEqual(0xffff, try jit.runJitRaw(image.words.items, @intFromPtr(&data), 0, 0));
+            try std.testing.expectEqual(@as([16]u8, @splat(0)), data[32..48].*);
+            try std.testing.expectEqual(@as([16]u8, @splat(255)), data[48..].*);
+        }
+    }
+}
+
 test "native NEON integer product high cross terms, iota, store and horizontal reduction" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -332,6 +628,57 @@ test "rust.code aarch64 independent integer and FP argument banks spill in sourc
         try std.testing.expectEqual(expected, run(7.25, 0, 3.5, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, y_val, i % 2));
     }
 }
+test "AArch64 defers a two-step update when its other reader became a bit count" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |shared| {
+        var b = try ssa.SsaBuilder.init(a, "first", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const y = try b.param(1);
+        const one = try b.constU64(1);
+        const mask = try b.constU64(std.math.maxInt(u64));
+        try b.writeVar(0, entry, n);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const x = try b.readVar(0, head);
+        const pred = try b.sub(x, one);
+        const bits = try portableCount(&b, try b.bitAnd(try b.bitXor(x, mask), pred));
+        try b.writeVar(0, head, try b.bitAnd(x, pred));
+        try b.branch(try b.cmp(.cmp_ult, bits, y), head, exit);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.ret(if (shared) pred else bits);
+        var m: Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var lowered: ?ssa.Function = null;
+        const kinds = try @import("../arithmetic.zig").scalarize(arena.allocator(), &m.functions.items[0], &lowered, true);
+        const f = &lowered.?;
+        try ssa.validateFunc(a, f, null);
+        try std.testing.expectEqual(f.insts.len, kinds.len);
+        try std.testing.expectEqual(@as(usize, if (shared) 3 else 4), f.blocks.items.len);
+        if (!shared) {
+            const info = f.blocks.items[3];
+            try std.testing.expectEqualSlices(ssa.Op, &.{ .block, .sub, .bit_and, .jump }, f.insts.items(.op)[info.inst_start..info.inst_end]);
+        }
+        var image = try compileModule(a, &m, .native, .native());
+        defer image.deinit(a);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            for ([_]u64{ 0, 1, 16, 0x124, std.math.maxInt(u64) }) |input| {
+                const rest = input & ~@as(u64, 15);
+                const expected: u64 = if (shared) rest -% 1 else @ctz(rest);
+                try std.testing.expectEqual(expected, try jit.runJitRaw(image.words.items, input, 4, 0));
+            }
+        }
+    }
+}
+
 test "AArch64 leading zero count requires a complete smear and preserves shared users" {
     const a = std.testing.allocator;
     for ([_]u6{ 32, 31 }) |last| {

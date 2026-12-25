@@ -8,7 +8,7 @@
 //! outlives its last cell. The tables are per screen, so a row moved anywhere in its screen
 //! (scroll, reflow) keeps its ids as they are.
 
-use core::hash::{Hash, Hasher};
+use core::hash::BuildHasher;
 
 use blaze_own::planted::Planted;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec, replace_linear};
@@ -67,13 +67,20 @@ fn screen_index(id: u32) -> usize {
     usize::try_from(id).unwrap_or(usize::MAX)
 }
 
-/// FNV-1a over what `Hash` writes: the styles table's hash (no seed is needed: a style's bytes
-/// come from SGR parameters, at most 65535 live).
+/// Distinguish an unset colour, palette black and RGB black without hashing
+/// a machine-sized discriminant separately from each colour's components.
+fn color_key(color: Color) -> u32 {
+    match color {
+        Color::None => 0,
+        Color::Palette(i) => u32::from_le_bytes([i, 0, 0, 1]),
+        Color::Rgb(rgb) => u32::from_le_bytes([rgb.r, rgb.g, rgb.b, 2]),
+    }
+}
+
 fn style_hash(s: &Style) -> usize {
-    let mut h = blaze_hash::Fnv1a64::new();
-    s.hash(&mut h);
+    let key = (color_key(s.fg), color_key(s.bg), color_key(s.underline_color), s.flags);
     // Only low bits participate in probing (at most 2^17 slots for u16 IDs).
-    let [a, b, c, d, ..] = h.finish().to_le_bytes();
+    let [a, b, c, d, ..] = blaze_hash::FixedState.hash_one(key).to_le_bytes();
     screen_index(u32::from_le_bytes([a, b, c, d]))
 }
 
@@ -693,6 +700,12 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// Advance over a run that fits, deferring a wrap at the last column.
+    pub(crate) fn advance(&mut self, n: usize, limit: usize) {
+        self.pending_wrap = self.x + n == limit;
+        self.x = (self.x + n).min(limit - 1);
+    }
+
     const HOME: Cursor = Cursor {
         x: 0,
         y: 0,
@@ -1228,15 +1241,20 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
     }
 
+    /// The default style has id zero and owns no references.
+    pub(crate) fn reset_cursor_style(&mut self) {
+        self.styles.release(self.cursor.style_id, 1);
+        self.cursor.style = Style::default();
+        self.cursor.style_id = 0;
+    }
+
     /// The cursor takes `style`.
     pub fn set_cursor_style(&mut self, style: Style) {
         let id = match self.styles.acquire(&style, 1) {
             Ok(id) => id,
             Err(why) => {
                 self.note(why);
-                self.styles.release(self.cursor.style_id, 1);
-                self.cursor.style = Style::default();
-                self.cursor.style_id = 0;
+                self.reset_cursor_style();
                 return;
             }
         };
@@ -1310,23 +1328,41 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
     }
 
-    /// Writes text at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
-    /// characters one by one. Does nothing and says so with false where that takes more than one look at the run: a
-    /// character set that maps it, an open link, a wide character in the way, the row's end.
-    pub(crate) fn print_plain(&mut self, run: crate::page::Text<'_>) -> bool {
-        let Some(set) = self.charset.sets.get(self.charset.gl.index()) else { return false };
+    /// The cell shared by all glyphs in a run when no per-character mapping is needed.
+    fn plain_cell(&self) -> Option<Cell> {
+        let set = self.charset.sets.get(self.charset.gl.index())?;
         if self.charset.single_shift.is_some()
             || !matches!(set, Charset::Utf8 | Charset::Ascii)
             || self.cursor.hyperlink != 0
             || self.cursor.y >= self.rows()
             || self.plant.has(VtPlant::StyleFreedWhileNamed)
         {
-            return false;
+            return None;
         }
-        let Ok(n) = u32::try_from(run.len()) else { return false };
         let mut like = Cell::new(0, self.cursor.style_id, Wide::Narrow);
         like.set_protected(self.cursor.protected);
         like.set_semantic(self.cursor.semantic);
+        Some(like)
+    }
+
+    /// The cursor holds the style. Only the cells actually appended take further references.
+    pub(crate) fn append_plain(
+        &mut self, limit: usize, next: impl FnMut(usize) -> Option<(u32, bool)>,
+    ) -> Option<(usize, u32)> {
+        let like = self.plain_cell()?;
+        let r = self.cursor_r();
+        let (n, last) = self.pages.append_plain(r, self.cursor.x, limit, like, next)?;
+        // As in tell_held, the whole page fits u32.
+        self.styles.add(self.cursor.style_id, u32::try_from(n).unwrap_or(u32::MAX));
+        Some((n, last))
+    }
+
+    /// Writes text at the cursor, which stays, as [`print_cell`](Self::print_cell) would write its
+    /// characters one by one. Does nothing and says so with false where that takes more than one look at the run: a
+    /// character set that maps it, an open link, a wide character in the way, the row's end.
+    pub(crate) fn print_plain(&mut self, run: crate::page::Text<'_>) -> bool {
+        let Some(like) = self.plain_cell() else { return false };
+        let Ok(n) = u32::try_from(run.len()) else { return false };
         let r = self.cursor_r();
         let (styles, ext, links) = (&mut self.styles, &mut self.ext, &mut self.links);
         let done = self.pages.write(r, self.cursor.x, run, like, |cell, n| give_up(styles, ext, links, cell, n));

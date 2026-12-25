@@ -1668,13 +1668,19 @@ pub fn Constraints(comptime Q: type) type {
             const self = s.ts.items(args)[0].term();
             if (s.ts.tag(self) == .alias) {
                 if (!proved) return s.lose(&.{args});
-                // What an opaque type hides can rest on an impl that asks for a lifetime, as a field can.
                 const alias = s.ts.get(self).alias;
-                if (alias.kind != .opaque_) return;
-                var proof = s.auto();
-                proof.formed = true;
-                const inner = try proof.opened(alias) orelse return;
-                if (try proof.holds(tr, inner, 0)) try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(inner, .unknown))}), depth);
+                if (alias.kind != .opaque_ or s.paid == null) return;
+                // A stated bound is checked by the maker. Otherwise the solver can
+                // have reached an impl through the value hidden behind `impl Trait`.
+                if (try s.find(try s.own(self), .is_trait, tr, try s.erase(args)) != .nothing) return;
+                const owner = query.definer(s.q, alias.def) orelse return;
+                if (query.defines(s.q, s.b.owner, alias.def)) return;
+                // A trait method's own body need not be the one selected.
+                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return;
+                const given = try query.front(s.q, s.ts, alias.def, alias.args);
+                const concrete = try fold.subst(s.ts, try s.q.revealed(alias.def), given);
+                if (s.ts.tag(concrete) == .coroutine) return s.heldAuto(tr, concrete, 0, depth, true);
+                if (!outlives.mentions(s.ts, concrete)) try s.each(tr, try s.ts.list(&.{.of(.ty, concrete)}), depth);
                 return;
             }
             if (try s.select(tr, args, depth) != null) return;
@@ -1685,23 +1691,30 @@ pub fn Constraints(comptime Q: type) type {
                     for (info.variants) |variant| for (variant.fields) |f|
                         try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(try fold.subst(s.ts, try s.q.typeOf(f), v.args), .unknown))}), depth);
                 },
-                .coroutine => |v| {
+                .coroutine => {
                     const captures = try s.captured(self);
                     try s.each(tr, captures, depth);
-                    const proof = s.auto();
-                    // The locals that it keeps have lifetimes that nobody outside knows.
-                    for (s.ts.items(try fold.subst(s.ts, try s.q.held(v.def), v.args))[s.ts.items(captures).len..]) |arg| {
-                        const local = try s.erase(arg.term());
-                        if (!proved and !try proof.holds(tr, local, 0)) return error.GapOutlives;
-                        // What that rests on is owed as well, where the type itself says every lifetime.
-                        if (s.thorough and !outlives.mentions(s.ts, local)) try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(local, .unknown))}), depth);
-                    }
+                    try s.heldAuto(tr, self, s.ts.items(captures).len, depth, proved);
                 },
                 .closure, .coroutine_closure => try s.each(tr, try s.captured(self), depth),
                 .tuple => |v| try s.each(tr, v.elems, depth),
                 inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), depth),
                 inline .pattern, .ref, .ptr => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
                 else => if (!proved) try s.lose(&.{args}),
+            }
+        }
+        // A caller cannot choose lifetimes for a suspended local. A type without
+        // any can still use an impl whose bounds refer to the lifetimes of its fields.
+        fn heldAuto(s: *S, tr: Def, task: T, skip: usize, depth: usize, proved: bool) !void {
+            std.debug.assert(s.ts.tag(task) == .coroutine);
+            const v = s.ts.get(task).coroutine;
+            const list = try fold.subst(s.ts, try s.q.held(v.def), v.args);
+            std.debug.assert(skip <= s.ts.items(list).len);
+            const proof = s.auto();
+            for (s.ts.items(list)[skip..]) |arg| {
+                if (!outlives.mentions(s.ts, arg.term())) {
+                    try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
+                } else if (!proved and !try proof.holds(tr, try s.erase(arg.term()), 0)) return error.GapOutlives;
             }
         }
         fn each(s: *S, tr: Def, list: T, depth: usize) !void {

@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..8c2329e73d8ac82ed82d0e77d9c2bf9fcdb9e173
+index 0000000000000000000000000000000000000000..73880858581c3463c7d3c98bd6ee73415434a7b4
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+40244cdb83bcdea296153b6c4760cb25eab074e5484de5422be80e0db4e3fcd9
++cc8a2d4e2143cdab1828be7c6b5f845112baa5c25d0ba085931b5217c4e23157
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6d3fbbbe327171d19e43e40f26ae3643b28000
@@ -798,10 +798,19 @@ index bb70e59f960ede226def487fd4b4c8c7da8cacf0..0f26f7294bc794e950e2e36d828f6dbf
                  }
              }
 diff --git a/core/src/fmt/mod.rs b/core/src/fmt/mod.rs
-index a9af7e00b1d5ff47c59220bab2039c573779c7a4..1cbc659b943bdfb5df22f550c3f75b095020f964 100644
+index a9af7e00b1d5ff47c59220bab2039c573779c7a4..7c9ea0a8f1e36c5038263ea03a0b95978eaba4ab 100644
 --- a/core/src/fmt/mod.rs
 +++ b/core/src/fmt/mod.rs
-@@ -1050,6 +1050,7 @@ impl Display for Arguments<'_> {
+@@ -16,6 +16,8 @@ mod builders;
+ mod float;
+ #[cfg(no_fp_fmt_parse)]
+ mod nofloat;
++#[cfg(not(no_fp_fmt_parse))]
++pub(crate) use self::num::write_eight;
+ mod num;
+ mod num_buffer;
+ mod rt;
+@@ -1050,6 +1052,7 @@ impl Display for Arguments<'_> {
  #[doc(alias = "{:?}")]
  #[rustc_diagnostic_item = "Debug"]
  #[rustc_trivial_field_reads]
@@ -810,7 +819,7 @@ index a9af7e00b1d5ff47c59220bab2039c573779c7a4..1cbc659b943bdfb5df22f550c3f75b09
      #[doc = include_str!("fmt_trait_method_doc.md")]
      ///
 diff --git a/core/src/fmt/num.rs b/core/src/fmt/num.rs
-index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..a6e91ecd2d89ba2abaffb17458bb13ceff0ac143 100644
+index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..d29f1c4acd068e4036b97b30ffb7589559f736bf 100644
 --- a/core/src/fmt/num.rs
 +++ b/core/src/fmt/num.rs
 @@ -181,75 +181,13 @@ macro_rules! impl_Display {
@@ -1143,7 +1152,7 @@ index f72e07cc91bd4dbdc4c05ed3d4bcb4d0bd3fcb0a..a6e91ecd2d89ba2abaffb17458bb13ce
 +}
 +
 +#[inline(always)]
-+fn write_eight(buf: &mut [MaybeUninit<u8>], offset: usize, n: u64) {
++pub(crate) fn write_eight(buf: &mut [MaybeUninit<u8>], offset: usize, n: u64) {
 +    write_six(buf, offset + 8, n % 1_000_000);
 +    write_pair(buf, offset, (n / 1_000_000) as usize);
 +}
@@ -3049,8 +3058,102 @@ index 0000000000000000000000000000000000000000..c75641005fd87b28fbbbed0a9f4b13a6
 +    u112 u128 14; i112 i128 14;
 +    u120 u128 15; i120 i128 15;
 +}
+diff --git a/core/src/num/imp/flt2dec/strategy/grisu.rs b/core/src/num/imp/flt2dec/strategy/grisu.rs
+index f7ee46582934056598da2616cde2be49bcd9091d..87c9345fef773c57994b88456e6765911f01e206 100644
+--- a/core/src/num/imp/flt2dec/strategy/grisu.rs
++++ b/core/src/num/imp/flt2dec/strategy/grisu.rs
+@@ -235,12 +235,18 @@ pub fn format_shortest_opt<'a>(
+     let plus1int = (plus1 >> e) as u32;
+     let plus1frac = plus1 & ((1 << e) - 1);
+ 
+-    // calculate the largest `10^max_kappa` no more than `plus1` (thus `plus1 < 10^(max_kappa+1)`).
+-    // this is an upper bound of `kappa` below.
+-    let (max_kappa, max_ten_kappa) = max_pow10_no_more_than(plus1int);
+-
+-    let mut i = 0;
+-    let exp = max_kappa as i16 - minusk + 1;
++    // At divisor 1 the integral remainder reaches its minimum, plus1frac.
++    // If even that fails the strict stopping test, every integral digit is needed.
++    let delta1 = plus1 - minus1;
++    let (mut i, exp, mut ten_kappa) = if plus1frac >= delta1 {
++        let mut tmp = crate::fmt::NumBuffer::<u32>::new();
++        let digits = plus1int.format_into(&mut tmp).as_bytes();
++        buf[..digits.len()].write_copy_of_slice(digits);
++        (digits.len(), digits.len() as i16 - minusk, 0)
++    } else {
++        let (max_kappa, divisor) = max_pow10_no_more_than(plus1int);
++        (0, max_kappa as i16 - minusk + 1, divisor)
++    };
+ 
+     // Theorem 6.2: if `k` is the greatest integer s.t. `0 <= y mod 10^k <= y - x`,
+     //              then `V = floor(y / 10^k) * 10^k` is in `[x, y]` and one of the shortest
+@@ -250,17 +256,11 @@ pub fn format_shortest_opt<'a>(
+     // Theorem 6.2 can be adopted to exclude `x` by requiring `y mod 10^k < y - x` instead.
+     // (e.g., `x` = 32000, `y` = 32777; `kappa` = 2 since `y mod 10^3 = 777 < y - x = 777`.)
+     // the algorithm relies on the later verification phase to exclude `y`.
+-    let delta1 = plus1 - minus1;
+-    //  let delta1int = (delta1 >> e) as usize; // only for explanation
+-    let delta1frac = delta1 & ((1 << e) - 1);
+-
+-    // render integral parts, while checking for the accuracy at each step.
+-    let mut ten_kappa = max_ten_kappa; // 10^kappa
+-    let mut remainder = plus1int; // digits yet to be rendered
+-    loop {
++    let mut remainder = plus1int;
++    while ten_kappa != 0 {
+         // we always have at least one digit to render, as `plus1 >= 10^kappa`
+         // invariants:
+-        // - `delta1int <= remainder < 10^(kappa+1)`
++        // - `(delta1 >> e) <= remainder < 10^(kappa+1)`
+         // - `plus1int = d[0..n-1] * 10^(kappa+1) + remainder`
+         //   (it follows that `remainder = plus1int % 10^(kappa+1)`)
+ 
+@@ -287,14 +287,8 @@ pub fn format_shortest_opt<'a>(
+             );
+         }
+ 
+-        // break the loop when we have rendered all integral digits.
+-        // the exact number of digits is `max_kappa + 1` as `plus1 < 10^(max_kappa+1)`.
+-        if i > max_kappa as usize {
+-            debug_assert_eq!(ten_kappa, 1);
+-            break;
+-        }
+-
+-        // restore invariants
++        // This path must stop by divisor 1, where plus1rem < delta1.
++        debug_assert!(ten_kappa > 1);
+         ten_kappa /= 10;
+         remainder = r;
+     }
+@@ -302,8 +296,25 @@ pub fn format_shortest_opt<'a>(
+     // render fractional parts, while checking for the accuracy at each step.
+     // this time we rely on repeated multiplications, as division will lose the precision.
+     let mut remainder = plus1frac;
+-    let mut threshold = delta1frac;
++    let mut threshold = delta1; // delta1 <= plus1frac < 2^e
+     let mut ulp = 1;
++    // A remainder below the threshold stays below it. Each step multiplies
++    // both by ten, then removes whole units from the remainder. If the eighth
++    // step still needs more digits, none of the first eight could have stopped.
++    const SCALE: u64 = 100_000_000;
++    let scaled = (remainder as u128) * (SCALE as u128);
++    let r = (scaled as u64) & ((1 << e) - 1);
++    // Divide before comparing so the scaled threshold cannot overflow.
++    if i <= MAX_SIG_DIGITS - 9 && r / SCALE >= threshold {
++        // 32 <= e <= 60 and scaled < 2^(e+27). After shifting by 32 the
++        // remaining bits fit in a word. The quotient is below SCALE.
++        let block = ((scaled >> 32) as u64) >> (e - 32);
++        crate::fmt::write_eight(&mut buf[i..i + 8], 0, block);
++        i += 8;
++        remainder = r;
++        threshold *= SCALE;
++        ulp = SCALE;
++    }
+     loop {
+         // the next digit should be significant as we've tested that before breaking out
+         // invariants, where `m = max_kappa + 1` (# of digits in the integral part):
 diff --git a/core/src/num/mod.rs b/core/src/num/mod.rs
-index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4eb5139063 100644
+index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d079a0341a646b953a8c6646927a024713976b49 100644
 --- a/core/src/num/mod.rs
 +++ b/core/src/num/mod.rs
 @@ -57,6 +57,10 @@ mod wrapping;
@@ -3068,10 +3171,9 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4e
      )
  }
  
-+/// Four or eight little-endian ASCII digits, with the '0' bits toggled.
-+/// Return each group of four as a number in its own 32-bit lane.
++/// Eight little-endian ASCII digits with the '0' bits toggled, padded on the left with zeroes.
 +#[inline(always)]
-+const fn decimal_quads(digits: u64) -> Option<u64> {
++const fn decimal_word(digits: u64) -> Option<u32> {
 +    // Each byte must have a zero high nibble both before and after adding
 +    // six. Any byte that could carry into its neighbour is already invalid.
 +    if (digits | digits.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0 != 0 {
@@ -3080,13 +3182,32 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4e
 +    // Adjacent digits a,b give 10*a + b in the high byte of each pair.
 +    // Each pair fits in a byte and each group of four fits in a halfword.
 +    let pairs = (digits.wrapping_mul((10 << 8) + 1) >> 8) & 0x00ff_00ff_00ff_00ff;
-+    Some((pairs.wrapping_mul((100 << 16) + 1) >> 16) & 0x0000_ffff_0000_ffff)
++    let quads = (pairs.wrapping_mul((100 << 16) + 1) >> 16) & 0x0000_ffff_0000_ffff;
++    Some((quads.wrapping_mul((10_000 << 32) + 1) >> 32) as u32)
 +}
 +
  macro_rules! from_str_int_impl {
      ($signedness:ident $($int_ty:ty)+) => {$(
          #[stable(feature = "rust1", since = "1.0.0")]
-@@ -1823,7 +1842,29 @@ macro_rules! from_str_int_impl {
+@@ -1804,13 +1823,14 @@ macro_rules! from_str_int_impl {
+                 let is_signed_ty = 0 > <$int_ty>::MIN;
+ 
+                 let (is_positive, mut digits) = match src {
+-                    [b'+' | b'-'] => {
+-                        return Err(PIE { kind: InvalidDigit });
+-                    }
++                    // Check for a bare sign after stripping it. Only a sign can leave no digits.
+                     [b'+', rest @ ..] => (true, rest),
+                     [b'-', rest @ ..] if is_signed_ty => (false, rest),
+                     _ => (true, src),
+                 };
++                if digits.is_empty() {
++                    return Err(PIE { kind: InvalidDigit });
++                }
+ 
+                 let mut result = 0;
+ 
+@@ -1823,7 +1843,41 @@ macro_rules! from_str_int_impl {
                      };
                  }
  
@@ -3097,20 +3218,32 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..5731693fc39b41eeeebb14bc191bea4e
 +                let decimal_fits = !is_signed_ty && radix == 10
 +                    && digits.len() <= const { <$int_ty>::MAX.ilog10() as usize };
 +                if decimal_fits {
-+                    while let Some((chunk, rest)) = digits.split_first_chunk::<8>() {
-+                        let bytes = u64::from_le_bytes(*chunk) ^ 0x3030_3030_3030_3030;
-+                        let quads = unwrap_or_PIE!(decimal_quads(bytes), InvalidDigit);
-+                        let n = (quads as u32) * 10_000 + (quads >> 32) as u32;
-+                        result = <$int_ty>::wrapping_mul(result, 100_000_000u32 as $int_ty)
-+                            .wrapping_add(n as $int_ty);
-+                        digits = rest;
++                    if let Some(first) = digits.first_chunk::<8>() {
++                        // Left-pad only the first group. The remaining digits fill whole words.
++                        let pad = digits.len().wrapping_neg() & 7;
++                        let bytes = u64::from_le_bytes(*first) ^ 0x3030_3030_3030_3030;
++                        digits = digits.split_at(8 - pad).1;
++                        let mut word = bytes << (8 * pad);
++                        loop {
++                            let n = unwrap_or_PIE!(decimal_word(word), InvalidDigit);
++                            result = <$int_ty>::wrapping_mul(result, 100_000_000u32 as $int_ty)
++                                .wrapping_add(n as $int_ty);
++                            let Some((chunk, rest)) = digits.split_first_chunk::<8>() else {
++                                return Ok(result);
++                            };
++                            word = u64::from_le_bytes(*chunk) ^ 0x3030_3030_3030_3030;
++                            digits = rest;
++                        }
 +                    }
-+                    if let Some((chunk, rest)) = digits.split_first_chunk::<4>() {
-+                        let bytes = u32::from_le_bytes(*chunk) ^ 0x3030_3030;
-+                        let n = unwrap_or_PIE!(decimal_quads(bytes as u64), InvalidDigit);
-+                        result = <$int_ty>::wrapping_mul(result, 10_000u32 as $int_ty)
-+                            .wrapping_add(n as $int_ty);
-+                        digits = rest;
++                    if let (Some(first), Some(last)) = (digits.first_chunk::<4>(), digits.last_chunk::<4>()) {
++                        // Shift the overlapping bytes out of the first half.
++                        let a = u32::from_le_bytes(*first) as u64;
++                        let b = u32::from_le_bytes(*last) as u64;
++                        let bytes = (a | (b << 32)) ^ 0x3030_3030_3030_3030;
++                        let pad = 8 - digits.len();
++                        let word = (bytes & !0xffff_ffff) | ((bytes << (8 * pad)) & 0xffff_ffff);
++                        let n = unwrap_or_PIE!(decimal_word(word), InvalidDigit);
++                        return Ok(n as $int_ty);
 +                    }
 +                }
 +                if decimal_fits || can_not_overflow::<$int_ty>(radix, is_signed_ty, digits) {
@@ -3977,10 +4110,10 @@ index af48c2eae8dd6dd058c93c845bd06eab9a2e4caa..209bf45f07d1737881cc5621f1b59545
      where
          Self::Searcher<'a>: ReverseSearcher<'a>,
 diff --git a/core/src/str/validations.rs b/core/src/str/validations.rs
-index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..acb242c4ebbaff3ce85e4beb43026bfa29691542 100644
+index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..37791cd5b24a6a283eb845f243256d8bdd92f09a 100644
 --- a/core/src/str/validations.rs
 +++ b/core/src/str/validations.rs
-@@ -119,28 +119,104 @@ const fn contains_nonascii(x: usize) -> bool {
+@@ -119,28 +119,135 @@ const fn contains_nonascii(x: usize) -> bool {
      (x & NONASCII_MASK) != 0
  }
  
@@ -4022,38 +4155,69 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..acb242c4ebbaff3ce85e4beb43026bfa
 +        SHORT, SHORT, SHORT, SHORT,
 +    ]);
 +
-+    /// Bits set where a byte of `block`, which follows `before`, breaks a rule.
++    // The high bit of next marks a required continuation two bytes later. Carry
++    // these bits between vectors so both lead lengths use one two-byte shift.
 +    #[inline(always)]
-+    fn wrong(before: Block, block: Block) -> Block {
++    fn wrong(before: Block, block: Block, pending: &mut Block) -> Block {
 +        let one: Block = simd_swizzle!(before, block, [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]);
-+        let two: Block = simd_swizzle!(before, block, [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
-+        let three: Block = simd_swizzle!(before, block, [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
++        let next = block.saturating_sub(Simd::splat(0xE0 - 0x80)) | one.saturating_sub(Simd::splat(0xF0 - 0x80));
++        let tail: Block = simd_swizzle!(*pending, next, [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
++        *pending = next;
 +        let pair = LEAD.swizzle_dyn(one >> Simd::splat(4))
 +            & LEAD_LOW.swizzle_dyn(one & Simd::splat(15))
 +            & NEXT.swizzle_dyn(block >> Simd::splat(4));
-+        let tail = two.saturating_sub(Simd::splat(0xE0 - 0x80)) | three.saturating_sub(Simd::splat(0xF0 - 0x80));
 +        pair ^ (tail & Simd::splat(0x80))
 +    }
 +
++    #[inline(always)]
++    fn lanes(block: &[u8; 64]) -> [Block; 4] {
++        let (parts, _) = block.as_chunks::<16>();
++        [parts[0], parts[1], parts[2], parts[3]].map(Block::from_array)
++    }
++
++    #[inline(always)]
++    fn check([a, b, c, d]: [Block; 4], before: &mut Block, pending: &mut Block) -> Block {
++        let bad = wrong(*before, a, pending) | wrong(a, b, pending) | wrong(b, c, pending) | wrong(c, d, pending);
++        *before = d;
++        bad
++    }
++
 +    let (blocks, _) = v.as_chunks::<64>();
++    let mut mixed_start = 0;
++    let mut pending = Block::splat(0);
 +    let mut before = Block::splat(0);
 +    let mut at = 0;
-+    for block in blocks {
-+        let (parts, _) = block.as_chunks::<16>();
-+        let [a, b, c, d] = [parts[0], parts[1], parts[2], parts[3]].map(Block::from_array);
-+        let bad = if (a | b | c | d).reduce_max() < 0x80 {
-+            // Only a character that the block before began and did not end is wrong here.
-+            const ENDED: Block = Simd::from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF]);
-+            before.saturating_sub(ENDED)
-+        } else {
-+            wrong(before, a) | wrong(a, b) | wrong(b, c) | wrong(c, d)
-+        };
++    while at < blocks.len() {
++        let [a, b, c, d] = lanes(&blocks[at]);
++        // A high bit in the last three lanes means the next byte must continue
++        // a character. Ignore the other lanes even if the byte was 0xff.
++        const LIMIT: Block = Simd::from_array([128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0x70, 0x60, 0x40]);
++        if (a | b | c | d | before.saturating_sub(LIMIT)).reduce_max() < 0x80 {
++            before = Block::splat(0);
++            at += 1;
++            mixed_start = at;
++            pending = Block::splat(0);
++            continue;
++        }
++
++        // After eight consecutive mixed blocks, check another 2 KiB in pairs before
++        // reducing the error bits. The caller resumes at the start of a bad group
++        // to find the first invalid character. Sparse text keeps the ASCII shortcut.
++        let mut end = at + 1;
++        let mut bad = check([a, b, c, d], &mut before, &mut pending);
++        if end - mixed_start >= 8 && let Some(group) = blocks[end..].first_chunk::<32>() {
++            for [x, y] in group.as_chunks::<2>().0 {
++                bad |= check(lanes(x), &mut before, &mut pending);
++                bad |= check(lanes(y), &mut before, &mut pending);
++            }
++            end += group.len();
++        }
 +        if bad.reduce_max() != 0 {
 +            break;
 +        }
-+        before = d;
-+        at += 64;
++        at = end;
 +    }
++    let at = at * 64;
 +    // The last character may go on behind the last block that was looked at.
 +    let tail = v[..at].iter().rev().take(3).take_while(|&&b| (b as i8) < -64).count();
 +    match v[..at - tail].last() {
@@ -4098,7 +4262,7 @@ index b54d6478e584d9f8ee6cd5108df9efe851d73e8a..acb242c4ebbaff3ce85e4beb43026bfa
  
      while index < len {
          let old_offset = index;
-@@ -216,32 +292,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
+@@ -216,32 +323,29 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
              }
              index += 1;
          } else {
@@ -4166,10 +4330,10 @@ index f25781ea8ce5aef2c332b19246c1b5c7e041b2c6..459e193a9aad2601f00d86a47acc8314
              const fn precondition_check($($name:$ty),*) {
                  if !$e {
 diff --git a/coretests/tests/fmt/float.rs b/coretests/tests/fmt/float.rs
-index 4f7357761744bc53e594b02e7a9a92a52da0ab72..bb375656673052adaf4d7b61b1f7a0cf1fdbc12c 100644
+index 4f7357761744bc53e594b02e7a9a92a52da0ab72..a3355e778d0f2c23efbb72b14e991d0855be3b98 100644
 --- a/coretests/tests/fmt/float.rs
 +++ b/coretests/tests/fmt/float.rs
-@@ -1,5 +1,20 @@
+@@ -1,5 +1,29 @@
  use core::fmt::{self, Write};
  
 +#[test]
@@ -4185,6 +4349,15 @@ index 4f7357761744bc53e594b02e7a9a92a52da0ab72..bb375656673052adaf4d7b61b1f7a0cf
 +    // decimal can differ from the exact value of the binary float.
 +    assert_eq!(100_000_008f32.to_string(), "100000010");
 +    assert_eq!(1_000_000_000_000_000_128f64.to_string(), "1000000000000000100");
++}
++
++#[test]
++fn shortest_fractional_digits() {
++    assert_eq!(f64::from_bits(1.0f64.to_bits() + 1).to_string(), "1.0000000000000002");
++    assert_eq!(format!("{:e}", f64::from_bits(1)), "5e-324");
++    assert_eq!(format!("{:e}", f64::MIN_POSITIVE), "2.2250738585072014e-308");
++    // The two closest shortest decimals are equally far from this value.
++    assert_eq!(1.00000762939453125f64.to_string(), "1.0000076293945313");
 +}
 +
  #[test]
@@ -4244,13 +4417,28 @@ index 052b16db52147aca532fd54389bcda8f182789b3..0e894dccc156bd952dae4a73030a7fc1
  fn test_format_int_limits() {
      assert_eq!(format!("{}", i8::MIN), "-128");
 diff --git a/coretests/tests/num/mod.rs b/coretests/tests/num/mod.rs
-index 46e5ee0213b04cae7052d39d583ac1bff0e5fcc9..fd3d471a6d618fbcb76e9d5f1c4cd291badbbbf2 100644
+index 46e5ee0213b04cae7052d39d583ac1bff0e5fcc9..c5fea063c6d6b7d3bd70f94f06e6b4f02d458192 100644
 --- a/coretests/tests/num/mod.rs
 +++ b/coretests/tests/num/mod.rs
-@@ -126,6 +126,33 @@ fn from_ascii_bytes_radix_panic() {
+@@ -126,6 +126,48 @@ fn from_ascii_bytes_radix_panic() {
      let _parsed = u64::from_str_radix("12345ABCD", radix);
  }
  
++#[test]
++fn unsigned_decimal_windows() {
++    // Distinct digits expose a repeated or dropped byte in overlapping loads.
++    let digits = "90123456789012345678901234567890123456";
++    let mut n = 0u128;
++    for (i, byte) in digits.bytes().enumerate() {
++        n = 10 * n + (byte - b'0') as u128;
++        let text = &digits[..=i];
++        test_parse::<u128>(text, Ok(n));
++        if n <= u64::MAX as u128 {
++            test_parse::<u64>(text, Ok(n as u64));
++        }
++    }
++}
++
 +#[test]
 +fn unsigned_decimal_groups() {
 +    use IntErrorKind::{Empty, InvalidDigit, PosOverflow};

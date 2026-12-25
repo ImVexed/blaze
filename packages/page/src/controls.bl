@@ -1,4 +1,65 @@
 //! Drag distances are CSS pixels. Keyboard steps are independent of screen density.
+/// Each list of choices in the document has an independent cursor.
+#[derive(Default)]
+type Choices(selected: [u32; 6])
+
+impl Choices {
+    /// Clicks and activation keys always advance. In a one-way cycle both
+    /// vertical arrows advance and horizontal arrows stay with the browser.
+    fn advance(mut self, index: usize, count: u32, key: Option<&str>, bidirectional: bool) -> Option<u32> {
+        if count < 2 { return None; }
+        let reverse = match key {
+            None | Some("Enter" | " " | "ArrowUp") => false,
+            Some("ArrowDown") => bidirectional,
+            Some("ArrowLeft") if bidirectional => true,
+            Some("ArrowRight") if bidirectional => false,
+            Some(_) => return None,
+        };
+        let value = self.selected.get_mut(index)?;
+        *value = if reverse {
+            if *value == 0 { count - 1 } else { *value - 1 }
+        } else if *value + 1 < count { *value + 1 } else { 0 };
+        Some(*value)
+    }
+}
+
+#[test]
+fn arrows_cycle_forward_unless_the_list_has_two_directions() {
+    let mut state = Choices::default();
+    for key in ["ArrowUp", "ArrowDown", "Enter", " "] {
+        assert_eq!(state.advance(0, 3, Some(key), false), Some(1));
+        assert_eq!(state.advance(0, 3, Some("ArrowLeft"), false), None);
+        assert_eq!(state.advance(0, 3, Some("ArrowRight"), false), None);
+        assert_eq!(state.advance(0, 3, None, false), Some(2));
+        assert_eq!(state.advance(0, 3, None, false), Some(0));
+    }
+    assert_eq!(state.advance(1, 4, Some("ArrowLeft"), true), Some(3));
+    assert_eq!(state.advance(1, 4, Some("ArrowUp"), true), Some(0));
+    assert_eq!(state.advance(1, 4, Some("ArrowRight"), true), Some(1));
+    assert_eq!(state.advance(1, 4, Some("Tab"), true), None);
+    assert_eq!(state.advance(1, 4, Some("ArrowDown"), true), Some(0));
+    assert_eq!(state.advance(1, 0, None, true), None);
+    assert_eq!(state.advance(6, 3, None, true), None);
+}
+
+#[test]
+fn each_list_of_choices_advances_and_wraps_independently() {
+    let mut state = Choices::default();
+    let mut count = 0;
+    for tag in super::html().split(" data-set=\"").skip(1) {
+        let labels = tag.split_once('"').unwrap().0;
+        let n = labels.split_ascii_whitespace().count() as u32;
+        assert!(n >= 2);
+        assert_eq!(state.advance(count, n, None, false), Some(1));
+        for i in 2..=n { assert_eq!(state.advance(count, n, None, false), Some(i % n)); }
+        count += 1;
+    }
+    assert_eq!(count, state.selected.len());
+    assert_eq!(state.advance(0, 4, None, false), Some(1));
+    assert_eq!(state.advance(2, 2, None, false), Some(1));
+    assert_eq!(state.advance(0, 4, None, false), Some(2));
+}
+
 type Slider(min: f64, max: f64, step: f64, dial: bool)
 
 impl Slider {

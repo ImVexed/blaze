@@ -8,6 +8,218 @@ const A = std.mem.Allocator;
 const Id = ssa.ValueId;
 const Op = ssa.Op;
 
+test "loop lanes give a whole local copy one home only for disjoint lives" {
+    const Case = enum { forward, reverse, overlap, short, beyond, different, held, escaped, aliased, bypass, cycle, live_out, other_work, offset, alignment, source_call, dest_call, identity };
+    for (std.enums.values(Case)) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "move", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const done = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const zero = try b.constU64(0);
+        const step = try b.constU64(8);
+        const end = try b.constU64(if (case == .short) 56 else if (case == .beyond) 72 else 64);
+        const x = try b.stackAlloc(64, 8);
+        const y = try b.stackAlloc(if (case == .different) 80 else 64, if (case == .alignment) 16 else 8);
+        const src = if (case == .reverse) y else x;
+        const dst = if (case == .reverse) x else if (case == .overlap) x else y;
+        const word = try b.reinterpret(src, .u64);
+        if (case == .source_call or case == .dest_call) _ = try b.call(1, .u64, &.{if (case == .source_call) src else dst});
+        for (0..8) |i| try b.store64(src, try b.constU64(i + 1), @intCast(8 * i));
+        if (case == .escaped) try b.store64(dst, word, 0);
+        if (case == .bypass) try b.store64(dst, n, 56);
+        try b.writeVar(0, entry, zero);
+        if (case == .bypass) try b.branch(n, head, done) else try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const v = try b.load64(try b.add(word, i), 0);
+        try b.store64(try b.add(dst, i), v, if (case == .offset) 8 else 0);
+        if (case == .other_work) try b.store64(src, n, 8);
+        const next = try b.add(i, step);
+        try b.writeVar(0, head, next);
+        try b.branch(try b.cmp(.cmp_ult, next, end), head, done);
+        b.switchToBlock(done);
+        if (case == .cycle) try b.branch(n, head, out) else try b.jump(out);
+        try b.sealBlock(head);
+        try b.sealBlock(done);
+        try b.sealBlock(out);
+        b.switchToBlock(out);
+        if (case == .held) try b.store64(src, n, 56);
+        if (case == .aliased) try b.store64(try b.add(word, step), n, 48);
+        try b.ret(switch (case) {
+            .live_out => v,
+            .identity => try b.reinterpret(dst, .u64),
+            else => try b.add(try b.load64(dst, 0), try b.load64(dst, 56)),
+        });
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, try b.finish());
+        if (case == .source_call or case == .dest_call) {
+            var save = try ssa.SsaBuilder.init(a, "keep", &.{.ptr}, .u64);
+            defer save.deinit();
+            save.switchToBlock(try save.createBlock());
+            try save.ret(try save.reinterpret(try save.param(0), .u64));
+            _ = try m.addFunction(a, try save.finish());
+        }
+        const f = &m.functions.items[0];
+        try ssa.validateModule(a, &m);
+        const should = case == .forward or case == .reverse;
+        if (should) try movedResult(a, &m);
+        _ = try loop_lanes.run(a, f, a);
+        try ssa.validateModule(a, &m);
+        if (should) try movedResult(a, &m);
+        try std.testing.expectEqual(if (should) @as(usize, 1) else 2, std.mem.countScalar(Op, f.insts.items(.op), .stack_alloc));
+    }
+}
+
+fn movedResult(a: A, m: *ssa.Module) !void {
+    var interp = ssa.Interp.init(a, m, .{});
+    const value = try interp.run(&m.functions.items[0], &.{.{ .word = 0 }});
+    try std.testing.expectEqual(9, try value.bits());
+}
+
+test "loop lanes move through a join only when the other arm cannot see the source" {
+    for ([_]bool{ false, true }) |shared| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        var read = try ssa.SsaBuilder.init(a, "read", &.{.ptr}, .u64);
+        defer read.deinit();
+        read.switchToBlock(try read.createBlock());
+        try read.ret(try read.load32(try read.param(0), 12));
+        const callee = try m.addFunction(a, try read.finish());
+        var b = try ssa.SsaBuilder.init(a, "pick", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const make = try b.createBlock();
+        const other = try b.createBlock();
+        const join = try b.createBlock();
+        const out = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const dest = try b.stackAlloc(16, 4);
+        const saved = try b.constU64(47);
+        const value = try b.constU64(81);
+        const src = if (shared) try b.stackAlloc(16, 4) else ssa.NONE;
+        if (shared) {
+            for (0..4) |i| try b.store32(dest, saved, @intCast(4 * i));
+            try b.store32(src, value, 12);
+        }
+        try b.branch(n, make, other);
+        b.switchToBlock(other);
+        if (!shared) for (0..4) |i| try b.store32(dest, saved, @intCast(4 * i));
+        try b.jump(join);
+        b.switchToBlock(make);
+        const local = if (shared) src else try b.stackAlloc(16, 4);
+        for (0..4) |i| try b.store32(local, value, @intCast(i * 4));
+        try transfer(&b, make, join, local, dest);
+        b.switchToBlock(join);
+        const last = try b.stackAlloc(16, 4);
+        try transfer(&b, join, out, dest, last);
+        b.switchToBlock(out);
+        try b.ret(try b.call(callee, .u64, &.{last}));
+        const id = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[id];
+        for ([_]bool{ false, true }) |optimized| {
+            if (optimized) try std.testing.expect(try loop_lanes.run(a, f, a));
+            try ssa.validateModule(a, &m);
+            for ([_]u64{ 47, 81 }, 0..) |want, arg| {
+                var interp = ssa.Interp.init(a, &m, .{});
+                const result = try interp.run(f, &.{.{ .word = arg }});
+                try std.testing.expectEqual(want, try result.bits());
+            }
+        }
+        try std.testing.expectEqual(if (shared) @as(usize, 2) else 1, std.mem.countScalar(Op, f.insts.items(.op), .stack_alloc));
+    }
+}
+
+fn transfer(b: *ssa.SsaBuilder, entry: ssa.BlockId, end: ssa.BlockId, src: Id, dest: Id) !void {
+    const head = try b.createBlock();
+    const step = try b.constU64(4);
+    const limit = try b.constU64(16);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const v = try b.load32(try b.add(src, i), 0);
+    try b.store32(try b.add(dest, i), v, 0);
+    const next = try b.add(i, step);
+    try b.writeVar(0, head, next);
+    try b.branch(try b.cmp(.cmp_ult, next, limit), head, end);
+    try b.sealBlock(head);
+}
+
+test "loop lanes pair independent double fields without reordering a horizontal sum" {
+    try pairedFields(false);
+    try pairedFields(true);
+}
+
+fn pairedFields(broadcast: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "steps", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const n = try b.param(3);
+    const one = try b.constU64(1);
+    const step = try b.reinterpret(try b.constU64(@bitCast(@as(f64, 0.125))), .f64);
+    try b.writeVar(0, entry, try b.constU64(0));
+    for (0..2) |k| try b.writeVar(@intCast(k + 1), entry, try b.reinterpret(try b.load64(p, @intCast(8 * k)), .f64));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const x = try b.readVar(1, head);
+    const y = try b.readVar(2, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+    try b.sealBlock(body);
+    b.switchToBlock(body);
+    for ([_]Id{ x, y }, 1..) |v, k| {
+        const shifted = try b.fsub(v, if (broadcast) x else step);
+        try b.writeVar(@intCast(k), body, try b.fadd(v, try b.fmul(shifted, shifted)));
+    }
+    try b.writeVar(0, body, try b.add(i, one));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try b.sealBlock(done);
+    b.switchToBlock(done);
+    try b.store64(p, try b.reinterpret(x, .u64), 0);
+    try b.store64(p, try b.reinterpret(y, .u64), 8);
+    try b.ret(try b.reinterpret(try b.fadd(x, y), .u64));
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[0];
+    const trials = [_]u64{ 0, 1, 3, 7 };
+    var expected: [trials.len]Outcome = undefined;
+    for (trials, &expected) |turns, *want| want.* = (try outcome(a, &m, .{ .n = turns, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+    try std.testing.expect(try loop_lanes.run(a, f, a));
+    try ssa.validateModule(a, &m);
+    try std.testing.expectEqual(1, std.mem.countScalar(Op, f.insts.items(.op), .fadd));
+    try std.testing.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .fmul));
+    const header = f.blocks.items[head];
+    var unpacked = false;
+    for (header.inst_start..header.inst_end) |index| {
+        const inst = f.insts.get(index);
+        if (inst.op == .v128 and inst.aux == ssa.VectorOp.vword0.encode()) unpacked = true;
+    }
+    try std.testing.expectEqual(broadcast, unpacked);
+    for (trials, &expected) |turns, want| {
+        const got = (try outcome(a, &m, .{ .n = turns, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+        try std.testing.expectEqualDeep(want, got);
+    }
+}
+
 /// All memory of a loop. Its two stretches start somewhere in the middle.
 pub const bytes = 1024;
 const longest = 90;
@@ -542,6 +754,68 @@ test "a masked byte cursor needs consecutive steps and a single counter bound" {
 test "carry a scaled counter through a loop with wrapping stores" {
     try scatter(false, 0);
     try scatter(true, std.math.maxInt(u64) - 1);
+}
+
+test "a loop carries a calculation that the previous turn already did" {
+    const a = std.testing.allocator;
+    for (std.enums.values(enum { single, separate, different, skipped })) |case| {
+        var b = try ssa.SsaBuilder.init(a, "rolling", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        try b.declareVar(0, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const work = if (case == .single) head else try b.createBlock();
+        const latch = if (case == .single) head else try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const data = try b.param(0);
+        const n = try b.param(3);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const factor = try b.constU64(0x4000000000000003);
+        const bias = try b.constU64(29);
+        try b.writeVar(0, entry, zero);
+        try b.branch(try b.cmp(.cmp_eq, n, zero), done, head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const next = try b.add(i, one);
+        if (work != head) {
+            if (case == .skipped) try b.branch(try b.cmp(.cmp_eq, i, one), latch, work) else try b.jump(work);
+            try b.sealBlock(work);
+            b.switchToBlock(work);
+        }
+        const x = try b.bitXor(try b.mul(try b.add(i, bias), factor), bias);
+        const y = try b.bitXor(try b.mul(try b.add(next, if (case == .different) factor else bias), factor), bias);
+        try b.store64(data, x, 0);
+        try b.store64(data, y, 8);
+        if (work != latch) {
+            try b.jump(latch);
+            try b.sealBlock(latch);
+            b.switchToBlock(latch);
+        }
+        try b.writeVar(0, latch, next);
+        try b.branch(try b.cmp(.cmp_ne, next, n), head, done);
+        try b.sealBlock(head);
+        try b.sealBlock(done);
+        b.switchToBlock(done);
+        try b.ret(try b.readVar(0, done));
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        _ = try m.addFunction(a, try b.finish());
+        const trials = [_]u64{ 0, 1, 2, 7, 61 };
+        var expected: [trials.len]Outcome = undefined;
+        for (trials, &expected) |count, *want| want.* = (try outcome(a, &m, .{ .n = count, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+        const f = &m.functions.items[0];
+        const carry = case == .single or case == .separate;
+        try std.testing.expectEqual(carry, try loop_lanes.run(a, f, a));
+        try ssa.validateModule(a, &m);
+        const store = std.mem.findScalar(Op, f.insts.items(.op), .store64).?;
+        try std.testing.expectEqual(if (carry) Op.phi else Op.bit_xor, f.insts.items(.op)[f.insts.items(.rhs)[store]]);
+        for (trials, &expected) |count, *want| {
+            const got = (try outcome(a, &m, .{ .n = count, .x = 0, .p = 0, .q = 0, .fill = 2 })).?;
+            try std.testing.expectEqualDeep(want.*, got);
+        }
+    }
 }
 
 fn scatter(test_first: bool, start: u64) !void {

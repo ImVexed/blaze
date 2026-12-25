@@ -1,7 +1,14 @@
-//! Scalar motion in a fixed time step. Use one axis for height, a wheel's
-//! angle or a camera rail. Times are in seconds and mass is normalized to one.
+//! Motion, balance on a moving support, and loads on fabric, lines and blades.
+//! Times are in seconds. Motion takes forces divided by mass.
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod balance;
+pub mod blade;
+mod panel;
+pub mod platform;
+pub mod tether;
+pub use panel::{Airflow,Panel};
 
 /// Position and velocity along one axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
