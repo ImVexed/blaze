@@ -70,13 +70,53 @@ pub const Loc = struct {
 pub const CallPatch = struct {
     word_idx: u32,
     callee: FnId,
-    /// Machine input has no SSA site and never enters the native store.
-    site: ssa.ValueId = ssa.NONE,
+    /// Of `callee` in `Callees`. Only the native store sets it.
+    place: u32 = ssa.NONE,
 
-    pub fn rebind(p: *CallPatch, f: *const Function) bool {
-        if (p.site >= f.insts.len or f.insts.items(.op)[p.site] != .call) return false;
-        p.callee = f.insts.items(.aux)[p.site];
+    pub fn settle(p: *CallPatch, callees: Callees) void {
+        p.place = callees.place(p.callee).?;
+    }
+
+    pub fn rebind(p: *CallPatch, callees: Callees) bool {
+        if (p.place >= callees.list.items.len) return false;
+        p.callee = callees.list.items[p.place];
         return true;
+    }
+};
+
+/// The functions that one calls directly, each once, in the order of their first calls. Stored code names a callee by its
+/// place here. An instruction would not do: a backend numbers those anew, and can join or repeat calls.
+pub const Callees = struct {
+    list: std.ArrayList(FnId) = .empty,
+    /// Where the list is too long to search.
+    places: std.AutoHashMapUnmanaged(FnId, u32) = .empty,
+
+    const searched = 16;
+
+    pub fn deinit(c: *Callees, a: Allocator) void {
+        c.list.deinit(a);
+        c.places.deinit(a);
+    }
+
+    pub fn of(a: Allocator, f: *const Function) Allocator.Error!Callees {
+        var out: Callees = .{};
+        errdefer out.deinit(a);
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) try out.add(a, id);
+        return out;
+    }
+
+    fn add(c: *Callees, a: Allocator, id: FnId) !void {
+        if (c.place(id) != null) return;
+        const n: u32 = @intCast(c.list.items.len);
+        try c.list.append(a, id);
+        if (n < searched) return;
+        if (n == searched) for (c.list.items[0..n], 0..) |old, i| try c.places.put(a, old, @intCast(i));
+        try c.places.put(a, id, n);
+    }
+
+    pub fn place(c: *const Callees, id: FnId) ?u32 {
+        if (c.list.items.len > searched) return c.places.get(id);
+        return if (std.mem.findScalar(FnId, c.list.items, id)) |i| @intCast(i) else null;
     }
 };
 

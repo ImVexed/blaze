@@ -53,11 +53,15 @@ const FnCompiled = struct {
         frame: u32,
         mask: u32,
 
-        pub fn rebind(x: Saved, f: *const ssa.Function) bool {
-            for (x.calls) |*p| if (!p.rebind(f)) return false;
+        pub fn rebind(x: Saved, callees: types.Callees) bool {
+            for (x.calls) |*p| if (!p.rebind(callees)) return false;
             return true;
         }
     };
+
+    pub fn place(r: *FnCompiled, callees: types.Callees) void {
+        for (r.calls.items) |*p| p.settle(callees);
+    }
 
     pub fn save(r: *const FnCompiled, size: u32) Saved {
         return .{
@@ -159,6 +163,10 @@ const CompileBatch = struct {
             return;
         };
         if (f.machine != null) return;
+        if (batch.store) |store| store.place(arena, idx, f, result) catch |err| {
+            result.frame = err;
+            return;
+        };
         if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = error.NoUnwindTables;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }

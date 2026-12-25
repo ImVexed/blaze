@@ -205,6 +205,7 @@ pub const LocTag = common.LocTag;
 pub const Loc = common.Loc;
 
 pub const CallPatch = common.CallPatch;
+pub const Callees = common.Callees;
 
 pub const Landing = common.Landing;
 

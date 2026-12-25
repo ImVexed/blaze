@@ -92,13 +92,17 @@ pub const FunctionCode = struct {
         frame: u32,
         unwinding: ?saved.Frame,
 
-        pub fn rebind(x: Saved, f: *const ssa.Function) bool {
+        pub fn rebind(x: Saved, callees: common.Callees) bool {
             for (x.refs) |*ref| {
-                if (ref.* == .call and !ref.call.rebind(f)) return false;
+                if (ref.* == .call and !ref.call.rebind(callees)) return false;
             }
             return true;
         }
     };
+
+    pub fn place(r: *FunctionCode, callees: common.Callees) void {
+        for (r.refs.items) |*ref| if (ref.* == .call) ref.call.settle(callees);
+    }
 
     pub fn save(r: *const FunctionCode, size: u32) Saved {
         return .{ .bytes = r.bytes.items, .refs = r.refs.items, .landings = r.landings.items, .frame = size, .unwinding = saved.Frame.of(&r.unwinding) };
@@ -138,6 +142,10 @@ const Batch = struct {
             if (found) return;
         }
         result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result, @import("../../ir/explain.zig").Trace.get(self.module, i));
+        if (self.store) |store| store.place(a, i, &self.module.functions.items[i], result) catch |err| {
+            result.frame = err;
+            return;
+        };
         // Windows raises structured exceptions, for which nothing writes tables yet.
         if (result.landings.items.len != 0 and (self.module.personality == null or self.mode != .native)) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
     }

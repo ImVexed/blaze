@@ -81,14 +81,17 @@ pub const Store = struct {
     paths: [2]S,
     rows: std.AutoHashMapUnmanaged(Key, Row) = .empty,
     keys: []?Key,
+    /// By function, whether a row was there and could be read.
+    found: []bool,
     hits: usize = 0,
 
     pub fn openPack(a: A, io: Io, home: S, options: Options, target: []const u8, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
         const domain = namespace(options, target, cpu, m.personality != null, round);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
         const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, slot, @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
-        var s: Store = .{ .a = a, .io = io, .options = options, .domain = domain, .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
+        var s: Store = .{ .a = a, .io = io, .options = options, .domain = domain, .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len), .found = try a.alloc(bool, m.functions.items.len) };
         @memset(s.keys, null);
+        @memset(s.found, false);
         for (s.paths, 0..) |file, i| {
             if (builtin.is_test) if (options.files) |files| {
                 try s.read(try a.dupe(u8, files.contents.get(file) orelse continue), i == 0);
@@ -123,15 +126,25 @@ pub const Store = struct {
     pub fn lookup(s: *Store, i: usize, key: Key) ?squeeze.Reader {
         s.keys[i] = key;
         const old = s.rows.get(key) orelse return null;
+        s.found[i] = true;
         return .{ .by = {}, .bytes = old.bytes };
+    }
+
+    /// The row that `lookup` gave for `i` says nothing, so `publish` writes it again.
+    pub fn refuse(s: *Store, i: usize) void {
+        s.found[i] = false;
+    }
+
+    fn row(s: *const Store, i: usize) ?Row {
+        return if (s.found[i]) s.rows.get(s.keys[i].?) else null;
     }
 
     pub fn publish(s: *Store, results: anytype, comptime encode: anytype) A.Error!void {
         var outside: usize = 0;
         var made: usize = 0;
-        for (s.keys) |maybe| {
-            const key = maybe orelse continue;
-            if (s.rows.get(key)) |old| {
+        for (s.keys, 0..) |maybe, i| {
+            if (maybe == null) continue;
+            if (s.row(i)) |old| {
                 s.hits += 1;
                 if (old.base) continue;
             } else made += 1;
@@ -143,16 +156,16 @@ pub const Store = struct {
         var seen: std.AutoHashMapUnmanaged(Key, void) = .empty;
         var misses: usize = 0;
         var payload_bytes: usize = 0;
-        for (s.keys, results) |maybe, *result| {
+        for (s.keys, results, 0..) |maybe, *result, i| {
             const key = maybe orelse continue;
-            const old = s.rows.get(key);
+            const old = s.row(i);
             if (!replace and old != null and old.?.base) continue;
             if ((try seen.getOrPut(s.a, key)).found_existing) continue;
             try w.bytes.appendSlice(s.a, &key);
             const pos = w.bytes.items.len;
             try w.bytes.appendNTimes(s.a, 0, 4);
-            if (old) |row| {
-                try w.bytes.appendSlice(s.a, row.bytes);
+            if (old) |x| {
+                try w.bytes.appendSlice(s.a, x.bytes);
             } else {
                 if (!try encode(&w, result)) return;
                 misses += 1;
@@ -261,7 +274,8 @@ test "native pack keeps the code of a program whatever its size" {
     const results = [_]u8{ 1, 2 };
     for ([_]usize{ 0, results.len }) |hits| {
         var keys: [results.len]?Key = @splat(null);
-        var s: Store = .{ .a = a, .io = t.io, .options = .{ .name = "large" }, .domain = @splat(8), .paths = .{ path, "" }, .keys = &keys };
+        var found: [results.len]bool = @splat(false);
+        var s: Store = .{ .a = a, .io = t.io, .options = .{ .name = "large" }, .domain = @splat(8), .paths = .{ path, "" }, .keys = &keys, .found = &found };
         if (try publication.read(t.io, Io.Dir.cwd(), path, a, .@"1")) |bytes| try s.read(bytes, true);
         for (results, 0..) |x, i| if (s.lookup(i, @splat(x))) |r| try t.expectEqual(x, r.bytes[r.bytes.len - 1]);
         try s.publish(&results, large);
@@ -275,7 +289,7 @@ test "native pack exchange loses repeats and reorders replies" {
     defer arena.deinit();
     const a = arena.allocator();
     const domain = @as(Key, @splat(8));
-    var peer: Store = .{ .a = a, .io = t.io, .options = .{ .name = "peer" }, .domain = domain, .paths = .{ "", "" }, .keys = &.{} };
+    var peer: Store = .{ .a = a, .io = t.io, .options = .{ .name = "peer" }, .domain = domain, .paths = .{ "", "" }, .keys = &.{}, .found = &.{} };
     var batch: Batch = .{ .domain = domain };
     const values = [_]S{ "first", "second", "third" };
     for (values, 0..) |bytes, i| {
@@ -297,7 +311,8 @@ test "native pack exchange loses repeats and reorders replies" {
     try t.expect(batch.acceptVerified(retry[0]));
     try t.expectEqual(0, batch.ask(&keys).keys.len);
     var local_keys: [values.len]?Key = @splat(null);
-    var local: Store = .{ .a = a, .io = t.io, .options = .{ .name = "local" }, .domain = domain, .paths = .{ "", "" }, .keys = &local_keys };
+    var local_found: [values.len]bool = @splat(false);
+    var local: Store = .{ .a = a, .io = t.io, .options = .{ .name = "local" }, .domain = domain, .paths = .{ "", "" }, .keys = &local_keys, .found = &local_found };
     try batch.install(&local);
     for (values, 0..) |expected, i| {
         const got = local.lookup(i, @splat(@intCast(i))) orelse return error.TestUnexpectedResult;
