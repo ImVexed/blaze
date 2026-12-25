@@ -7,7 +7,9 @@ const ssa = @import("../ssa/mod.zig");
 const inliner = @import("inliner.zig");
 const pipeline = @import("pipeline.zig");
 const landing = @import("landing.zig");
+const transfers = @import("transfers.zig");
 const Trace = @import("../explain.zig").Trace;
+const runs = @import("../passes.zig").runs;
 const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Team = @import("../../fast/team.zig").Team;
 const Graph = @import("call_graph.zig").Graph;
@@ -104,6 +106,8 @@ const Work = struct {
         const trace = Trace.at(w.module.traces, i);
         f.* = try f.clone(own);
         if (f.insts.len <= 8192) try w.takeIn(i, own, scratch.allocator());
+        // Of the length that it knows now, which the call of the library reads each time.
+        if (runs(.transfers)) _ = try transfers.run(own, w.module, i);
         _ = try pipeline.optimize(.release, own, f, scratch, &.{}, .{ .vectors = w.vectors }, trace);
         f.* = try f.clone(w.output.allocator());
         if (w.circles.of_[i] == none) return;
@@ -123,8 +127,8 @@ const Work = struct {
         const module = w.module;
         const all = module.functions.items;
         const f = &all[id];
-        if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) == null) return;
         _ = try inliner.dropPads(own, scratch, module, id, &w.silent);
+        if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) == null) return;
         const targets = f.insts.items(.aux);
         var sites: std.AutoHashMapUnmanaged(u32, u16) = .empty;
         var edges: ssa.remap.Edges = .{ .ops = f.insts.items(.op) };
@@ -298,3 +302,33 @@ pub const Circles = struct {
         return .{ .of_ = circle, .order = order, .ends = ends };
     }
 };
+
+test "a copy whose length a caller knows is no call of the library" {
+    const t = std.testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    const memcpy = try m.internExternSym(a, "memcpy");
+    var b = try ssa.SsaBuilder.init(a, "copy", &.{ .ptr, .ptr, .u64 }, .void);
+    b.switchToBlock(try b.createBlock());
+    _ = try b.callIndirect(
+        try b.externAddr(memcpy),
+        .ptr,
+        &.{ try b.param(0), try b.param(1), try b.param(2) },
+    );
+    try b.ret(null);
+    const copy = try m.addFunction(a, try b.finish());
+    b = try ssa.SsaBuilder.init(a, "caller", &.{ .ptr, .ptr }, .void);
+    b.switchToBlock(try b.createBlock());
+    _ = try b.call(copy, .void, &.{ try b.param(0), try b.param(1), try b.constU64(16) });
+    try b.ret(null);
+    const caller = try m.addFunction(a, try b.finish());
+    try run(a, .{}, &m, true);
+    try ssa.validateModule(a, &m);
+    for ([_]u32{ copy, caller }, [_]usize{ 1, 0 }) |id, calls| {
+        const ops = m.functions.items[id].insts.items(.op);
+        try t.expectEqual(calls, std.mem.countScalar(ssa.Op, ops, .call_indirect));
+        try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .call));
+    }
+}
