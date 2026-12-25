@@ -369,6 +369,8 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: 
         .size => try opt.inlineSingle(a, input),
     };
     if (goal == .build) {
+        // Each function by itself, so that an edit still makes only that one again.
+        try opt.compactModule(a, &view, null);
         try opt.reach(a, &view, .all);
         return view;
     }
@@ -424,7 +426,7 @@ test "rust.mono optimization goals keep the stored program intact" {
             try t.expectEqual(42, funcs[1].constValueAt(ret));
         } else {
             try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
-            try t.expectEqual(goal == .size, funcs[0].insts.len < m.functions.items[0].insts.len);
+            try t.expect(funcs[0].insts.len < m.functions.items[0].insts.len);
         }
         try t.expect(mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
         try t.expect(mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
