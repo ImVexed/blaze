@@ -283,8 +283,8 @@ pub const Files = struct {
     }
 };
 
-/// Crates whose dependencies are built, and files those crates will ask for. A thread takes a crate
-/// first: only crates make other crates possible.
+/// Crates whose dependencies are built, work that a crate shares out, and files those crates will ask for. A thread
+/// takes a crate first: only crates make other crates possible.
 pub const Queue = struct {
     a: A,
     mutex: Io.Mutex = .init,
@@ -293,10 +293,66 @@ pub const Queue = struct {
     crate_at: usize = 0,
     files: ArrayList(*File) = .empty,
     file_at: usize = 0,
+    /// What `each` waits for.
+    shared: ArrayList(*Shared) = .empty,
+    left_alone: Io.Condition = .init,
     /// Crates not built yet. Zero lets every thread go.
     left: usize,
 
     pub const Job = union(enum) { crate: u32, file: *File };
+
+    const Shared = struct {
+        count: usize,
+        context: *anyopaque,
+        one: *const fn (*anyopaque, usize) void,
+        at: std.atomic.Value(usize) = .init(0),
+        /// The threads that help. The lock of the queue guards it.
+        helpers: usize = 0,
+
+        fn work(x: *Shared) void {
+            while (true) {
+                const i = x.at.fetchAdd(1, .monotonic);
+                if (i >= x.count) return;
+                x.one(x.context, i);
+            }
+        }
+    };
+
+    /// Calls `one(context, i)` for each `i` below `count`. Threads that would wait for a crate or a file help.
+    pub fn each(q: *Queue, count: usize, context: anytype, comptime one: fn (@TypeOf(context), usize) void) void {
+        var x: Shared = .{ .count = count, .context = @constCast(context), .one = struct {
+            fn call(of: *anyopaque, i: usize) void {
+                one(@ptrCast(@alignCast(of)), i);
+            }
+        }.call };
+        const helped = blk: {
+            if (count < 2) break :blk false;
+            q.mutex.lockUncancelable(parking);
+            defer q.mutex.unlock(parking);
+            q.shared.append(q.a, &x) catch break :blk false;
+            q.wake.broadcast(parking);
+            break :blk true;
+        };
+        x.work();
+        if (!helped) return;
+        q.mutex.lockUncancelable(parking);
+        defer q.mutex.unlock(parking);
+        _ = q.shared.swapRemove(std.mem.findScalar(*Shared, q.shared.items, &x).?);
+        while (x.helpers != 0) q.left_alone.waitUncancelable(parking, &q.mutex);
+    }
+
+    fn help(q: *Queue) bool {
+        const x = for (q.shared.items) |x| {
+            if (x.at.load(.monotonic) < x.count) break x;
+        } else return false;
+        x.helpers += 1;
+        q.mutex.unlock(parking);
+        x.work();
+        q.mutex.lockUncancelable(parking);
+        x.helpers -= 1;
+        if (x.helpers == 0) q.left_alone.broadcast(parking);
+        return true;
+    }
 
     pub fn next(q: *Queue) ?Job {
         q.mutex.lockUncancelable(parking);
@@ -306,6 +362,7 @@ pub const Queue = struct {
                 defer q.crate_at += 1;
                 return .{ .crate = q.crates.items[q.crate_at] };
             }
+            if (q.help()) continue;
             if (q.file_at < q.files.items.len) {
                 defer q.file_at += 1;
                 return .{ .file = q.files.items[q.file_at] };
@@ -327,6 +384,38 @@ pub const Queue = struct {
         } else q.left = 0;
     }
 };
+
+test "rust.names threads that wait for a crate help one that shares out its work" {
+    const t = std.testing;
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var q: Queue = .{ .a = arena.allocator(), .left = 1 };
+    const Work = struct {
+        times: [64]std.atomic.Value(u32) = @splat(.init(0)),
+        helped: Io.Event = .unset,
+        own: std.Thread.Id,
+
+        fn one(w: *@This(), i: usize) void {
+            // The thread that shares it out goes on only when another one was here.
+            if (std.Thread.getCurrentId() != w.own) w.helped.set(parking) else w.helped.waitUncancelable(parking);
+            _ = w.times[i].fetchAdd(1, .monotonic);
+        }
+
+        fn wait(of: *Queue) void {
+            std.debug.assert(of.next() == null);
+        }
+    };
+    var threads: [3]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try .spawn(.{}, Work.wait, .{&q});
+    for (0..20) |_| {
+        var w: Work = .{ .own = std.Thread.getCurrentId() };
+        q.each(w.times.len, &w, Work.one);
+        for (&w.times) |*n| try t.expectEqual(1, n.load(.monotonic));
+    }
+    try q.finish(&.{});
+    for (threads) |thread| thread.join();
+}
 
 test "rust.names a file without a tree says at which token it broke" {
     const t = std.testing;

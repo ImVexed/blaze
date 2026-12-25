@@ -30,6 +30,7 @@ const Crate = @import("../names/crate.zig").Crate;
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const Text = @import("../names/text.zig").Text;
+const Scratch = @import("../scratch.zig").Scratch;
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Transcript = @import("records.zig").Transcript;
 const Location = host.server.Location;
@@ -256,6 +257,7 @@ const Caller = struct {
             .answers = answers,
             .env = try self.environment(a),
         };
+        defer for (r.rooms.items) |rooms| for (rooms) |*room| room.deinit();
         for (calls, 0..) |*call, i| {
             const work = r.prepare(call, i) catch |err| {
                 try r.failed(i, err, self.why);
@@ -325,6 +327,10 @@ const Work = struct {
     why: S = "",
     /// Its key while the macro crate remembers nothing.
     alone: Digest = undefined,
+    /// An earlier run asked for its positions.
+    asked: bool = false,
+    /// What is stored for it under the key `alone`.
+    ahead: ?Ahead = null,
 
     /// Its key after the calls in `chain`.
     fn key(w: *const Work, chain: ?Digest) Digest {
@@ -339,6 +345,18 @@ const Work = struct {
         };
     }
 };
+
+/// What is read before the turn of a call.
+const Ahead = struct {
+    one: batch.Reading.One,
+    /// Of `Run.answered`.
+    given: ?Digest,
+    /// Null if it has none, or if they are not in order. Then its turn finds out why.
+    tokens: ?Tokens,
+};
+
+/// In place of the number of a call that needs nothing more.
+const settled = std.math.maxInt(usize);
 
 const def_site: b.Span = @fromBackingInt(1);
 const call_site: b.Span = @fromBackingInt(2);
@@ -355,6 +373,8 @@ const Run = struct {
     env: []const Env,
     pending: ArrayList(Work) = .empty,
     grants: [2]?Grant = @splat(null),
+    /// What `each` made lies here until all calls have their answers.
+    rooms: ArrayList([]heap.ArenaAllocator) = .empty,
 
     fn failed(r: *Run, call: usize, err: anyerror, detail: S) !void {
         if (err == error.OutOfMemory or err == error.Canceled) return err;
@@ -489,15 +509,15 @@ const Run = struct {
         return cache.finish(&h);
     }
 
-    /// The macro crate is not in it, but in the key of what is compiled.
-    fn answered(r: *Run, w: *const Work, bytes: S) !void {
-        const given = r.caller.macros.given orelse return;
-        if (!given.collect_keys) return;
+    /// What `Macros.given` gets for an answer. The macro crate is not in it, but in the key of what is compiled.
+    fn answered(r: *Run, w: *const Work, bytes: S) !?Digest {
+        const given = r.caller.macros.given orelse return null;
+        if (!given.collect_keys) return null;
         var h = Hash.init(.{});
         cache.add(&h, dense.one(&@as(u64, r.caller.index)));
         cache.add(&h, &try r.identify(w, null));
         cache.add(&h, bytes);
-        try given.add(cache.finish(&h));
+        return cache.finish(&h);
     }
 
     /// Settles all that is pending. A call that needs more joins the next round.
@@ -505,13 +525,18 @@ const Run = struct {
         const now = r.pending.items;
         r.pending = .empty;
         var works: ArrayList(Work) = .empty;
-        for (now) |*w| {
-            r.identified(w) catch |err| {
-                try r.failed(w.call, err, w.why);
-                continue;
-            };
-            try works.append(r.a, w.*);
+        for (now) |w| {
+            // From here on every thread only reads it.
+            if (r.grant(w.wide)) |_| {
+                try works.append(r.a, w);
+            } else |err| try r.failed(w.call, err, w.why);
         }
+        try r.each(&works, identified);
+        for (works.items) |*w| if (w.asked) r.locate(w) catch |err| {
+            try r.failed(w.call, err, w.why);
+            w.call = settled;
+        };
+        try r.each(&works, placed);
         mem.sort(Work, works.items, {}, Work.before);
         var first: usize = 0;
         while (first < works.items.len) {
@@ -524,17 +549,83 @@ const Run = struct {
         }
     }
 
-    /// Sets its key. A call that asked for its positions in an earlier run gets them at once.
-    fn identified(r: *Run, w: *Work) !void {
-        w.alone = try r.identify(w, r.caller.macros.tools);
-        if (w.places.len == 0 and
-            try Transcript.load(r.a, r.caller.macros.records, r.caller.macros.io, asks(w)) != null)
-        {
-            try r.placed(w);
+    /// Calls `one` for all of `works`, also on the threads that have nothing else to do, and drops those that fail.
+    /// What `one` makes with its allocator stays until all calls have their answers.
+    fn each(r: *Run, works: *ArrayList(Work), comptime one: fn (*Run, A, *Scratch, *Work) anyerror!void) !void {
+        const few = 16;
+        const Part = struct {
+            r: *Run,
+            works: []Work,
+            failures: []?anyerror,
+            rooms: []heap.ArenaAllocator,
+
+            fn run(x: *const @This(), n: usize) void {
+                var scratch: Scratch = .init(heap.smp_allocator);
+                defer scratch.deinit();
+                const end = @min((n + 1) * few, x.works.len);
+                for (x.works[n * few .. end], x.failures[n * few .. end]) |*w, *failure| {
+                    if (w.call != settled) one(x.r, x.rooms[n].allocator(), &scratch, w) catch |err| {
+                        failure.* = err;
+                    };
+                }
+            }
+        };
+        const x: Part = .{
+            .r = r,
+            .works = works.items,
+            .failures = try r.a.alloc(?anyerror, works.items.len),
+            .rooms = try r.a.alloc(heap.ArenaAllocator, std.math.divCeil(usize, works.items.len, few) catch unreachable),
+        };
+        @memset(x.failures, null);
+        @memset(x.rooms, .init(heap.smp_allocator));
+        try r.rooms.append(r.a, x.rooms);
+        if (r.c.unkeyed.queue) |q| {
+            q.each(x.rooms.len, &x, Part.run);
+        } else for (0..x.rooms.len) |n| x.run(n);
+        var n: usize = 0;
+        for (works.items, x.failures) |w, failure| {
+            if (failure) |err| {
+                try r.failed(w.call, err, w.why);
+            } else if (w.call != settled) {
+                works.items[n] = w;
+                n += 1;
+            }
         }
+        works.items.len = n;
     }
 
-    fn placed(r: *Run, w: *Work) !void {
+    /// Sets its key, and whether it asked for its positions in an earlier run. Then it gets them at once.
+    fn identified(r: *Run, a: A, scratch: *Scratch, w: *Work) !void {
+        w.alone = try r.identify(w, r.caller.macros.tools);
+        w.asked = w.places.len == 0 and
+            try Transcript.load(a, r.caller.macros.records, r.caller.macros.io, asks(w)) != null;
+        if (!w.asked) w.ahead = r.look(a, scratch, w) catch null;
+    }
+
+    fn placed(r: *Run, a: A, scratch: *Scratch, w: *Work) !void {
+        if (!w.asked) return;
+        w.asked = false;
+        w.alone = try r.identify(w, r.caller.macros.tools);
+        w.ahead = r.look(a, scratch, w) catch null;
+    }
+
+    /// What is stored for `w` if the macro crate remembers nothing. When it fails, or there is nothing, the turn of `w`
+    /// finds that out again.
+    fn look(r: *Run, a: A, scratch: *Scratch, w: *const Work) !?Ahead {
+        const one = try r.load(a, w, w.alone) orelse return null;
+        return .{
+            .one = one,
+            .given = try r.answered(w, one.bytes),
+            .tokens = switch (one.answer) {
+                .expanded => |e| r.tokens(a, scratch, w, e) catch null,
+                else => null,
+            },
+        };
+    }
+
+    /// Gives it its positions and its new key.
+    fn place(r: *Run, w: *Work) !void {
+        w.ahead = null;
         try r.locate(w);
         w.alone = try r.identify(w, r.caller.macros.tools);
     }
@@ -570,14 +661,16 @@ const Run = struct {
         // Set once answers were lost because a call before them changed something. Then each run has all that is left.
         var lost = false;
         for (works, ran, 0..) |*w, *known, i| {
+            if (memory.chain != null) w.ahead = null;
             const answer: ?batch.Reading.One = while (true) {
+                if (w.ahead) |x| break x.one;
                 const key = w.key(memory.chain);
                 if (known.*) |x| {
                     if (!std.meta.eql(x.after, memory.chain)) {
                         lost = true;
                     } else if (x.asked()) {
                         known.* = null;
-                        r.placed(w) catch |err| {
+                        r.place(w) catch |err| {
                             try r.failed(w.call, err, "");
                             break null;
                         };
@@ -586,7 +679,7 @@ const Run = struct {
                                 if (y.asked()) {
                                     its.* = null;
                                     // Its own turn reports what is wrong with it.
-                                    r.placed(other) catch |err| if (err == error.OutOfMemory) return err;
+                                    r.place(other) catch |err| if (err == error.OutOfMemory) return err;
                                 }
                             }
                         }
@@ -606,12 +699,12 @@ const Run = struct {
                         },
                     }
                 }
-                if (try r.load(w, key)) |x| break x;
+                if (try r.load(r.a, w, key)) |x| break x;
                 try r.runMissing(works[i..], ran[i..], memory, lost);
             };
             const one = answer orelse continue;
             if (one.told) for (w.texts) |x| x.asked();
-            try r.answered(w, one.bytes);
+            if (if (w.ahead) |x| x.given else try r.answered(w, one.bytes)) |x| try m.given.?.add(x);
             // One that is asked again was never here for the macro.
             if (!try r.settle(w, one.answer) or !one.changed) continue;
             try memory.earlier.append(r.c.a, try kept(r.c.a, request(w)));
@@ -623,10 +716,10 @@ const Run = struct {
         }
     }
 
-    fn load(r: *Run, w: *const Work, key: Digest) !?batch.Reading.One {
-        const record = try Transcript.load(r.a, r.caller.macros.records, r.caller.macros.io, key) orelse return null;
+    fn load(r: *Run, a: A, w: *const Work, key: Digest) !?batch.Reading.One {
+        const record = try Transcript.load(a, r.caller.macros.records, r.caller.macros.io, key) orelse return null;
         var reading: batch.Reading = .{ .bytes = .{ .rest = record.stdout } };
-        const one = try reading.next(r.a, request(w));
+        const one = try reading.next(a, request(w));
         try reading.end();
         return one;
     }
@@ -640,7 +733,8 @@ const Run = struct {
             if (i != 0) {
                 if (w.wide != works[0].wide or together.items.len == most_calls) break;
                 if (!all) if (ran[i]) |x| if (std.meta.eql(x.after, memory.chain)) continue;
-                if (try r.load(w, w.key(memory.chain)) != null) continue;
+                if (memory.chain == null and w.ahead != null) continue;
+                if (try r.load(r.a, w, w.key(memory.chain)) != null) continue;
                 if (bytes + w.input.len > most_input) break;
             }
             bytes += w.input.len;
@@ -797,10 +891,14 @@ const Run = struct {
                     out.* = .{ .reported = try c.a.dupe(u8, text) };
                     return true;
                 }
-                out.* = .{ .tokens = r.tokens(w, e) catch |err| {
-                    try r.failed(w.call, err, "");
-                    return true;
-                } };
+                // `Crate.source` copies them again, so they go with the crate's tables.
+                out.* = .{ .tokens = if (if (w.ahead) |x| x.tokens else null) |read|
+                    try exact(c.work, read)
+                else
+                    r.tokens(c.work, c.scratch, w, e) catch |err| {
+                        try r.failed(w.call, err, "");
+                        return true;
+                    } };
             },
         }
         return true;
@@ -809,6 +907,7 @@ const Run = struct {
     /// Asks again with all files of the package.
     fn widen(r: *Run, w: *Work, why: S) !void {
         w.wide = true;
+        w.ahead = null;
         w.why = why;
         if (os_fast.why()) {
             const macro = r.calls[w.call].macro;
@@ -823,37 +922,30 @@ const Run = struct {
         try r.pending.append(r.a, w.*);
     }
 
-    fn tokens(r: *Run, w: *const Work, e: batch.Expansion) !Tokens {
+    fn exact(a: A, x: Tokens) !Tokens {
+        return .{
+            .tags = try a.dupe(std.meta.Child(@TypeOf(x.tags)), x.tags),
+            .text = .{ .all = try a.dupe(ids.Symbol, x.text.all) },
+            .origin = .{ .loose = try a.dupe(Tokens.Origin, x.origin.loose) },
+            .edition = x.edition,
+        };
+    }
+
+    fn tokens(r: *const Run, a: A, scratch: *Scratch, w: *const Work, e: batch.Expansion) !Tokens {
         const site = w.origins[@backingInt(call_site) - 1];
         // The longest answer that the frame allows is twice as long as the usual one.
-        const top = r.c.scratch.mark();
-        defer r.c.scratch.rewind(top);
-        const read = try expansion.tokens(
-            r.c.scratch.allocator(),
-            r.c.symbols,
-            e.frame,
-            try expansion.allOrigins(r.a, w.origins, e.derived),
-            site,
-        );
-        const from = read.origin.loose;
-        for (from, read.tags) |o, tag| {
-            if (o.context == unnamed and (tt.ident(tag) or tag == .lifetime)) return error.UnsupportedDefinitionSite;
+        const top = scratch.mark();
+        defer scratch.rewind(top);
+        const origins = try expansion.allOrigins(scratch.allocator(), w.origins, e.derived);
+        const read = try expansion.tokens(scratch.allocator(), r.c.symbols, e.frame, origins, site);
+        // It made this list.
+        for (@constCast(read.origin.loose), read.tags) |*o, tag| {
+            if (o.context != unnamed) continue;
+            if (tt.ident(tag) or tag == .lifetime) return error.UnsupportedDefinitionSite;
+            // Hygiene says nothing about punctuation and literals.
+            o.context = site.context;
         }
-        // `Crate.source` copies them again, so they go with the crate's tables.
-        const a = r.c.work;
-        const origins = try a.dupe(Tokens.Origin, from);
-        // Hygiene says nothing about punctuation and literals.
-        for (origins) |*o| {
-            if (o.context == unnamed) {
-                o.context = site.context;
-            }
-        }
-        return .{
-            .tags = try a.dupe(std.meta.Child(@TypeOf(read.tags)), read.tags),
-            .text = .{ .all = try a.dupe(ids.Symbol, read.text.all) },
-            .origin = .{ .loose = origins },
-            .edition = read.edition,
-        };
+        return exact(a, read);
     }
 
     /// The way to the call through the calls that wrote it, so that an edit in another file leaves it as it is.
