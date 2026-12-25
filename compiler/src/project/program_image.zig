@@ -377,11 +377,14 @@ pub const Program = struct {
     ) !void {
         if (!p.wanted(l) or p.witness.unsure) return;
         const place = p.placeOf(l, lanes) orelse return;
+        var timer = @import("../accel/platform.zig").Timer.start();
         const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
+        timer.lap("names base");
         const own = db.crates.unkept[front.base.?.crates.unkept.len..];
         var raw: std.StringHashMapUnmanaged(void) = .empty;
         for (own) |c| for (c.raw.items) |file| try raw.put(a, file, {});
         for (own) |c| try splice.prepare(backing, @constCast(c), &raw);
+        timer.lap("names ready");
         // One that has no answers and no terms.
         front.global = null;
         const fresh = try a.create(session.Database);
@@ -411,9 +414,11 @@ pub const Program = struct {
             .base = base,
             .written = try .of(a, own),
         };
+        timer.lap("names queries");
         var strange: ?anyerror = null;
         const below = [_]S{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{} };
         _ = try place.save(Image, library_image.Above{ .bodies = true }, &strange, &below, backing, &root, 0);
+        timer.lap("names save");
     }
 };
 
