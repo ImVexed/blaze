@@ -1628,6 +1628,10 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
             .{ .items = "pub static ONE:i32=7; pub static TWO:&i32=&ONE;", .asks = "both(ONE, *TWO)" },
             .{ .items = "pub static ONE:i32=7;", .asks = "ONE" },
             .{ .items = "#[thread_local] pub static ONE:i32=7;", .asks = "ONE" },
+            .{
+                .items = "pub static ONE:i32=7; pub static TWO:[&i32;4]=[&ONE;4];",
+                .asks = "{ let [_, p, _, _] = TWO; *p }",
+            },
         },
         &.{
             .{ .asks = "with(|y| y)" },
@@ -1655,6 +1659,25 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
                 .asks = "{let f: fn(P)->i32 = tail; f(P(1, 2))}",
             },
         },
+        &.{
+            .{ .asks = "0" },
+            .{
+                .items = "#[thread_local] pub static BLANK:[i32;13]=[0;13];",
+                .asks = "{ let [n, ..] = BLANK; n }",
+            },
+            .{
+                .items = "#[thread_local] pub static BLANK:[i32;9]=[0;9]; #[thread_local] pub static SET:i32=4;",
+                .asks = "both({ let [n, ..] = BLANK; n }, SET)",
+            },
+            .{
+                .items = "#[thread_local] pub static SET:[i32;2]=[4,5]; #[thread_local] pub static BLANK:[i32;13]=[0;13];",
+                .asks = "both({ let [n, ..] = BLANK; n }, { let [n, _] = SET; n })",
+            },
+            .{
+                .items = "static AIM:i32=8; #[thread_local] pub static SET:&i32=&AIM; #[thread_local] pub static BLANK:[i32;13]=[0;13];",
+                .asks = "both({ let [n, ..] = BLANK; n }, *SET)",
+            },
+        },
     };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1672,22 +1695,23 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
     var now: [parts.len]usize = @splat(0);
     var followed: usize = 0;
     var grown: usize = 0;
-    const steps = 80;
+    const steps = 100;
     for (0..steps) |n| {
         for (0..r.intRangeAtMost(usize, 1, 2)) |_| {
             const i = r.uintLessThan(usize, parts.len);
             now[i] = r.uintLessThan(usize, parts[i].len);
         }
-        const x = [_]Way{ parts[0][now[0]], parts[1][now[1]], parts[2][now[2]], parts[3][now[3]], parts[4][now[4]] };
-        const lib = try fmt.allocPrint(
-            a,
-            "#![feature(lang_items,intrinsics,thread_local)] {s} {s}pub fn asks(x:i32)->i32 {{both({s}, both({s}, both({s}, both({s}, {s}))))}} {s} {s} {s} {s}\n",
-            .{
-                x[0].items, core,       x[0].asks,  x[1].asks, x[2].asks, x[3].asks, x[4].asks, x[1].items,
-                x[2].items, x[3].items, x[4].items,
-            },
+        var lib: Io.Writer.Allocating = .init(a);
+        const w = &lib.writer;
+        try w.print(
+            "#![feature(lang_items,intrinsics,thread_local)] {s} {s}pub fn asks(x:i32)->i32 {{",
+            .{ parts[0][now[0]].items, core },
         );
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib });
+        for (parts, now) |ways, i| try w.print("both({s}, ", .{ways[i].asks});
+        try w.writeAll("0" ++ @as([parts.len]u8, @splat(')')) ++ "}");
+        for (parts[1..], now[1..]) |ways, i| try w.print(" {s}", .{ways[i].items});
+        try w.writeByte('\n');
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.written() });
         errdefer debug.print("step {d} {any}\n", .{ n, now });
         const whole = try rig.run(a, false, true);
         const again = try rig.run(a, true, true);
@@ -1767,10 +1791,10 @@ test "rust.reuse a build follows the last program whatever the order of the edit
         \\#![feature(lang_items,intrinsics,thread_local)] #[lang="panic_location"] pub struct Location<'a> {filename:&'a str,pub line:u32,pub col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;
         \\#[lang="unsize"] pub trait Unsize<T:?Sized> {} #[lang="coerce_unsized"] pub trait CoerceUnsized<T> {} impl<'a,T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<&'a U> for &'a T {}
         \\pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} } pub struct Two(pub i32); impl Of for Two { fn of(&self)->i32 {both(self.0, 2)} }
-        \\pub static STEP:i32=3; pub static FAR:[i32;2]=[4,5]; pub static NEAR:&i32=&FAR[1]; pub const N:i32=7; #[thread_local] pub static TICK:i32=11; #[thread_local] pub static TOCK:&i32=&STEP;
+        \\pub static STEP:i32=3; pub static FAR:[i32;2]=[4,5]; pub static NEAR:&i32=&FAR[1]; pub const N:i32=7; #[thread_local] pub static TICK:i32=11; #[thread_local] pub static TOCK:&i32=&STEP; #[thread_local] pub static BLANK:[i32;13]=[0;13]; pub static MANY:[&i32;4]=[&STEP;4];
         \\pub struct Held(pub i32, pub &'static Held, pub fn(i32)->i32); pub static HELD:Held=Held(1,&HELD,deep); pub fn deep(x:i32)->i32 {both(x, 10)} pub fn deeper(x:i32)->i32 {both(deep(x), text("deep"))}
         \\#[track_caller] pub fn here()->i32 {both(caller_location().line as i32, caller_location().col as i32)} macro_rules! pair { ()=>{both(here(), here())} }
-        \\pub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn both(_a:i32,b:i32)->i32 {b} pub fn any<T:Of>(x:T)->i32 {x.of()} pub fn dynamic(x:&dyn Of)->i32 {x.of()} pub fn text(_s:&str)->i32 {1} pub fn call(f:fn(i32)->i32)->i32 {f(1)} pub fn ticks()->i32 {both(TICK, *TOCK)}
+        \\pub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn both(_a:i32,b:i32)->i32 {b} pub fn any<T:Of>(x:T)->i32 {x.of()} pub fn dynamic(x:&dyn Of)->i32 {x.of()} pub fn text(_s:&str)->i32 {1} pub fn call(f:fn(i32)->i32)->i32 {f(1)} pub fn ticks()->i32 {both(TICK, both(*TOCK, { let [n, ..] = BLANK; n }))}
         \\// Enough that few of them change.
         \\macro_rules! many { ($($n:ident)*)=>{$(pub fn $n(x:i32)->i32 {both(x, x)})* pub fn all()->i32 {$(both($n(1), 0);)* 1}} }
         \\many!(m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m30 m31 m32 m33 m34 m35 m36 m37 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m58 m59 m60 m61 m62 m63 m64 m65 m66 m67 m68 m69 m70 m71);
@@ -1784,6 +1808,7 @@ test "rust.reuse a build follows the last program whatever the order of the edit
         "STEP",
         "{ let [l, _] = FAR; l }",
         "*NEAR",
+        "{ let [_, p, _, _] = MANY; *p }",
         "N",
         "TICK",
         "*TOCK",
