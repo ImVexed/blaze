@@ -208,7 +208,7 @@ const Placement = struct {
     };
 
     fn init(a: Allocator, p: *const Program, moves: ?*const Moves, image: *CompiledModule) Allocator.Error!Placement {
-        const parts = try a.alloc(Part, std.math.divCeil(usize, p.group.len, together) catch unreachable);
+        const parts = try a.alloc(Part, std.math.divCeil(usize, image.fn_byte_offsets.items.len, together) catch unreachable);
         @memset(parts, .{});
         return .{ .program = p, .moves = moves, .image = image, .parts = parts };
     }
@@ -230,7 +230,7 @@ const Placement = struct {
     fn run(self: *const Placement, _: usize, at: usize) void {
         const start = at * together;
         const part = &self.parts[at];
-        for (start..@min(start + together, self.program.group.len)) |i| self.put(part, i) catch |err| {
+        for (start..@min(start + together, self.image.fn_byte_offsets.items.len)) |i| self.put(part, i) catch |err| {
             part.failure = err;
             return;
         };
@@ -238,14 +238,14 @@ const Placement = struct {
 
     fn put(self: *const Placement, part: *Part, i: usize) CodegenError!void {
         const p = self.program;
-        const group = p.groupOf(i) orelse return;
+        const group = p.groupOf(p.at(i)) orelse return;
         const starts = self.image.fn_byte_offsets.items;
         const code = p.code.of(group.code);
         const start = starts[i];
         const before = if (i == 0) 0 else starts[i - 1] + self.image.fn_byte_lens.items[i - 1];
         @memset(self.image.bytes.items[before..start], 0x90); // NOP
         @memcpy(self.image.bytes.items[start..][0..code.len], code);
-        try self.link(part, i, p.refs.of(group.refs), self.image.bytes.items[start..][0..code.len]);
+        try self.link(part, i, group, self.image.bytes.items[start..][0..code.len]);
         if (code.len != 0) try part.unwind.append(general, .{
             .start = start,
             .end = start + @as(u32, @intCast(code.len)),
@@ -254,37 +254,42 @@ const Placement = struct {
         });
     }
 
-    fn link(self: *const Placement, part: *Part, i: usize, refs: []const program.Ref, code: []u8) CodegenError!void {
+    fn link(self: *const Placement, part: *Part, i: usize, group: *const program.Group, code: []u8) CodegenError!void {
+        const p = self.program;
         const starts = self.image.fn_byte_offsets.items;
         const start = starts[i];
-        const callees = if (self.program.lists(i)) |x| x.callees else &.{};
-        for (refs) |ref| switch (ref.kind) {
+        const callees = if (p.lists(p.at(i))) |x| x.callees else &.{};
+        const numbers = if (group.machine != 0) null else p.numbers;
+        for (p.refs.of(group.refs)) |ref| switch (ref.kind) {
             .call => {
-                const callee = callees[ref.value];
-                if (callee >= starts.len) return error.UnsupportedOp;
-                try point(code, ref.at, start, starts[callee]);
+                const callee: program.Ref = .{ .kind = .function, .value = callees[ref.value] };
+                const to = callee.now(numbers) orelse return error.UnsupportedOp;
+                if (to >= starts.len) return error.UnsupportedOp;
+                try point(code, ref.at, start, starts[to]);
             },
             .function => {
-                if (ref.value >= starts.len) return error.UnsupportedOp;
-                point(code, ref.at, start, starts[ref.value]) catch return error.RipOutOfRange;
+                const to = ref.now(numbers) orelse return error.UnsupportedOp;
+                if (to >= starts.len) return error.UnsupportedOp;
+                point(code, ref.at, start, starts[to]) catch return error.RipOutOfRange;
             },
             .constant => {
-                const offset = self.now(.constant, ref.value);
+                const offset = try self.now(.constant, ref, numbers);
                 if (offset > self.image.bytes.items.len - self.image.code_len) return error.RipOutOfRange;
                 point(code, ref.at, start, @as(usize, self.image.code_len) + offset) catch return error.RipOutOfRange;
             },
-            .global => try part.globals.append(general, .{ .word_idx = start + ref.at, .target = .{ .global = self.now(.global, ref.value) }, .rd = 0 }),
-            .thread => try part.globals.append(general, .{ .word_idx = start + ref.at, .target = .{ .thread = self.now(.thread, ref.value) }, .rd = 0 }),
+            .global => try part.globals.append(general, .{ .word_idx = start + ref.at, .target = .{ .global = try self.now(.global, ref, numbers) }, .rd = 0 }),
+            .thread => try part.globals.append(general, .{ .word_idx = start + ref.at, .target = .{ .thread = try self.now(.thread, ref, numbers) }, .rd = 0 }),
             .import => {
-                const sym = self.now(.import, ref.value);
+                const sym = try self.now(.import, ref, numbers);
                 if (sym >= self.image.extern_syms.items.len) return error.UnsupportedOp;
                 try part.externs.append(general, .{ .word_idx = start + ref.at, .sym_id = sym, .rd = 0 });
             },
         };
     }
 
-    fn now(self: *const Placement, what: Moves.What, old: u32) u32 {
-        return if (self.moves) |x| x.of(what, old) else old;
+    fn now(self: *const Placement, what: Moves.What, ref: program.Ref, numbers: ?*const ssa.numbers.Both) error{UnsupportedOp}!u32 {
+        const value = ref.now(numbers) orelse return error.UnsupportedOp;
+        return if (self.moves) |x| x.of(what, value) else value;
     }
 };
 
@@ -370,7 +375,7 @@ fn generate(a: Allocator, arena: Allocator, team: Team, m: *const ssa.Module, mo
     };
     if (store) |s| try s.capture(m, bodies, results);
 
-    var out = if (with.keep) |k| try k.of.build(arena, team, m, k.original, bodies, results) else try Program.of(arena, team, m, null, bodies, results);
+    var out = if (with.keep) |k| try k.of.build(arena, team, m, k.original, bodies, results) else try Program.of(arena, team, m, null, bodies, results, null);
     for (bodies.first, results) |i, *result| if (m.functions.items[i].machine != null) try out.put(arena, i, true, result);
     return out;
 }
@@ -423,10 +428,9 @@ fn layout(a: Allocator, out: *CompiledModule, m: *const ssa.Module, code: *const
     try out.fn_frame_sizes.ensureTotalCapacity(a, count);
     var total: u32 = 0;
     for (0..count) |i| {
-        const group = code.groupOf(i) orelse &program.Group{};
+        const group = code.groupOf(code.at(i)) orelse &program.Group{};
         out.fn_frame_sizes.appendAssumeCapacity(group.frame);
-        // Only compiled C is not in the lists of functions that call.
-        if (code.group[i] != program.none and code.calls[i] == program.none) if (m.functions.items[i].machine) |x| {
+        if (group.machine != 0) if (m.functions.items[i].machine) |x| {
             total = std.math.cast(u32, std.mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
             try fields(a, out, x.*, total);
         };

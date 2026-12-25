@@ -1,6 +1,6 @@
 //! The code of a program in flat lists: what the linker places, and what the next build of the same program starts from.
-//! Functions with the same body share their code, and each has its own list of callees. All references are the numbers
-//! and places of the module that the front end gave, so nothing here depends on where the linker puts anything.
+//! Functions with the same body share their code, and each has its own list of callees. All references are lasting numbers
+//! and places (see `ssa.numbers`), so nothing here depends on where the front end or the linker puts anything.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const common = @import("../common.zig");
@@ -10,6 +10,8 @@ const Team = @import("../../fast/team.zig").Team;
 const Frame = @import("../unwind_tables.zig").Frame;
 const Landing = common.Landing;
 const Callees = common.Callees;
+const Both = ssa.numbers.Both;
+const gone = ssa.Numbers.gone;
 const Bodies = @import("../bodies.zig").Bodies;
 const module = @import("module.zig");
 const FunctionCode = module.FunctionCode;
@@ -21,10 +23,33 @@ pub const Ref = packed struct(u64) {
     /// Of the first byte that the linker fills, in the code. Zero among `Group.names`.
     at: u29 = 0,
     kind: Kind,
-    /// Of a call, the place among the callees of the function. Else a place or a number in the module.
+    /// Of a call, the place among the callees of the function. Else a place or a number.
     value: u32,
 
     pub const Kind = enum(u3) { call, function, constant, global, thread, import };
+
+    /// Its value in the module of this build. Null if that has no such thing.
+    pub fn now(r: Ref, numbers: ?*const Both) ?u32 {
+        const x = numbers orelse return r.value;
+        return other(x.now, r.kind, r.value);
+    }
+    fn lasting(r: Ref, numbers: ?*const Both) Ref {
+        const x = numbers orelse return r;
+        var out = r;
+        out.value = other(&x.lasting, r.kind, r.value).?;
+        return out;
+    }
+    fn other(x: *const ssa.Numbers, kind: Kind, value: u32) ?u32 {
+        const list = switch (kind) {
+            .call => return value,
+            .constant => return x.rodata.within(value),
+            .global => return x.globals.within(value),
+            .function => x.functions,
+            .thread => x.threads,
+            .import => x.symbols,
+        };
+        return if (value >= list.len or list[value] == gone) null else list[value];
+    }
 };
 
 pub const Range = extern struct { from: u32 = 0, to: u32 = 0 };
@@ -38,6 +63,8 @@ pub const Group = extern struct {
     frame: u32 = 0,
     /// Among the frames, or `none`.
     unwinding: u32 = none,
+    /// Whether this is compiled C, which is made in every build: its references are those of the module.
+    machine: u32 = 0,
 };
 
 /// A list that starts with one of a file. No range has a part of both.
@@ -102,9 +129,11 @@ pub const Known = extern struct {
 };
 
 pub const Program = struct {
-    /// By function, its group, or `none` if it has no code here.
+    /// Null if the module has the lasting numbers.
+    numbers: ?*const Both = null,
+    /// By lasting number of a function, its group, or `none` if it has no code here.
     group: []u32,
-    /// By function, where `called` has how many functions its body took in, those, how many it calls, and those. `none`
+    /// The same way, where `called` has how many functions its body took in, those, how many it calls, and those. `none`
     /// if it has no code here.
     calls: []u32,
     called: Table(u32) = .{},
@@ -122,6 +151,13 @@ pub const Program = struct {
         callees: []const u32,
     };
 
+    /// The lasting number of function `i` of the module.
+    pub fn at(p: *const Program, i: usize) u32 {
+        const x = p.numbers orelse return @intCast(i);
+        std.debug.assert(x.lasting.functions[i] != gone);
+        return x.lasting.functions[i];
+    }
+
     pub fn lists(p: *const Program, i: usize) ?Lists {
         if (p.calls[i] == none) return null;
         const all = p.called.from(p.calls[i]);
@@ -134,12 +170,14 @@ pub const Program = struct {
 
     /// The code of a build that made all. `m` has the functions as they were compiled, but not compiled C.
     /// `original` is only there if the program is to be kept.
-    pub fn of(a: A, team: Team, m: *const ssa.Module, original: ?Original, bodies: Bodies, results: []const FunctionCode) Error!Program {
+    pub fn of(a: A, team: Team, m: *const ssa.Module, original: ?Original, bodies: Bodies, results: []const FunctionCode, numbers: ?*const Both) Error!Program {
         const count = m.functions.items.len;
-        var p: Program = .{ .group = try a.alloc(u32, count), .calls = try a.alloc(u32, count) };
+        const all = if (numbers) |x| x.now.functions.len else count;
+        var p: Program = .{ .numbers = numbers, .group = try a.alloc(u32, all), .calls = try a.alloc(u32, all) };
+        if (all != count) for ([_][]u32{ p.group, p.calls }) |list| @memset(list, none);
         const groups = try p.groups.own.addManyAsSlice(a, results.len);
         try p.lay(a, m, bodies, results, groups);
-        const copy: Copy = .{ .groups = groups, .results = results, .code = p.code.own.items, .refs = p.refs.own.items, .landings = p.landings.own.items };
+        const copy: Copy = .{ .groups = groups, .results = results, .code = p.code.own.items, .refs = p.refs.own.items, .landings = p.landings.own.items, .numbers = numbers };
         team.each(groups.len, &copy, Copy.group);
 
         const work: Work = .{ .p = &p, .groups = groups, .m = m, .original = original, .bodies = bodies };
@@ -154,9 +192,10 @@ pub const Program = struct {
         defer called.deinit();
         try called.run(&work, Work.called);
         try called.join(a, &p.called.own);
-        for (p.calls, 0..) |*at, i| if (at.* != none) {
-            at.* = try number(called.start(i) + at.*);
-        };
+        for (0..count) |i| {
+            const to = &p.calls[p.at(i)];
+            if (to.* != none) to.* = try number(called.start(i) + to.*);
+        }
         return p;
     }
 
@@ -209,22 +248,24 @@ pub const Program = struct {
         defer lane.deinit();
         var called: std.ArrayList(u32) = .empty;
         defer called.deinit(general);
-        try lane.lists(&called, f, original, i);
-        p.calls[i] = (try p.called.add(a, called.items)).from;
+        try lane.lists(&called, f, original, p, i);
+        p.calls[p.at(i)] = (try p.called.add(a, called.items)).from;
         var names: std.ArrayList(Ref) = .empty;
         defer names.deinit(general);
-        try nameAll(&names, f);
-        p.group[i] = (try p.groups.add(a, &.{.{ .names = try p.names.add(a, names.items) }})).from;
+        try nameAll(&names, f, p.numbers);
+        p.group[p.at(i)] = (try p.groups.add(a, &.{.{ .names = try p.names.add(a, names.items) }})).from;
     }
 
     /// Gives function `i` code of its own.
     pub fn put(p: *Program, a: A, i: usize, machine: bool, r: *const FunctionCode) Error!void {
         if (r.bytes.items.len > std.math.maxInt(@FieldType(Ref, "at"))) return error.BranchOutOfRange;
-        if (p.group[i] == none) p.group[i] = (try p.groups.add(a, &.{.{}})).from;
-        const g = &p.groups.own.items[p.group[i] - p.groups.base.len];
+        const group = &p.group[p.at(i)];
+        if (group.* == none) group.* = (try p.groups.add(a, &.{.{}})).from;
+        const g = &p.groups.own.items[group.* - p.groups.base.len];
+        g.machine = @intFromBool(machine);
         const refs = try a.alloc(Ref, r.refs.items.len);
         defer a.free(refs);
-        for (refs, r.refs.items) |*to, from| to.* = reference(from, machine);
+        for (refs, r.refs.items) |*to, from| to.* = if (machine) reference(from, true) else reference(from, false).lasting(p.numbers);
         g.code = try p.code.add(a, r.bytes.items);
         g.refs = try p.refs.add(a, refs);
         g.landings = try p.landings.add(a, r.landings.items);
@@ -232,14 +273,14 @@ pub const Program = struct {
         g.unwinding = if (r.unwinding) |f| (try p.frames.add(a, &.{f})).from else none;
     }
 
-    /// Function `i` is not in the program any more.
+    /// The function with the lasting number `i` is not in the program any more.
     pub fn drop(p: *Program, i: usize) void {
         p.group[i] = none;
         p.calls[i] = none;
     }
 };
 
-/// The functions as they were before calls were replaced by bodies, and what is known of each.
+/// The functions as they were before calls were replaced by bodies, and what is known of each by its lasting number.
 pub const Original = struct { m: *const ssa.Module, known: []const Known };
 
 fn reference(from: module.Relocation, machine: bool) Ref {
@@ -258,7 +299,7 @@ fn reference(from: module.Relocation, machine: bool) Ref {
 }
 
 /// Adds all that the instructions name besides callees, most of it once.
-fn nameAll(out: *std.ArrayList(Ref), f: *const ssa.Function) A.Error!void {
+fn nameAll(out: *std.ArrayList(Ref), f: *const ssa.Function, numbers: ?*const Both) A.Error!void {
     const from = out.items.len;
     for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.aux)) |op, lhs, aux| {
         const new: Ref = if (op == .fn_ptr) .{ .kind = .function, .value = aux } else if (opt.reached.named(op)) |what| .{ .value = lhs, .kind = switch (what) {
@@ -270,6 +311,7 @@ fn nameAll(out: *std.ArrayList(Ref), f: *const ssa.Function) A.Error!void {
         const old = out.items[from..];
         if (std.mem.findScalar(u64, @ptrCast(old[old.len -| 16..]), @bitCast(new)) == null) try out.append(general, new);
     }
+    for (out.items[from..]) |*x| x.* = x.lasting(numbers);
 }
 
 /// Fills the lists of the groups.
@@ -279,6 +321,7 @@ const Copy = struct {
     code: []u8,
     refs: []Ref,
     landings: []Landing,
+    numbers: ?*const Both,
 
     fn group(c: *const Copy, _: usize, i: usize) void {
         const g = c.groups[i];
@@ -286,7 +329,7 @@ const Copy = struct {
         // Those of compiled C are empty.
         @memcpy(c.code[g.code.from..g.code.to], r.bytes.items[0 .. g.code.to - g.code.from]);
         @memcpy(c.landings[g.landings.from..g.landings.to], r.landings.items[0 .. g.landings.to - g.landings.from]);
-        for (c.refs[g.refs.from..g.refs.to], r.refs.items[0 .. g.refs.to - g.refs.from]) |*to, from| to.* = reference(from, false);
+        for (c.refs[g.refs.from..g.refs.to], r.refs.items[0 .. g.refs.to - g.refs.from]) |*to, from| to.* = reference(from, false).lasting(c.numbers);
     }
 };
 
@@ -299,7 +342,7 @@ const Work = struct {
 
     fn names(w: *const Work, _: *Lane, out: *std.ArrayList(Ref), i: usize) A.Error!void {
         const from = out.items.len;
-        try nameAll(out, &w.m.functions.items[w.bodies.first[i]]);
+        try nameAll(out, &w.m.functions.items[w.bodies.first[i]], w.p.numbers);
         w.groups[i].names = .{ .from = @intCast(from), .to = @intCast(out.items.len) };
     }
 
@@ -307,9 +350,9 @@ const Work = struct {
         const f = &w.m.functions.items[i];
         const group = w.bodies.group[i];
         const has = group != Bodies.none and f.machine == null;
-        w.p.group[i] = if (has) group else none;
-        w.p.calls[i] = if (has) @intCast(out.items.len) else none;
-        if (has) try lane.lists(out, f, w.original, @intCast(i));
+        w.p.group[w.p.at(i)] = if (has) group else none;
+        w.p.calls[w.p.at(i)] = if (has) @intCast(out.items.len) else none;
+        if (has) try lane.lists(out, f, w.original, w.p, @intCast(i));
     }
 };
 
@@ -323,7 +366,7 @@ pub const Lane = struct {
     }
 
     /// Appends the lists of `Program.called` for function `i`.
-    fn lists(lane: *Lane, out: *std.ArrayList(u32), f: *const ssa.Function, original: ?Original, i: u32) A.Error!void {
+    fn lists(lane: *Lane, out: *std.ArrayList(u32), f: *const ssa.Function, original: ?Original, p: *const Program, i: u32) A.Error!void {
         try lane.callees.read(general, f);
         const start = out.items.len;
         try out.append(general, 0);
@@ -335,13 +378,13 @@ pub const Lane = struct {
             while (k < lane.read.list.items.len) : (k += 1) {
                 const id = lane.read.list.items[k];
                 if (id >= functions.len) continue;
-                if (o.known[id].offers) try lane.read.more(general, &functions[id]);
-                if (lane.callees.place(id) == null) try out.append(general, id);
+                if (o.known[p.at(id)].offers) try lane.read.more(general, &functions[id]);
+                if (lane.callees.place(id) == null) try out.append(general, p.at(id));
             }
         }
         out.items[start] = @intCast(out.items.len - start - 1);
         try out.append(general, @intCast(lane.callees.list.items.len));
-        try out.appendSlice(general, lane.callees.list.items);
+        for (lane.callees.list.items) |id| try out.append(general, p.at(id));
     }
 };
 

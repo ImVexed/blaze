@@ -20,6 +20,8 @@ const module = @import("module.zig");
 const program = @import("program.zig");
 const Program = program.Program;
 const Known = program.Known;
+const Both = ssa.numbers.Both;
+const gone = ssa.Numbers.gone;
 const Table = program.Table;
 const none = program.none;
 const A = std.mem.Allocator;
@@ -54,22 +56,35 @@ pub const Session = struct {
 
     /// The program of a build that made all, for the next build too. `results` are those of `bodies`.
     pub fn build(s: *Session, a: A, team: Team, m: *const ssa.Module, original: *const ssa.Module, bodies: Bodies, results: []const module.FunctionCode) program.Error!Program {
-        const known = try a.alloc(Known, m.functions.items.len);
+        const known = try a.alloc(Known, s.origin.rows.len);
         const Work = struct {
             functions: []const ssa.Function,
-            rows: []const u32,
+            origin: pack.Origin,
             known: []Known,
             fn one(w: *const @This(), _: usize, i: usize) void {
-                w.known[i] = .of(&w.functions[i], w.rows[i]);
+                const at = if (w.origin.numbers) |x| x.functions[i] else i;
+                w.known[i] = if (at == gone) .{} else .of(&w.functions[at], w.origin.rows[i]);
             }
         };
-        std.debug.assert(s.origin.rows.len == known.len);
-        team.each(known.len, &Work{ .functions = original.functions.items, .rows = s.origin.rows, .known = known }, Work.one);
-        const p: Program = try .of(a, team, m, .{ .m = original, .known = known }, bodies, results);
+        const numbers = try s.both(a, original);
+        team.each(known.len, &Work{ .functions = original.functions.items, .origin = s.origin, .known = known }, Work.one);
+        const p: Program = try .of(a, team, m, .{ .m = original, .known = known }, bodies, results, numbers);
         var file: First = .{ .known = known, .group = p.group, .calls = p.calls };
         inline for (shared) |name| @field(file, name) = @field(p, name).own.items;
         s.write(team, 0, &file);
         return p;
+    }
+
+    fn both(s: *const Session, a: A, m: *const ssa.Module) A.Error!?*const Both {
+        const count = s.origin.rows.len;
+        const now = s.origin.numbers orelse {
+            std.debug.assert(count == m.functions.items.len);
+            return null;
+        };
+        std.debug.assert(count == now.functions.len);
+        const out = try a.create(Both);
+        out.* = try .init(a, now, m.functions.items.len, m.extern_syms.items.len, m.threads.offsets.len);
+        return out;
     }
 
     fn write(s: *Session, team: Team, comptime n: usize, lists: anytype) void {
@@ -126,12 +141,17 @@ pub const Session = struct {
         return out;
     }
 
-    /// The last program, if this one can start from it.
+    /// The last program, if this one can start from it. `count`: of the lasting numbers. There can be new ones.
     fn open(s: *Session, a: A, team: Team, count: usize) !?Old {
         s.head.beside = 0;
         const first = try s.read(team, 0, First) orelse return null;
-        if (first.known.len != count or first.group.len != count or first.calls.len != count) return null;
-        var old: Old = .{ .known = first.known, .since = try .init(a, count), .program = .{ .group = first.group, .calls = first.calls } };
+        const before = first.known.len;
+        if (before > count or first.group.len != before or first.calls.len != before) return null;
+        var old: Old = .{
+            .known = try more(a, first.known, count, Known{}),
+            .since = try .init(a, count),
+            .program = .{ .group = try more(a, first.group, count, none), .calls = try more(a, first.calls, count, none) },
+        };
         inline for (shared) |name| @field(old.program, name).base = @field(first, name);
         const second = try s.read(team, 1, Second) orelse return old;
         for (second.changed) |x| {
@@ -145,14 +165,23 @@ pub const Session = struct {
         return old;
     }
 
+    fn more(a: A, list: anytype, count: usize, new: std.meta.Elem(@TypeOf(list))) A.Error!@TypeOf(list) {
+        if (list.len == count) return list;
+        const out = try a.alloc(std.meta.Elem(@TypeOf(list)), count);
+        @memcpy(out[0..list.len], list);
+        @memset(out[list.len..], new);
+        return out;
+    }
+
     /// The program of `input`, made from the last one. Null if that is not there, or if too much is new.
     pub fn follow(s: *Session, a: A, team: Team, input: *const ssa.Module, mode: module.Mode, lower: module.CompileFn, vectors: bool) !?Followed {
         const functions = input.functions.items;
-        std.debug.assert(s.origin.rows.len == functions.len);
-        const old = try s.open(a, team, functions.len) orelse return null;
-        var f: Follow = .{ .a = a, .team = team, .input = input, .known = old.known, .since = old.since, .program = old.program, .vectors = vectors, .touched = try .init(a, functions.len), .offered = try .init(a, functions.len) };
+        const count = s.origin.rows.len;
+        const old = try s.open(a, team, count) orelse return null;
+        var f: Follow = .{ .a = a, .team = team, .input = input, .known = old.known, .since = old.since, .program = old.program, .vectors = vectors, .touched = try .init(a, count), .offered = try .init(a, count) };
+        f.program.numbers = try s.both(a, input);
         const edited = try f.compare(s.origin.rows) orelse return null;
-        if (f.since.popCount() + edited.len > functions.len / 8 + few) return null;
+        if (f.since.popCount() + edited.len > count / 8 + few) return null;
         f.told = try a.alloc(bool, f.program.groups.len());
         @memset(f.told, false);
         try f.learn(edited);
@@ -161,7 +190,7 @@ pub const Session = struct {
         const stays = try reached.stays(a, team, &view, .all, .{ .of = &f, .tell = Follow.tell, .learn = Follow.learned });
         if (stays == null) try f.learn(try f.rest());
         // The files still have their code, which each edit is compared with.
-        for (f.program.calls, 0..) |at, i| if (at != none) if (stays) |x| if (!x.functions[i]) f.program.drop(i);
+        for (f.program.calls, 0..) |at, i| if (at != none) if (stays) |x| if (!x.functions[f.now(i).?]) f.program.drop(i);
         const made = try f.compile(mode, lower);
         var all: usize = 0;
         for (f.program.calls) |at| all += @intFromBool(at != none);
@@ -202,7 +231,7 @@ const Old = struct { known: []Known, since: Bitset, program: Program };
 const alignment = 64;
 const zeros: [alignment]u8 = @splat(0);
 const Head = extern struct {
-    magic: u64 = 0x3172676f_72705a42,
+    magic: u64 = 0x3272676f_72705a42,
     /// Of all else here and of the lists.
     sum: u64 = 0,
     /// In the second file, the sum of the first.
@@ -276,6 +305,7 @@ const Follow = struct {
     team: Team,
     input: *const ssa.Module,
     vectors: bool,
+    /// This and the three lists after it are by lasting number.
     known: []Known,
     /// The functions that are not as the first file has them.
     since: Bitset,
@@ -289,25 +319,33 @@ const Follow = struct {
     changed: bool = false,
     made: std.ArrayList(Made) = .empty,
 
+    /// `id`: in the module.
     const Made = struct { id: u32, function: ssa.Function };
+
+    /// The number in the module of the function with the lasting number `i`.
+    fn now(f: *const Follow, i: usize) ?u32 {
+        const x = f.program.numbers orelse return @intCast(i);
+        return if (x.now.functions[i] == gone) null else x.now.functions[i];
+    }
 
     /// The functions with code in the last program whose own code can be another now. Null if a call of any other does
     /// not fit its callee any more, which a build of all has to tell.
     fn compare(f: *Follow, rows: []const u32) !?[]const u32 {
-        const functions = f.input.functions.items;
         const Work = struct { f: *Follow, rows: []const u32, wrong: std.atomic.Value(bool) = .init(false) };
         var work: Work = .{ .f = f, .rows = rows };
-        var differ: program.Gather(u32) = try .init(f.a, f.team, functions.len);
+        var differ: program.Gather(u32) = try .init(f.a, f.team, rows.len);
         defer differ.deinit();
         try differ.run(&work, struct {
             fn one(w: *Work, _: *program.Lane, out: *std.ArrayList(u32), i: usize) A.Error!void {
-                if (!w.f.known[i].same(&w.f.input.functions.items[i], w.rows[i])) try out.append(general, @intCast(i));
+                const old = w.f.known[i];
+                const same = if (w.f.now(i)) |at| old.same(&w.f.input.functions.items[at], w.rows[i]) else std.meta.eql(old, Known{});
+                if (!same) try out.append(general, @intCast(i));
             }
         }.one);
         var out: std.ArrayList(u32) = .empty;
         for (differ.parts) |part| for (part.items) |i| {
-            const x = &functions[i];
-            const new: Known = .of(x, rows[i]);
+            const at = f.now(i);
+            const new: Known = if (at) |id| .of(&f.input.functions.items[id], rows[i]) else .{};
             f.touched.set(i);
             if (new.offers or f.known[i].offers) f.offered.set(i);
             const had = f.program.calls[i] != none;
@@ -319,10 +357,12 @@ const Follow = struct {
             f.known[i] = new;
             if (!had) continue;
             f.program.drop(i);
-            if (!x.absent() and x.machine == null) try out.append(f.a, i);
+            const id = at orelse continue;
+            const x = &f.input.functions.items[id];
+            if (!x.absent() and x.machine == null) try out.append(f.a, id);
         };
 
-        var callers: program.Gather(u32) = try .init(f.a, f.team, functions.len);
+        var callers: program.Gather(u32) = try .init(f.a, f.team, rows.len);
         defer callers.deinit();
         if (f.touched.popCount() != 0) try callers.run(&work, struct {
             fn one(w: *Work, _: *program.Lane, found: *std.ArrayList(u32), i: usize) A.Error!void {
@@ -333,7 +373,7 @@ const Follow = struct {
                     if (w.f.offered.get(id)) return found.append(general, @intCast(i));
                     calls = calls or w.f.touched.get(id);
                 };
-                if (calls and regalloc_check.wrongCall(w.f.input, i) != null) w.wrong.store(true, .monotonic);
+                if (calls and regalloc_check.wrongCall(w.f.input, w.f.now(i).?) != null) w.wrong.store(true, .monotonic);
             }
         }.one);
         if (work.wrong.load(.monotonic)) return null;
@@ -341,7 +381,7 @@ const Follow = struct {
             f.changed = true;
             f.since.set(i);
             f.program.drop(i);
-            try out.append(f.a, i);
+            try out.append(f.a, f.now(i).?);
         };
         return out.items;
     }
@@ -356,7 +396,7 @@ const Follow = struct {
         for (ids, view.functions.items[0..ids.len]) |id, *x| {
             part.back(x);
             try f.program.tell(f.a, id, x, .{ .m = f.input, .known = f.known });
-            f.since.set(id);
+            f.since.set(f.program.at(id));
             try f.made.append(f.a, .{ .id = id, .function = x.* });
         }
     }
@@ -368,25 +408,29 @@ const Follow = struct {
     /// Those that no list has yet, for a program that keeps every function.
     fn rest(f: *Follow) ![]const u32 {
         var out: std.ArrayList(u32) = .empty;
-        for (f.input.functions.items, f.program.calls, 0..) |*x, at, i| if (at == none and !x.absent() and x.machine == null) try out.append(f.a, @intCast(i));
+        for (f.input.functions.items, 0..) |*x, i| if (f.program.calls[f.program.at(i)] == none and !x.absent() and x.machine == null) try out.append(f.a, @intCast(i));
         return out.items;
     }
 
     fn tell(of: *anyopaque, id: u32, w: *reached.Walker) reached.Failure!bool {
         const f: *Follow = @ptrCast(@alignCast(of));
         const p = &f.program;
-        const lists = p.lists(id) orelse return false;
-        for (lists.callees) |callee| try w.function(callee);
-        const group = p.group[id];
+        const at = p.at(id);
+        const lists = p.lists(at) orelse return false;
+        for (lists.callees) |callee| try w.function(f.now(callee).?);
+        const group = p.group[at];
         if (group < f.told.len and !reached.Walker.first(&f.told[group])) return true;
-        for (p.names.of(p.groupOf(id).?.names)) |x| switch (x.kind) {
-            .call => unreachable,
-            .function => try w.function(x.value),
-            .constant => try w.name(.constant, x.value),
-            .global => try w.name(.global, x.value),
-            .thread => try w.name(.thread, x.value),
-            .import => try w.name(.import, x.value),
-        };
+        for (p.names.of(p.groupOf(at).?.names)) |x| {
+            const value = x.now(p.numbers).?;
+            switch (x.kind) {
+                .call => unreachable,
+                .function => try w.function(value),
+                .constant => try w.name(.constant, value),
+                .global => try w.name(.global, value),
+                .thread => try w.name(.thread, value),
+                .import => try w.name(.import, value),
+            }
+        }
         return true;
     }
 
@@ -405,7 +449,7 @@ const Follow = struct {
             }
         };
         var n: usize = 0;
-        for (f.made.items) |x| if (f.program.calls[x.id] != none) {
+        for (f.made.items) |x| if (f.program.calls[f.program.at(x.id)] != none) {
             f.made.items[n] = x;
             n += 1;
         };

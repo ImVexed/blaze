@@ -18,10 +18,13 @@ pub const Goal = enum { build, speed, size };
 
 /// Where the front end has bodies from.
 pub const Origin = struct {
-    /// Names a file of bodies. What a row of it says never changes.
+    /// Names a file of bodies, and with it the lasting numbers. What a row of it says never changes.
     file: Key,
-    /// By function, the row with the same instructions, parameters and result, or the largest number.
+    /// By lasting number of a function, the row with the same instructions, parameters and result, or the largest number.
+    /// The row has lasting numbers and places.
     rows: []const u32,
+    /// Null if the module has the lasting ones.
+    numbers: ?*const ssa.Numbers = null,
 };
 
 pub const Options = struct {

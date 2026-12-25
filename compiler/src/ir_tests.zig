@@ -63,6 +63,7 @@ comptime {
     _ = @import("ir/ssa/frequency.zig");
     _ = @import("ir/ssa/interp.zig");
     _ = @import("ir/ssa/jobs.zig");
+    _ = @import("ir/ssa/numbers.zig");
     _ = @import("ir/ssa/order.zig");
     _ = @import("ir/ssa/placement.zig");
     _ = @import("ir/ssa/random.zig");
