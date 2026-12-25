@@ -2105,7 +2105,9 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         return null;
     }
     const footprint = now();
-    const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins, try taken(a, root, if (dest) |d| d.select else null));
+    const team: @import("../fast/team.zig").Team = .{ .pool = workers };
+    const reach: ?mono.footprint.Graph = if (!child and root.harness == ids.Def.none) null else try mono.footprint.graph(a, &q, root, .{ .module = &product.module, .owners = product.owners, .spans = product.spans, .threads = product.threads, .begins = product.begins }, team);
+    const tests: []const mono.footprint.Test = if (reach) |*g| try g.describe(a, general, team, if (child) null else try taken(a, root, if (dest) |d| d.select else null)) else &.{};
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     const goal = optimization.goal;

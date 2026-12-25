@@ -18,6 +18,15 @@ pub const Team = struct {
 
     /// Calls `func(ctx, lane, i)` once for each `i`. Lane numbers are below `size`.
     pub fn each(self: Team, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, usize) void) void {
+        return self.spread(batch, count, ctx, func);
+    }
+
+    /// The same for items that each cost far more than a lane needs to take the next one.
+    pub fn few(self: Team, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, usize) void) void {
+        return self.spread(1, count, ctx, func);
+    }
+
+    fn spread(self: Team, comptime at_once: usize, count: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), usize, usize) void) void {
         const p = self.pool orelse {
             for (0..count) |i| func(ctx, 0, i);
             return;
@@ -27,9 +36,9 @@ pub const Team = struct {
         p.parallelFor(p.threadCount(), &shared, struct {
             fn run(s: *Shared, lane: usize, _: *WorkerCtx) void {
                 while (true) {
-                    const start = s.next.fetchAdd(batch, .monotonic);
+                    const start = s.next.fetchAdd(at_once, .monotonic);
                     if (start >= s.count) return;
-                    for (start..@min(s.count, start + batch)) |i| func(s.ctx, lane, i);
+                    for (start..@min(s.count, start + at_once)) |i| func(s.ctx, lane, i);
                 }
             }
         }.run);
@@ -47,6 +56,9 @@ test "rust.session a team visits each item once" {
             _ = s[i].fetchAdd(1, .monotonic);
         }
     }.visit;
-    for ([_]Team{ .{}, .{ .pool = pool } }) |team| team.each(seen.len, @as([]std.atomic.Value(u8), &seen), visit);
-    for (&seen) |*s| try t.expectEqual(2, s.load(.monotonic));
+    for ([_]Team{ .{}, .{ .pool = pool } }) |team| {
+        team.each(seen.len, @as([]std.atomic.Value(u8), &seen), visit);
+        team.few(seen.len, @as([]std.atomic.Value(u8), &seen), visit);
+    }
+    for (&seen) |*s| try t.expectEqual(4, s.load(.monotonic));
 }
