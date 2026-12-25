@@ -52,7 +52,7 @@ const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, 
 const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
 
 /// What makes a check with no fault the last one until something changes.
-const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *const files.Witness };
+const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -472,9 +472,9 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const reading = now();
     var p = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer p.release();
-    if (p.plan.macros) |m| if (m.sawAll()) {
-        settling = null;
-    };
+    if (settling != null) try witness.macros(&p.plan);
+    // A macro can be the first to read a package.
+    if (p.plan.macros) |m| if (m.known()) |known| try known.keep();
     if (all) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
     if (all) |l| if (l.dependencies) |d| for (d.db.crates.unkept, 0..) |c, i| if (d.bodies.refusal(i)) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
