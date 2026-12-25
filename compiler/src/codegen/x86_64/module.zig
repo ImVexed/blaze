@@ -323,7 +323,17 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
             .landings = r.landings.items,
         });
         const functions = list.items;
-        out.unwind = tables.write(a, &out.bytes, 0, .x86_64, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
+        const together = 2048;
+        const parts = try a.alloc([]const tables.Function, std.math.divCeil(usize, functions.len, together) catch unreachable);
+        defer a.free(parts);
+        for (parts, 0..) |*part, i| part.* = functions[i * together ..][0..@min(together, functions.len - i * together)];
+        const lease = if (parallel) work_pool.acquireSharedPool() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.WorkerPoolUnavailable,
+        } else null;
+        defer if (lease) |owned| owned.release();
+        const team: @import("../../fast/team.zig").Team = .{ .pool = if (lease) |owned| owned.pool else null };
+        out.unwind = tables.write(a, team, &out.bytes, 0, .x86_64, out.fn_byte_offsets.items[id], parts) catch |err| return switch (err) {
             error.InvalidLanding => error.WrongAllocation,
             else => |e| e,
         };

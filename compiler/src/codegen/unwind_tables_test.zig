@@ -162,9 +162,16 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
         f.landings = list.items;
     }
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
-    const made = try tables.write(a, &bytes, at, .arm, functions[1].start, functions);
+    const made = try tables.write(a, .{}, &bytes, at, .arm, functions[1].start, &.{functions});
     try t.expect(made.pads);
     try t.expectEqual(at + bytes.items.len, made.frames + made.len);
+    // Several workers with parts of any size write the same.
+    const pool = try @import("../fast/work_pool.zig").WorkPool.init(t.allocator, t.io, 3);
+    defer pool.deinit();
+    var shared: std.ArrayListUnmanaged(u8) = .empty;
+    const again = try tables.write(a, .{ .pool = pool }, &shared, at, .arm, functions[1].start, &.{ functions[0..7], functions[7..7], functions[7..900], functions[900..] });
+    try t.expectEqualSlices(u8, bytes.items, shared.items);
+    try t.expectEqualDeep(made, again);
     const image = try a.alloc(u8, at + bytes.items.len);
     @memset(image[0..at], 0);
     @memcpy(image[at..], bytes.items);
@@ -242,7 +249,7 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
         .{ .start = 0, .end = 16, .frame = null, .landings = &.{.{ .returns = 1, .pad = 2, .catches = false }} },
     }) |bad| {
         var out: std.ArrayListUnmanaged(u8) = .empty;
-        try t.expectError(error.InvalidLanding, tables.write(a, &out, 16, .arm, 0, &.{bad}));
+        try t.expectError(error.InvalidLanding, tables.write(a, .{}, &out, 16, .arm, 0, &.{&.{bad}}));
     }
 }
 

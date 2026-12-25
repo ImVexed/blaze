@@ -288,6 +288,12 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
 
     const count = module.functions.items.len;
 
+    const lease = if (count >= 16) work_pool.acquireSharedPool() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.WorkerPoolUnavailable,
+    } else null;
+    defer if (lease) |owned| owned.release();
+    const team = if (lease) |owned| owned.pool else null;
     var functions: []const unwind_tables.Function = &.{};
     if (count != 0) {
         const order = try scratch.alloc(usize, count);
@@ -296,12 +302,6 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         if (masks) |table| for (table, module.functions.items) |*mask, *f| {
             mask.* = FULL_CALLER_SAVED | if (f.attrs.cold or f.attrs.noreturn_) frequency.rare else 0;
         };
-        const lease = if (count >= 16) work_pool.acquireSharedPool() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.WorkerPoolUnavailable,
-        } else null;
-        defer if (lease) |owned| owned.release();
-        const team = if (lease) |owned| owned.pool else null;
         const lanes = if (team) |pool| pool.threadCount() else 1;
         const workers = try scratch.alloc(std.heap.ArenaAllocator, lanes);
         // Only parallel workers require a thread-safe allocator.
@@ -428,7 +428,10 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     if (module.personality) |id| if (functions.len != 0) {
         if (id >= out.fn_byte_offsets.items.len) return error.InvalidFunctionReference;
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
-        var unwind = unwind_tables.write(scratch, &bytes, @intCast(out.words.items.len * 4), .arm, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
+        const together = 2048;
+        const parts = try scratch.alloc([]const unwind_tables.Function, std.math.divCeil(usize, functions.len, together) catch unreachable);
+        for (parts, 0..) |*part, i| part.* = functions[i * together ..][0..@min(together, functions.len - i * together)];
+        var unwind = unwind_tables.write(scratch, .{ .pool = team }, &bytes, @intCast(out.words.items.len * 4), .arm, out.fn_byte_offsets.items[id], parts) catch |err| return switch (err) {
             error.InvalidLanding => error.WrongAllocation,
             else => |e| e,
         };

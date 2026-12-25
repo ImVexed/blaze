@@ -4,6 +4,8 @@
 const std = @import("std");
 const common = @import("common.zig");
 const Landing = common.Landing;
+const Team = @import("../fast/team.zig").Team;
+const general = @import("../fast/general.zig").general;
 const Bytes = std.ArrayListUnmanaged(u8);
 const A = std.mem.Allocator;
 
@@ -87,7 +89,7 @@ const Out = struct {
     a: A,
     bytes: *Bytes,
     /// Of the first byte in the image.
-    base: u32,
+    base: usize,
 
     fn at(o: Out) usize {
         return o.base + o.bytes.items.len;
@@ -122,38 +124,133 @@ const Out = struct {
 };
 
 /// Appends the tables to `bytes`, whose first byte lies at `base` in the image. `personality` is the function
-/// that the unwinder asks about a frame with landing pads.
-pub fn write(a: A, bytes: *Bytes, base: u32, machine: Machine, personality: u32, functions: []const Function) Error!Tables {
-    const o: Out = .{ .a = a, .bytes = bytes, .base = base };
-    const entries = try a.alloc(Tables.Entry, functions.len);
+/// that the unwinder asks about a frame with landing pads. The functions are in order, in parts of a size for one worker.
+pub fn write(a: A, team: Team, bytes: *Bytes, base: u32, machine: Machine, personality: u32, functions: []const []const Function) Error!Tables {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const parts = try scratch.allocator().alloc(Part, functions.len);
+    var count: usize = 0;
+    for (functions) |list| count += list.len;
+    const entries = try a.alloc(Tables.Entry, count);
     errdefer a.free(entries);
-    const sites = try a.alloc(usize, functions.len);
-    defer a.free(sites);
-    var scratch: Bytes = .empty;
-    defer scratch.deinit(a);
+    const sites = try scratch.allocator().alloc(u32, count);
+    count = 0;
+    for (parts, functions) |*part, list| {
+        part.* = .{ .functions = list, .entries = entries[count..][0..list.len], .sites = sites[count..][0..list.len] };
+        count += list.len;
+    }
+    var w: Writer = .{ .machine = machine, .image = .{ .a = a, .bytes = bytes, .base = base }, .parts = parts };
     var out: Tables = .{ .entries = entries };
-    for (functions, sites) |f, *at| if (f.landings.len != 0) {
-        if (f.frame == null) return error.InvalidLanding;
-        out.pads = true;
-        at.* = o.at();
-        try callSites(o, &scratch, machine.unit, f);
-    };
-    try o.pad(8);
-    const start = o.at();
-    const plain = try shared(o, machine, null);
-    const landing = if (out.pads) try shared(o, machine, personality) else plain;
-    for (functions, entries, sites) |f, *entry, lsda| {
-        entry.* = .{ .function = f.start, .at = null };
-        const frame = f.frame orelse continue;
-        entry.at = std.math.cast(u32, o.at() - start) orelse return error.AdrOutOfRange;
+
+    try w.all(team, .sites);
+    for (parts) |part| out.pads = out.pads or part.pads;
+    try w.image.pad(8);
+    w.start = w.image.at();
+    w.plain = try shared(w.image, machine, null);
+    w.landing = if (out.pads) try shared(w.image, machine, personality) else w.plain;
+    try w.all(team, .frames);
+    try w.image.word(0);
+    out.frames = std.math.cast(u32, w.start) orelse return error.AdrOutOfRange;
+    out.len = std.math.cast(u32, w.image.at() - w.start) orelse return error.AdrOutOfRange;
+    return out;
+}
+
+/// Some functions that are neighbours, for one worker at a time.
+const Part = struct {
+    functions: []const Function,
+    entries: []Tables.Entry,
+    /// By function, where its call sites are in the image. Undefined for one without landing pads.
+    sites: []u32,
+    pads: bool = false,
+    /// What `measure` found, and where it goes.
+    len: usize = 0,
+    to: usize = 0,
+    failure: ?Error = null,
+};
+
+/// Writes each part twice: once to see how long it is, and then in its place. An address does not change a length.
+const Writer = struct {
+    machine: Machine,
+    image: Out,
+    parts: []Part,
+    /// In the image: the frames, and the two entries that they share.
+    start: usize = 0,
+    plain: usize = 0,
+    landing: usize = 0,
+    what: What = .sites,
+
+    const What = enum { sites, frames };
+
+    fn all(w: *Writer, team: Team, what: What) Error!void {
+        w.what = what;
+        team.few(w.parts.len, @as(*const Writer, w), measure);
+        try w.check();
+        const bytes = w.image.bytes;
+        var end = bytes.items.len;
+        for (w.parts) |*part| {
+            part.to = end;
+            end += part.len;
+        }
+        try bytes.resize(w.image.a, end);
+        team.few(w.parts.len, @as(*const Writer, w), place);
+        try w.check();
+    }
+
+    fn check(w: *const Writer) Error!void {
+        for (w.parts) |part| if (part.failure) |err| return err;
+    }
+
+    fn measure(w: *const Writer, _: usize, i: usize) void {
+        const part = &w.parts[i];
+        var bytes: Bytes = .empty;
+        defer bytes.deinit(general);
+        w.put(part, .{ .a = general, .bytes = &bytes, .base = w.image.base + w.image.bytes.items.len }) catch |err| {
+            part.failure = err;
+        };
+        part.len = bytes.items.len;
+    }
+
+    fn place(w: *const Writer, _: usize, i: usize) void {
+        const part = &w.parts[i];
+        var bytes: Bytes = .initBuffer(w.image.bytes.items[part.to..][0..part.len]);
+        // The room is there, so nothing asks this one.
+        w.put(part, .{ .a = .failing, .bytes = &bytes, .base = w.image.base + part.to }) catch |err| {
+            part.failure = err;
+        };
+        std.debug.assert(part.failure != null or bytes.items.len == part.len);
+    }
+
+    fn put(w: *const Writer, part: *Part, o: Out) Error!void {
+        switch (w.what) {
+            .sites => {
+                var scratch: Bytes = .empty;
+                defer scratch.deinit(general);
+                for (part.functions, part.sites) |f, *at| if (f.landings.len != 0) {
+                    if (f.frame == null) return error.InvalidLanding;
+                    part.pads = true;
+                    at.* = std.math.cast(u32, o.at()) orelse return error.AdrOutOfRange;
+                    try callSites(o, &scratch, w.machine.unit, f);
+                };
+            },
+            .frames => for (part.functions, part.entries, part.sites) |f, *entry, site| {
+                entry.* = .{ .function = f.start, .at = null };
+                const frame = f.frame orelse continue;
+                entry.at = std.math.cast(u32, o.at() - w.start) orelse return error.AdrOutOfRange;
+                try w.entryOf(o, f, frame, site);
+            },
+        }
+    }
+
+    /// Of one frame (an FDE).
+    fn entryOf(w: *const Writer, o: Out, f: Function, frame: *const Frame, site: u32) Error!void {
         const record = try o.open();
-        const cie = if (f.landings.len != 0) landing else plain;
+        const cie = if (f.landings.len != 0) w.landing else w.plain;
         try o.word(@intCast(o.at() - cie));
         try o.relative(f.start);
         try o.word(f.end - f.start);
         if (f.landings.len != 0) {
             try o.byte(4);
-            try o.relative(lsda);
+            try o.relative(site);
         } else try o.byte(0);
         try o.byte(cfa.def);
         try o.number(frame.base);
@@ -168,11 +265,7 @@ pub fn write(a: A, bytes: *Bytes, base: u32, machine: Machine, personality: u32,
         }
         try o.close(record);
     }
-    try o.word(0);
-    out.frames = std.math.cast(u32, start) orelse return error.AdrOutOfRange;
-    out.len = std.math.cast(u32, o.at() - start) orelse return error.AdrOutOfRange;
-    return out;
-}
+};
 
 /// What the entries of many frames share (a CIE). Gives its place in the image.
 fn shared(o: Out, machine: Machine, personality: ?u32) Error!usize {
@@ -200,7 +293,7 @@ fn shared(o: Out, machine: Machine, personality: ?u32) Error!usize {
 /// stretches between calls with a pad have entries too, whose pad is 0: a panic passes through.
 fn callSites(o: Out, scratch: *Bytes, unit: u32, f: Function) Error!void {
     scratch.clearRetainingCapacity();
-    const table: Out = .{ .a = o.a, .bytes = scratch, .base = 0 };
+    const table: Out = .{ .a = general, .bytes = scratch, .base = 0 };
     const end = f.end - f.start;
     var done: u32 = 0;
     var catches = false;
