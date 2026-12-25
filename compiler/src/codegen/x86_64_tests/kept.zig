@@ -474,6 +474,40 @@ test "x86 a build that follows the last program gives the program of a build tha
     try t.expect(followed > 80 and most > 10);
 }
 
+test "x86 a function that is in no row goes while one that it called changes" {
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var functions: [10]Function = @splat(.{
+        .body = .calls,
+        .n = 0,
+        .to = @splat(1),
+        .hint = false,
+        .cold = false,
+        .names = .{},
+    });
+    functions[1].body = .loop;
+    functions[0].to = @splat(9);
+    const trial: Trial = .{ .home = try dir.dir.realPathFileAlloc(t.io, ".", a), .target = .x86_64_linux };
+    var rows: Rows = .{};
+    defer rows.known.deinit(t.allocator);
+    var source: Source = try .of(a, &functions, .linux);
+    var hits: usize = 0;
+    const first = try source.module(a);
+    const then = try trial.options(a, &source, &rows);
+    @constCast(then.origin.?.rows)[9] = gone;
+    _ = try native.build(a, t.io, trial.home, trial.target, &first, &hits, then);
+    source.functions.items[0].to = @splat(1);
+    source.functions.items[1].n = 1;
+    for (&source.order) |*list| _ = list.orderedRemove(9);
+    const m = try source.module(a);
+    const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
+    const again = (try trial.follow(a, &m, try trial.options(a, &source, &rows))).?;
+    try t.expectEqualSlices(u8, fresh, try again.image.link(a, 0, "program"));
+}
+
 test "x86 an edit is seen through a function that only passes its call on" {
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
