@@ -32,6 +32,11 @@ pub threadlocal var always_in_test = false;
 
 /// Blocks times cuts of one function.
 const most_places = 1 << 22;
+/// Blocks of all the lives that are looked at in one function, which take a hundred bytes each.
+const most_lived = 1 << 20;
+/// Values and blocks that are looked at for one function, which takes a tenth of a second. The webs with less to win
+/// stay whole after that.
+const most_looks = 1 << 27;
 const most_limits = 12;
 /// Webs that give way for one.
 const most_victims = 8;
@@ -58,8 +63,12 @@ pub fn For(comptime Ra: type) type {
             const used = plan.placing.used;
             defer plan.placing.used = used;
             var search = try Search.init(a, plan) orelse return whole;
-            for (search.waiting) |w| try search.fill(w);
-            for (search.waiting) |w| try search.take(w);
+            defer search.scratch.deinit();
+            inline for (.{ Search.fill, Search.take }) |step| for (search.waiting) |w| {
+                if (search.lived > most_lived or search.looks > most_looks) break;
+                try step(&search, w);
+                _ = search.scratch.reset(.retain_capacity);
+            };
             if (search.cuts.items.len == 0) return whole;
             var edit: Edit = .{ .s = &search, .row = try a.alloc(u32, f.insts.len) };
             const parted = try edit.make();
@@ -115,6 +124,11 @@ pub fn For(comptime Ra: type) type {
             place: []u32,
             side: []u16,
             work: []u32,
+            /// What only the web that is looked at needs.
+            scratch: std.heap.ArenaAllocator,
+            /// The blocks of `lives`.
+            lived: usize = 0,
+            looks: usize = 0,
 
             const Read = struct { block: u32, often: u32, next: u32 };
 
@@ -161,6 +175,7 @@ pub fn For(comptime Ra: type) type {
                     .place = try a.alloc(u32, f.blocks.items.len),
                     .side = try a.alloc(u16, f.blocks.items.len),
                     .work = try a.alloc(u32, f.blocks.items.len),
+                    .scratch = .init(std.heap.smp_allocator),
                 };
                 @memset(self.of, NONE);
                 @memset(self.lives, null);
@@ -274,6 +289,8 @@ pub fn For(comptime Ra: type) type {
                 const life = try s.a.create(Life);
                 life.* = .{ .blocks = blocks.items, .inside = inside, .edges = edges.items };
                 s.lives[w] = life;
+                s.lived += life.blocks.len;
+                s.looks += life.blocks.len + spans.len;
                 return life;
             }
 
@@ -283,6 +300,7 @@ pub fn For(comptime Ra: type) type {
                 const f = s.f;
                 var count: u16 = 0;
                 const unseen = std.math.maxInt(u16);
+                s.looks += life.blocks.len;
                 for (life.blocks) |b| s.side[b] = if (s.plan.often[s.callOf(b)] >= limit) unseen else 0;
                 for (life.blocks) |b| {
                     if (s.side[b] != unseen) continue;
@@ -321,7 +339,7 @@ pub fn For(comptime Ra: type) type {
 
             /// What each side saves against memory.
             fn gains(s: *Search, life: *const Life, count: u16) ![]i64 {
-                const sums = try s.a.alloc(i64, count + 1);
+                const sums = try s.scratch.allocator().alloc(i64, count + 1);
                 @memset(sums, 0);
                 for (life.blocks, life.inside) |b, cost| sums[s.side[b]] += @intCast(cost);
                 for (life.edges) |e| {
@@ -339,32 +357,63 @@ pub fn For(comptime Ra: type) type {
                 return sums;
             }
 
-            /// The moments of `w` on `side`, and those at which the ways out of it store.
-            fn spansOf(s: *Search, w: Id, life: *const Life, side: u16) ![]const Span {
+            /// For each side up to `count`, the moments of `w` on it and those at which the ways out of it store.
+            fn spansOf(s: *Search, w: Id, life: *const Life, count: usize) ![]const []const Span {
                 const f = s.f;
+                const a = s.scratch.allocator();
                 const home = s.plan.alive.home;
-                var list: ArrayList(Span) = .empty;
-                for (s.plan.placing.webs.web[w].spans) |span| {
+                const spans = s.plan.placing.webs.web[w].spans;
+                s.looks += spans.len + life.blocks.len + life.edges.len + count;
+                const lists = try a.alloc(ArrayList(Span), count + 1);
+                @memset(lists, .empty);
+                for (spans) |span| {
+                    const from = 32 * @as(usize, span.chunk);
                     var bits = span.bits;
-                    var kept: u64 = 0;
-                    while (bits != 0) : (bits &= bits - 1) {
-                        const i = 32 * @as(usize, span.chunk) + @ctz(bits) / 2;
-                        if (s.side[home[@min(i, home.len - 1)]] == side) kept |= bits & (~bits + 1);
+                    while (bits != 0) {
+                        const i = from + @ctz(bits) / 2;
+                        const b = home[@min(i, home.len - 1)];
+                        const end = f.blocks.items[b].inst_end - from;
+                        const later = if (end >= 32) 0 else bits & @as(u64, std.math.maxInt(u64)) << @intCast(2 * end);
+                        const here = if (later == bits) bits else bits & ~later;
+                        bits &= ~here;
+                        const list = &lists[s.side[b]];
+                        if (s.side[b] == 0) continue;
+                        if (list.items.len != 0 and list.items[list.items.len - 1].chunk == span.chunk) {
+                            list.items[list.items.len - 1].bits |= here;
+                        } else try list.append(a, .{ .chunk = span.chunk, .bits = here });
                     }
-                    if (kept != 0) try list.append(s.a, .{ .chunk = span.chunk, .bits = kept });
                 }
+                const stores = try a.alloc(ArrayList(Span), count + 1);
+                @memset(stores, .empty);
                 for (life.edges) |e| {
-                    if (s.side[e.from] != side or s.side[e.to] == side or f.predsOf(e.to).len != 1) continue;
+                    const side = s.side[e.from];
+                    if (side == 0 or s.side[e.to] == side or f.predsOf(e.to).len != 1) continue;
                     for (f.blocks.items[e.to].inst_start..f.bodyOf(e.to) + 1) |i| {
-                        const one = [1]Span{.{
+                        try stores[side].append(a, .{
                             .chunk = @intCast(i / 32),
                             .bits = @as(u64, 3) << @intCast(2 * (i % 32)),
-                        }};
-                        const more = try alive_.join(s.a, list.items, &one);
-                        list = .fromOwnedSlice(@constCast(more));
+                        });
                     }
                 }
-                return list.items;
+                const out = try a.alloc([]const Span, count + 1);
+                for (out, lists, stores) |*to, list, more| {
+                    to.* = list.items;
+                    if (more.items.len == 0) continue;
+                    mem.sort(Span, more.items, {}, struct {
+                        fn before(_: void, x: Span, y: Span) bool {
+                            return x.chunk < y.chunk;
+                        }
+                    }.before);
+                    var n: usize = 1;
+                    for (more.items[1..]) |x| {
+                        if (more.items[n - 1].chunk == x.chunk) more.items[n - 1].bits |= x.bits else {
+                            more.items[n] = x;
+                            n += 1;
+                        }
+                    }
+                    to.* = try alive_.join(a, to.*, more.items[0..n]);
+                }
+                return out;
             }
 
             /// Different numbers of runs of the blocks that read or write, the highest first.
@@ -418,8 +467,9 @@ pub fn For(comptime Ra: type) type {
             const Offer = struct { net: i64, register: u5 };
 
             /// The register that is free for `spans` and costs least.
-            fn offer(s: *const Search, w: Id, k: u16, spans: []const Span, gain: i64) ?Offer {
+            fn offer(s: *Search, w: Id, k: u16, spans: []const Span, gain: i64) ?Offer {
                 const p = &s.plan.placing;
+                s.looks += Ra.MAX_REGS * spans.len + p.first_wish[w + 1] - p.first_wish[w];
                 const costs = p.prices(w, spans);
                 const moved = s.moves(w, k);
                 var best: ?Offer = null;
@@ -437,6 +487,7 @@ pub fn For(comptime Ra: type) type {
             fn fill(s: *Search, w: Id) !void {
                 if (!s.words(w)) return;
                 const life = try s.lifeOf(w);
+                const a = s.scratch.allocator();
                 var buffer: [most_limits]u32 = undefined;
                 var best: ?Cut = null;
                 var most: i64 = 0;
@@ -444,13 +495,14 @@ pub fn For(comptime Ra: type) type {
                     defer s.clear(life);
                     const count = try s.parts(life, limit);
                     const sums = try s.gains(life, count);
-                    const registers = try s.a.alloc(u5, count);
-                    const drop = try s.a.alloc(bool, count + 1);
+                    const registers = try a.alloc(u5, count);
+                    const drop = try a.alloc(bool, count + 1);
                     @memset(drop, true);
+                    const spans = try s.spansOf(w, life, count);
                     var net: i64 = 0;
                     for (1..count + 1) |k| {
                         if (sums[k] <= 0) continue;
-                        const x = s.offer(w, @intCast(k), try s.spansOf(w, life, @intCast(k)), sums[k]) orelse continue;
+                        const x = s.offer(w, @intCast(k), spans[k], sums[k]) orelse continue;
                         registers[k - 1] = x.register;
                         drop[k] = false;
                         net += x.net;
@@ -462,7 +514,7 @@ pub fn For(comptime Ra: type) type {
                             s.side[b] = 0;
                         }
                     }
-                    best = .{ .web = w, .side = try s.a.dupe(u16, s.side), .registers = registers };
+                    best = .{ .web = w, .side = try a.dupe(u16, s.side), .registers = registers };
                 }
                 const cut = best orelse return;
                 try s.commit(cut);
@@ -473,14 +525,18 @@ pub fn For(comptime Ra: type) type {
                 const p = &s.plan.placing;
                 @memcpy(s.side, cut.side);
                 defer @memset(s.side, 0);
-                for (cut.registers, 1..) |r, k| {
-                    const spans = try s.spansOf(cut.web, life, @intCast(k));
+                const all = try s.spansOf(cut.web, life, cut.registers.len);
+                for (cut.registers, all[1..]) |r, spans| {
                     if (spans.len == 0) continue;
                     p.used |= @as(u32, 1) << r;
                     for (spans) |x| p.taken[@as(usize, r) * p.chunks + x.chunk] |= x.bits;
                 }
                 s.of[cut.web] = @intCast(s.cuts.items.len);
-                try s.cuts.append(s.a, cut);
+                try s.cuts.append(s.a, .{
+                    .web = cut.web,
+                    .side = try s.a.dupe(u16, cut.side),
+                    .registers = try s.a.dupe(u5, cut.registers),
+                });
             }
 
             /// Takes a register from others for the part of `w` that wins most.
@@ -493,10 +549,11 @@ pub fn For(comptime Ra: type) type {
                     defer s.clear(life);
                     const count = try s.parts(life, limit);
                     const sums = try s.gains(life, count);
+                    const spans = try s.spansOf(w, life, count);
                     for (sums[1..], 1..) |gain, k| {
                         const net = if (best) |b| b.net else 0;
                         if (gain <= net) continue;
-                        const found = try s.theft(w, life, @intCast(k), gain, net) orelse continue;
+                        const found = try s.theft(w, spans[k], @intCast(k), gain, net) orelse continue;
                         best = found;
                     }
                 }
@@ -504,22 +561,21 @@ pub fn For(comptime Ra: type) type {
                 const p = &s.plan.placing;
                 for (x.victims[0..x.count]) |v| {
                     const theirs = try s.lifeOf(v);
-                    const side = try s.a.alloc(u16, s.f.blocks.items.len);
+                    const side = try s.scratch.allocator().alloc(u16, s.f.blocks.items.len);
                     @memset(side, 0);
                     for (theirs.blocks) |b| side[b] = @intFromBool(x.side[b] == 0);
                     for (p.webs.web[v].spans) |span| {
                         p.taken[@as(usize, x.register) * p.chunks + span.chunk] &= ~span.bits;
                     }
-                    try s.commit(.{ .web = v, .side = side, .registers = try s.a.dupe(u5, &.{x.register}) });
+                    try s.commit(.{ .web = v, .side = side, .registers = &.{x.register} });
                 }
-                try s.commit(.{ .web = w, .side = x.side, .registers = try s.a.dupe(u5, &.{x.register}) });
+                try s.commit(.{ .web = w, .side = x.side, .registers = &.{x.register} });
             }
 
             const Theft = struct { net: i64, register: u5, side: []const u16, victims: [most_victims]Id, count: usize };
 
-            fn theft(s: *Search, w: Id, life: *const Life, k: u16, gain: i64, least: i64) !?Theft {
+            fn theft(s: *Search, w: Id, spans: []const Span, k: u16, gain: i64, least: i64) !?Theft {
                 const p = &s.plan.placing;
-                const spans = try s.spansOf(w, life, k);
                 const costs = p.prices(w, spans);
                 const moved = s.moves(w, k);
                 var best: ?Theft = null;
@@ -534,7 +590,8 @@ pub fn For(comptime Ra: type) type {
                             .count = 0,
                         };
                         if (x.net <= bound) continue;
-                        const stolen = try s.a.alloc(u64, spans.len);
+                        s.looks += p.where.len;
+                        const stolen = try s.scratch.allocator().alloc(u64, spans.len);
                         for (spans, stolen) |span, *left| {
                             left.* = span.bits & p.taken[@as(usize, r) * p.chunks + span.chunk];
                         }
@@ -561,7 +618,7 @@ pub fn For(comptime Ra: type) type {
                     }
                 }
                 if (best) |*b| {
-                    const side = try s.a.alloc(u16, s.side.len);
+                    const side = try s.scratch.allocator().alloc(u16, s.side.len);
                     for (side, s.side) |*to, from| to.* = @intFromBool(from == k);
                     b.side = side;
                     for (b.victims[0..b.count]) |v| {
@@ -880,6 +937,39 @@ test "a value that waits through a loop gives its register to one that the loop 
             mem.count(ssa.Op, ops, &.{.phi}) > mem.count(ssa.Op, f.insts.items(.op), &.{.phi}));
     }
     try t.expect(split != 0);
+}
+
+test "a long function with many values in memory does not take all of it" {
+    const t = std.testing;
+    const arm = @import("aarch64/regalloc.zig");
+    const count = 1500;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var b = try ssa.SsaBuilder.init(arena.allocator(), "", &.{.ptr}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    var values: [count]Id = undefined;
+    for (&values, 0..) |*v, i| v.* = try b.load64(p, @intCast(8 * i));
+    // Each block reads one of them, and the last block reads them all.
+    var sum = try b.constU64(0);
+    for (values) |v| {
+        const more = try b.createBlock();
+        const next = try b.createBlock();
+        try b.branch(try b.load64(p, 0), more, next);
+        try b.sealBlock(more);
+        b.switchToBlock(more);
+        try b.store64(p, v, 0);
+        try b.jump(next);
+        try b.sealBlock(next);
+        b.switchToBlock(next);
+    }
+    for (values) |v| sum = try b.add(try b.bitXor(sum, v), v);
+    try b.ret(sum);
+    const f = try b.finish();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    _ = try arm.Splits.run(storage.allocator(), &f, .native, null);
+    try t.expect(storage.queryCapacity() < 1 << 28);
 }
 
 const Whole = @import("aarch64/regalloc.zig").Splits.Plan;
