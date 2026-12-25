@@ -3267,7 +3267,7 @@ fn checkedProgram(
             &input,
             &hits,
             .{
-                .origin = if (product.standing) |x| .{ .file = x.file, .rows = x.rows, .numbers = x.numbers } else null,
+                .origin = if (product.standing) |x| originOf(x) else null,
                 .goal = goal,
                 .name = if (dest) |d| d.file else root.options.name,
             },
@@ -3330,6 +3330,16 @@ fn checkedProgram(
         .product = product,
         .lower_ns = lowered - start,
         .native_ns = now() - lowered,
+    };
+}
+
+/// What the front end says of its files of bodies, for the machine code that is kept.
+pub fn originOf(x: mono.Standing) @import("../codegen/pack.zig").Origin {
+    return .{
+        .file = x.file,
+        .rows = x.rows,
+        .numbers = x.numbers,
+        .before = if (x.before) |old| .{ .file = old.file, .rows = old.rows } else null,
     };
 }
 

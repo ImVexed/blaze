@@ -342,20 +342,24 @@ pub const Session = struct {
         const count = s.origin.rows.len;
         const many = count / 8 + few;
         s.timer = .start();
-        if (try s.open(a, team, s.paths, s.origin.file, count)) |old| {
+        const now: pack.Origin.Before = .{ .file = s.origin.file, .rows = s.origin.rows };
+        for ([_]?pack.Origin.Before{ now, s.origin.before }, 0..) |maybe, n| {
+            const x = maybe orelse continue;
+            const old = try s.open(a, team, s.paths, x.file, count) orelse continue;
             var f: Follow = try .init(a, team, input, old, vectors, s.cpu);
             f.program.numbers = try s.both(a, input);
-            const edited = try f.compare(s.origin.rows) orelse return null;
+            const edited = try f.compare(x.rows) orelse return null;
             s.timer.lap("native follow compare");
-            if (edited.len <= many) {
-                if (f.since.popCount() + edited.len > many) {
-                    // All goes into the first file again.
-                    const third = try s.read(team, 2, Third, s.paths[2], s.origin.file);
-                    f.first = if (third) |x| .{ .file = x } else .none;
-                    f.whole = true;
+            if (edited.len > many) break;
+            if (n != 0 or f.since.popCount() + edited.len > many) {
+                // All goes into the first file again.
+                for (f.known, now.rows, 0..) |*known, row, i| {
+                    if (f.now(i) != null) known.row = row;
                 }
-                return try s.go(&f, edited, mode, lower);
+                f.first = if (try s.read(team, 2, Third, s.paths[2], x.file)) |third| .{ .file = third } else .none;
+                f.whole = true;
             }
+            return try s.go(&f, edited, mode, lower);
         }
         var x = try s.adopt(a, team, input) orelse return null;
         defer x.recipes.deinit();

@@ -556,6 +556,8 @@ const Rig = struct {
         /// `mono.Standing.file`, and how many functions are as a row there.
         about: [32]u8 = @splat(0),
         standing: usize = 0,
+        /// How many functions of the last program have their machine code still.
+        machine: usize = 0,
     };
 
     /// What is left for the next check, and what an earlier one left, only when `keeping`.
@@ -750,7 +752,7 @@ const Rig = struct {
             try meta.Child(@TypeOf(shelf)).close(x, mem, &product);
             // What comes next needs nothing of what the walk left.
             try t.expectEqual(0, shelf.?.room.capacity());
-            try rig.native(a, mem, &product);
+            said.machine = try rig.native(a, mem, &product);
             if (product.standing) |s| {
                 said.about = s.file;
                 for (s.rows) |row| said.standing += @intFromBool(row != std.math.maxInt(u32));
@@ -784,7 +786,7 @@ const Rig = struct {
     }
 
     /// The native part makes only the functions that this build has in no row, and those that see them.
-    fn native(rig: Rig, a: A, mem: A, product: *const mono.Product) !void {
+    fn native(rig: Rig, a: A, mem: A, product: *const mono.Product) !usize {
         const build = @import("../codegen/native.zig");
         const m = &product.module;
         if (product.standing) |x| {
@@ -824,13 +826,25 @@ const Rig = struct {
             }
         }
         var hits: usize = 0;
-        const target = @import("../codegen/executable.zig").Target.host orelse return;
+        const target = @import("../codegen/executable.zig").Target.host orelse return 0;
         const own = try build.build(mem, t.io, rig.root, target, m, &hits, .{
             .name = "app",
-            .origin = if (product.standing) |x| .{ .file = x.file, .rows = x.rows, .numbers = x.numbers } else null,
+            .origin = if (product.standing) |x| @import("commands.zig").originOf(x) else null,
         });
         const fresh = try build.emit(mem, target, m, .build);
         try t.expectEqualSlices(u8, try fresh.link(mem, 0, "app"), try own.link(mem, 0, "app"));
+        return hits;
+    }
+
+    /// The native part knows nothing any more by what it was made from.
+    fn forget(rig: Rig, a: A) !void {
+        const store = try fs.path.join(a, &.{ rig.root, ".blaze", "store", "program-1" });
+        var dir = try Io.Dir.cwd().openDir(t.io, store, .{ .iterate = true });
+        defer dir.close(t.io);
+        var list = dir.iterate();
+        while (try list.next(t.io)) |x| {
+            if (std.mem.endsWith(u8, x.name, ".recipes")) try dir.deleteFile(t.io, x.name);
+        }
     }
 };
 
@@ -1519,7 +1533,7 @@ test "rust.reuse a build that follows the last program can write all instances a
         for (values[0..edits]) |*x| x.* = n;
         var lib: Io.Writer.Allocating = .init(a);
         const w = &lib.writer;
-        for (values, 0..) |x, i| try w.print("fn f{d}(x:i32)->i32 {{x^{d}}}\n", .{ i, x });
+        for (values, 0..) |x, i| try w.print("#[inline(never)] fn f{d}(x:i32)->i32 {{x^{d}}}\n", .{ i, x });
         try w.print(
             "fn spare(x:i32)->i32 {{far(x)}} fn far(x:i32)->i32 {{x&3}}\npub fn all(x:i32)->i32 {{{s}",
             .{called},
@@ -1528,9 +1542,12 @@ test "rust.reuse a build that follows the last program can write all instances a
         try w.writeAll("}\n");
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.written() });
         const whole = try rig.run(a, false, true);
+        // The rows are all that the native part can go by, also where they are those of another file from now on.
+        if (n != 0) try rig.forget(a);
         const again = try rig.run(a, true, true);
         try t.expectEqualSlices(u8, whole.code, again.code);
         try t.expectEqualStrings(whole.data, again.data);
+        if (n != 0 and @import("builtin").cpu.arch == .x86_64) try t.expect(again.machine + edits >= values.len);
         try t.expectEqual(written != .same, again.renewed);
         if (n != 0) try t.expectEqualStrings("followed", again.walked orelse "followed");
         try t.expectEqual(written == .new, !std.mem.eql(u8, &first.about, &again.about));

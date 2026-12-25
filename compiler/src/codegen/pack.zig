@@ -26,6 +26,11 @@ pub const Origin = struct {
     rows: []const u32,
     /// Null if the module has the lasting ones.
     numbers: ?*const ssa.Numbers = null,
+    /// Where this build writes the file again: the one that it had, with the row of each function that is still the
+    /// same, by the same lasting numbers.
+    before: ?Before = null,
+
+    pub const Before = struct { file: Key, rows: []const u32 };
 };
 
 pub const Options = struct {

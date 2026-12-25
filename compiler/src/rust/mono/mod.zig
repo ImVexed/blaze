@@ -244,7 +244,15 @@ pub const Product = struct {
 /// `file` names a file of bodies and the numbers in it, which last from build to build. By lasting number of a
 /// function, `rows` has the row of that file with the same instructions, parameters and result, or the largest number. `numbers`
 /// says what the lasting ones are in the module, and is null where they are the module's own.
-pub const Standing = struct { file: [32]u8, rows: []const u32, numbers: ?*const ssa.Numbers = null };
+pub const Standing = struct {
+    file: [32]u8,
+    rows: []const u32,
+    numbers: ?*const ssa.Numbers = null,
+    /// Where this build writes the file again, the same of the one that it had. The numbers are the same.
+    before: ?Before = null,
+
+    pub const Before = struct { file: [32]u8, rows: []const u32 };
+};
 
 /// What the module does not say about itself.
 pub const LinkedProgram = struct {

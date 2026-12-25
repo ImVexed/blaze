@@ -287,6 +287,15 @@ pub fn locateRows(k: *const Kept, a: A, p: *Program, rows: ?[]const u32) !void {
     p.rows = out;
 }
 
+/// Names a first file, with the numbers of the program that it has them from.
+fn rowsOf(k: *const Kept, about: Key) Key {
+    var out: Key = undefined;
+    var h = std.crypto.hash.Blake3.init(.{});
+    for ([_]S{ &about, &k.root }) |x| h.update(x);
+    h.final(&out);
+    return out;
+}
+
 /// Which functions of `p` are as a row of the first file has them. `left`: what this build writes. Null where the
 /// numbers in that file are of no program that is known.
 pub fn standingIn(
@@ -299,10 +308,7 @@ pub fn standingIn(
     const new = if (left) |x| x.rows else null;
     const about, const numbers = if (new != null) .{ left.?.about, k.numbers } else .{ k.rows_id, k.heads[0][1] };
     for ([_]Key{ numbers, k.root }) |x| if (mem.allEqual(u8, &x, 0)) return null;
-    var file: Key = undefined;
-    var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]S{ &about, &k.root }) |x| h.update(x);
-    h.final(&file);
+    const file = rowsOf(k, about);
     if (k.followed != null) {
         var rows = k.standing.rows;
         if (new != null) {
@@ -310,7 +316,12 @@ pub fn standingIn(
             for (all, next.?.rows, 0..) |*to, row, i| to.* = if (next.?.there(i) == null) no_row else row;
             rows = all;
         }
-        return .{ .file = file, .rows = rows, .numbers = k.standing.numbers };
+        return .{
+            .file = file,
+            .rows = rows,
+            .numbers = k.standing.numbers,
+            .before = if (new == null) null else .{ .file = rowsOf(k, k.rows_id), .rows = k.standing.rows },
+        };
     }
     const linked = p.linked orelse return null;
     const rows = try a.alloc(u32, p.module.functions.items.len);

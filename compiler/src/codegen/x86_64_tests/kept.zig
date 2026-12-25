@@ -474,7 +474,16 @@ test "x86 a build that follows the last program gives the program of a build tha
                 .file = @splat(file),
                 .team = if (step % 2 == 0) .{} else .{ .pool = pool },
             };
-            const now = try trial.options(a, &source, &rows);
+            var now = try trial.options(a, &source, &rows);
+            // The front end writes its file again, in the same build.
+            if (step % 11 == 5) {
+                rows.known.clearRetainingCapacity();
+                const before = now.origin.?;
+                now = try trial.options(a, &source, &rows);
+                file += 1;
+                now.origin.?.file = @splat(file);
+                now.origin.?.before = .{ .file = before.file, .rows = before.rows };
+            }
             const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
             if (try trial.follow(a, &m, now)) |x| {
                 followed += 1;
@@ -490,6 +499,75 @@ test "x86 a build that follows the last program gives the program of a build tha
     // Most edits are small, so few builds are of all.
     errdefer debug.print("seed {d}: {d} builds followed, and one kept {d} functions\n", .{ seed, followed, most });
     try t.expect(followed > 200 and most > 10);
+}
+
+test "x86 a build knows its functions after the front end wrote its file again" {
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var storage: heap.ArenaAllocator = .init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var random: Random.DefaultPrng = .init(try ssa.testing.random.number("BLAZE_SEED") orelse 0);
+    const r = random.random();
+    var source: Source = try .init(a, r, 300, .linux);
+    var rows: Rows = .{};
+    defer rows.known.deinit(t.allocator);
+    var trial: Trial = .{ .home = try dir.dir.realPathFileAlloc(t.io, ".", a), .target = .x86_64_linux };
+    var hits: usize = 0;
+    var m = try source.module(a);
+    _ = try native.build(a, t.io, trial.home, trial.target, &m, &hits, try trial.options(a, &source, &rows));
+    var found: usize = 0;
+    var anew: usize = 0;
+    const steps = 24;
+    for (0..steps) |step| {
+        errdefer debug.print("step {d}\n", .{step});
+        debug.print("STEP {d}\n", .{step});
+        source.edit(r);
+        // Then the second file has some too.
+        if (step % 2 == 0) {
+            m = try source.module(a);
+            _ = (try trial.follow(a, &m, try trial.options(a, &source, &rows))).?;
+            source.edit(r);
+        }
+        m = try source.module(a);
+        const before = (try trial.options(a, &source, &rows)).origin.?;
+        rows.known.clearRetainingCapacity();
+        trial.file[0] += 1;
+        var now = try trial.options(a, &source, &rows);
+        now.origin.?.before = .{ .file = before.file, .rows = before.rows };
+        // Without the third file nothing is found by what it was made from.
+        const lost = step == steps - 1;
+        if (lost) {
+            var store = try dir.dir.openDir(t.io, ".blaze/store/program-1", .{ .iterate = true });
+            defer store.close(t.io);
+            var files = store.iterate();
+            while (try files.next(t.io)) |x| {
+                if (mem.endsWith(u8, x.name, ".recipes")) try store.deleteFile(t.io, x.name);
+            }
+        }
+        const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
+        const made = (try trial.follow(a, &m, now)).?;
+        try t.expectEqualSlices(u8, fresh, try made.image.link(a, 0, "program"));
+        now.origin.?.before = null;
+        const again = (try trial.follow(a, &m, now)).?;
+        try t.expectEqual(0, again.made);
+        try t.expectEqualSlices(u8, fresh, try again.image.link(a, 0, "program"));
+        if (lost) break;
+        // What it kept and what it made can be found that way too, by one that has no files yet. Not all: after an
+        // edit of a function that left nothing in a caller, that has its code still, and is made from something else.
+        now.name = try std.fmt.allocPrint(a, "another {d}", .{step});
+        now.origin.?.file[1] = 7;
+        const other = (try trial.follow(a, &m, now)).?;
+        if (other.made != 0) {
+            debug.print("other made {d} kept {d}\n", .{ other.made, other.kept });
+            for (source.functions.items, 0..) |f, i| debug.print("F {d} {t}/{d} {any} hint {} cold {} names {b}\n", .{ i, f.body, f.n, f.to, f.hint, f.cold, f.names.bits.mask });
+        }
+        found += other.kept;
+        anew += other.made;
+        try t.expectEqualSlices(u8, fresh, try other.image.link(a, 0, "program"));
+    }
+    errdefer debug.print("{d} found, {d} made again\n", .{ found, anew });
+    try t.expect(found > 100 and 50 * anew < found);
 }
 
 test "x86 an edit is seen through a function that only passes its call on" {
