@@ -236,8 +236,9 @@ pub fn prepare(a: A, input: *const ssa.Module) !ssa.Module {
 /// The functions of a build without a goal, as code is made from them. Each depends on nothing but itself and the callees
 /// that `opt.offers` names.
 pub fn prepareBuild(a: A, team: Team, input: *const ssa.Module, vectors: bool) !ssa.Module {
-    var view = try prepareFor(a, team, input, vectors);
-    try opt.finished.run(a, team, &view);
+    var view = input.*;
+    view.functions = try input.functions.clone(a);
+    try opt.finished.run(a, team, &view, vectors);
     return view;
 }
 

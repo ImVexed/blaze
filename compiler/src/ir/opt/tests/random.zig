@@ -105,7 +105,7 @@ test "small functions in place of their calls keep what random programs do" {
             const before = calls(m);
             var view = m.*;
             view.functions = try m.functions.clone(arena.allocator());
-            try @import("../finished.zig").run(arena.allocator(), .{}, &view);
+            try @import("../finished.zig").run(arena.allocator(), .{}, &view, true);
             for (m.functions.items, view.functions.items) |*f, *own| {
                 f.deinit(a);
                 f.* = try own.clone(a);

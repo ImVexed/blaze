@@ -41,14 +41,19 @@ fn small(f: *const F) bool {
     return !f.attrs.cold and !f.attrs.noreturn_ and !inliner.tails(f);
 }
 
-/// `a` is an arena. The columns of `module` are borrowed.
-pub fn run(a: A, team: Team, module: *ssa.Module) !void {
+/// `a` is an arena. The columns of `module` are borrowed. `vectors`: the code generator takes them as values.
+pub fn run(a: A, team: Team, module: *ssa.Module, vectors: bool) !void {
     const count = module.functions.items.len;
     var arena: heap.ArenaAllocator = .init(heap.smp_allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
     const circles: Circles = try .of(scratch, team, module.functions.items);
+    const own = try scratch.alloc(heap.ArenaAllocator, ssa.jobs.lanes(team.pool));
+    for (own) |*x| x.* = .init(heap.smp_allocator);
+    defer for (own) |*x| x.deinit();
     var work: Work = .{
+        .own = own,
+        .vectors = vectors,
         .module = module,
         .output = .{ .child = a },
         .circles = circles,
@@ -83,19 +88,23 @@ const Work = struct {
     graphs: []Graph,
     kinds: []Kind,
     failures: ssa.jobs.First(anyerror),
+    /// By lane, where the function is while it is worked on.
+    own: []heap.ArenaAllocator,
+    vectors: bool,
 
     fn one(w: *Work, i: usize, lane: usize, scratch: *ssa.jobs.Scratch) void {
         if (w.failures.skips(i)) return;
-        w.finish(i, scratch.allocator()) catch |err| w.failures.put(lane, i, err);
+        defer _ = w.own[lane].reset(.{ .retain_with_limit = 1 << 24 });
+        w.finish(i, w.own[lane].allocator(), scratch) catch |err| w.failures.put(lane, i, err);
     }
 
-    fn finish(w: *Work, i: usize, scratch: A) !void {
+    fn finish(w: *Work, i: usize, own: A, scratch: *ssa.jobs.Scratch) !void {
         const f = &w.module.functions.items[i];
         if (f.machine != null or f.blocks.items.len == 0) return;
         const trace = Trace.at(w.module.traces, i);
-        f.* = try f.clone(scratch);
-        if (f.insts.len <= 8192) try w.takeIn(i, scratch);
-        try pipeline.clean(f, scratch, trace);
+        f.* = try f.clone(own);
+        if (f.insts.len <= 8192) try w.takeIn(i, own, scratch.allocator());
+        _ = try pipeline.optimize(.release, own, f, scratch, &.{}, .{ .vectors = w.vectors }, trace);
         f.* = try f.clone(w.output.allocator());
         if (w.circles.of_[i] == none) return;
         const all = w.module.functions.items;
@@ -110,12 +119,12 @@ const Work = struct {
         return id < w.circles.of_.len and w.circles.of_[id] != none and w.circles.of_[id] != w.circles.of_[caller];
     }
 
-    fn takeIn(w: *Work, id: usize, scratch: A) !void {
+    fn takeIn(w: *Work, id: usize, own: A, scratch: A) !void {
         const module = w.module;
         const all = module.functions.items;
         const f = &all[id];
         if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) == null) return;
-        _ = try inliner.dropPads(scratch, scratch, module, id, &w.silent);
+        _ = try inliner.dropPads(own, scratch, module, id, &w.silent);
         const targets = f.insts.items(.aux);
         var sites: std.AutoHashMapUnmanaged(u32, u16) = .empty;
         var edges: ssa.remap.Edges = .{ .ops = f.insts.items(.op) };
@@ -159,7 +168,7 @@ const Work = struct {
             try selected.append(scratch, @intCast(site));
         }
         if (selected.items.len == 0) return;
-        try inliner.rewrite(scratch, scratch, module, id, added, w.leaves, w.graphs, selected.items, .owned);
+        try inliner.rewrite(own, scratch, module, id, added, w.leaves, w.graphs, selected.items, .owned);
     }
 };
 
