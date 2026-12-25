@@ -19,6 +19,7 @@ const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
+const lang = std.lang;
 
 /// The system the code is for: what C means there, and how its stack grows. A function or a call can
 /// name another convention.
@@ -710,7 +711,17 @@ const Lower = struct {
         if (!c.strict) {
             const vector_homes = @import("vector_homes.zig");
             const x86_vecs = @import("x86_64/vector_registers.zig");
-            const vec_bank = if (c.target() == .win64) x86_vecs.win64 else x86_vecs.sysv;
+            var vec_bank = if (c.target() == .win64) x86_vecs.win64 else x86_vecs.sysv;
+            // Scalars chose first. A register that one of them has anywhere is no home of a vector.
+            var scalars: u32 = 0;
+            for (allocation.locs) |loc| {
+                if (floats.xmmHome(loc)) |r| scalars |= @as(u32, 1) << r;
+            }
+            var free: std.ArrayList(u5) = try .initCapacity(c.tmp, vec_bank.order.len);
+            for (vec_bank.order) |r| {
+                if (scalars >> r & 1 == 0) free.appendAssumeCapacity(r);
+            }
+            vec_bank.order = free.items;
             const given = try vector_homes.registersFor(
                 vec_bank,
                 c.tmp,
@@ -1554,7 +1565,7 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var arena = try @import("jit.zig").JitArena.load(a, &code);
             defer arena.deinit();
-            const abi: std.lang.CallingConvention = if (mode == .native)
+            const abi: lang.CallingConvention = if (mode == .native)
                 .{ .x86_64_sysv = .{} }
             else
                 .{ .x86_64_win = .{} };
@@ -1814,7 +1825,7 @@ test "x86 keeps scalar f64 and f32 loops and chains in XMM registers on both ABI
             if (comptime @import("builtin").cpu.arch == .x86_64) {
                 var arena = try @import("jit.zig").JitArena.load(a, &code);
                 defer arena.deinit();
-                const abi: std.lang.CallingConvention = if (mode == .native)
+                const abi: lang.CallingConvention = if (mode == .native)
                     .{ .x86_64_sysv = .{} }
                 else
                     .{ .x86_64_win = .{} };
@@ -1876,7 +1887,7 @@ test "x86 handles FP pressure, Win64 callee-saved XMMs, f32/u16 reinterpret mask
             if (comptime @import("builtin").cpu.arch == .x86_64) {
                 var arena = try @import("jit.zig").JitArena.load(a, &code);
                 defer arena.deinit();
-                const abi: std.lang.CallingConvention = if (mode == .native)
+                const abi: lang.CallingConvention = if (mode == .native)
                     .{ .x86_64_sysv = .{} }
                 else
                     .{ .x86_64_win = .{} };
@@ -2193,7 +2204,10 @@ test "x86 a float and a vector that live in one loop have registers of their own
         if (comptime @import("builtin").cpu.arch == .x86_64) {
             var arena = try @import("jit.zig").JitArena.load(a, &code);
             defer arena.deinit();
-            const abi: std.lang.CallingConvention = if (mode == .native) .{ .x86_64_sysv = .{} } else .{ .x86_64_win = .{} };
+            const abi: lang.CallingConvention = if (mode == .native)
+                .{ .x86_64_sysv = .{} }
+            else
+                .{ .x86_64_win = .{} };
             const run = try arena.getFn(*const fn (*[4]u32, u64, f64) callconv(abi) f64, 0);
             var cell: [4]u32 align(16) = .{ 1, 2, 3, 4 };
             try t.expectEqual(12.0, run(&cell, 3, 1.5));
