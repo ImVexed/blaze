@@ -13,6 +13,7 @@ const std = @import("std");
 const host = @import("mod.zig");
 const native_tool = @import("native_tool.zig");
 const cache = @import("cache.zig");
+const runtimes = @import("runtimes.zig");
 const probes = @import("probes.zig");
 const libraries = @import("libraries.zig");
 const apple_sdk = @import("apple_sdk.zig");
@@ -43,6 +44,8 @@ pub const Tools = struct {
     libraries: []const libraries.Library = &.{},
     /// Whether the script builds for this machine, which may then answer for a library that `libraries` lacks.
     machine: bool = false,
+    /// Where `runtimes.zig` keeps what Zig builds for the links of all scripts.
+    runtimes: ?S = null,
 
     /// What a script can start.
     pub const names = native_tool.names ++ [_]S{ "rustc", "pkg-config" } ++ @import("../../base/names.zig").all;
@@ -103,6 +106,10 @@ pub const Broker = struct {
     answers: Io.Group = .init,
     /// The requests that someone answers now, by file name.
     taken: std.StringHashMapUnmanaged(void) = .empty,
+    /// The kinds of link that its cache has the runtime for.
+    linked: std.StringHashMapUnmanaged(void) = .empty,
+    /// Whether it builds its runtime itself, because that of all scripts could not be built.
+    alone: bool = false,
 
     const suffix = ".json";
     /// The requests that all scripts of this program have in work.
@@ -428,6 +435,7 @@ pub const Broker = struct {
 
     /// `more`: what only this command reads.
     pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !process.RunResult {
+        try b.runtime(a, command);
         if (@import("builtin").os.tag == .linux) {
             // Not in the script's output, and apart from those of other commands.
             const file = try fmt.allocPrint(a, "assembly-{d}.s", .{b.commands});
@@ -442,6 +450,39 @@ pub const Broker = struct {
         return b.job(a, cwd, command, more, null);
     }
 
+    /// Puts what a link needs into the cache, so that only the first script of all builds it.
+    fn runtime(b: *Broker, a: A, command: []const S) !void {
+        const dir = b.o.tools.runtimes orelse return;
+        const kind = try runtimes.Kind.of(a, command) orelse return;
+        if (b.alone or b.linked.contains(kind.name)) return;
+        const given = blk: {
+            b.lock.unlock(b.io);
+            defer b.lock.lockUncancelable(b.io);
+            break :blk try runtimes.give(a, b.io, dir, kind, try join(a, &.{ b.dir, "cache" }), Linker{ .b = b });
+        };
+        if (!given) {
+            b.alone = true;
+        } else {
+            try b.linked.put(b.kept.allocator(), try b.kept.allocator().dupe(u8, kind.name), {});
+        }
+    }
+
+    const Linker = struct {
+        b: *Broker,
+
+        pub fn link(l: Linker, a: A, source: S, out: S, store: S, command: []const S) !bool {
+            const ran = try l.b.confined(
+                a,
+                .{ .source = source, .out = out, .store = store },
+                source,
+                command,
+                &.{},
+                null,
+            );
+            return ran.term == .exited and ran.term.exited == 0;
+        }
+    };
+
     /// Both jobs share the command's output budget and report diagnostics in order.
     fn job(
         b: *Broker,
@@ -451,31 +492,46 @@ pub const Broker = struct {
         more: []const S,
         prior: ?process.RunResult,
     ) !process.RunResult {
+        const reads = try mem.concat(a, S, &.{ b.o.reads, more });
+        const store = try join(a, &.{ b.dir, "cache" });
+        // The other commands go on meanwhile.
+        b.lock.unlock(b.io);
+        defer b.lock.lockUncancelable(b.io);
+        return b.confined(a, .{ .source = b.o.source, .out = b.o.out, .store = store }, cwd, command, reads, prior);
+    }
+
+    const Place = struct { source: S, out: S, store: S };
+
+    /// Without the lock: it reads only what never changes.
+    fn confined(
+        b: *Broker,
+        a: A,
+        at: Place,
+        cwd: S,
+        command: []const S,
+        reads: []const S,
+        prior: ?process.RunResult,
+    ) !process.RunResult {
         const zig = try join(a, &.{ b.o.tools.zig, "zig" });
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
-        const store = try join(a, &.{ b.dir, "cache" });
         var args: ArrayList(S) = .empty;
         try args.appendSlice(
             a,
-            &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib },
+            &.{ b.o.worker, try host.Limits.tool.text(a), zig, at.source, at.out, "+tool", at.store, cwd, lib },
         );
-        try args.appendSlice(a, b.o.reads);
-        try args.appendSlice(a, more);
+        try args.appendSlice(a, reads);
         for ([_]S{
             "ZIG_GLOBAL_CACHE_DIR",
             "ZIG_LOCAL_CACHE_DIR",
             "TMPDIR",
             "ZIG_LIB_DIR",
-        }, [_]S{ store, store, store, lib }) |name, value| {
+        }, [_]S{ at.store, at.store, at.store, lib }) |name, value| {
             try args.append(a, try mem.concat(a, u8, &.{ name, "=", value }));
         }
         // The worker puts the program's own name in its place.
         try args.append(a, "--");
         try args.appendSlice(a, command);
         var clean = process.Environ.Map.init(a);
-        // The other commands go on meanwhile.
-        b.lock.unlock(b.io);
-        defer b.lock.lockUncancelable(b.io);
         var result = try process.run(a, b.io, .{
             .argv = args.items,
             .environ_map = &clean,
@@ -600,20 +656,82 @@ const Fixture = struct {
     }
 };
 
+/// A broker whose tools a shell script stands for. It gets what the supervisor of a tool gets.
+const Stand = struct {
+    arena: heap.ArenaAllocator,
+    tmp: testing.TmpDir,
+    root: S,
+
+    fn init(s: *Stand, worker: S) !void {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        s.* = .{ .arena = .init(testing.allocator), .tmp = testing.tmpDir(.{}), .root = undefined };
+        errdefer s.deinit();
+        s.root = try s.tmp.dir.realPathFileAlloc(testing.io, ".", s.arena.allocator());
+        try s.tmp.dir.createDirPath(testing.io, "source");
+        try s.tmp.dir.writeFile(testing.io, .{
+            .sub_path = "worker",
+            .data = worker,
+            .flags = .{ .permissions = .executable_file },
+        });
+    }
+
+    fn deinit(s: *Stand) void {
+        s.tmp.cleanup();
+        s.arena.deinit();
+    }
+
+    /// Lets one script ask for `commands` at once.
+    fn script(s: *Stand, name: S, commands: []const []const S) !void {
+        const a = s.arena.allocator();
+        const source = try join(a, &.{ s.root, "source" });
+        const out = try join(a, &.{ s.root, name });
+        try Dir.cwd().createDirPath(testing.io, out);
+        var b: Broker = try .init(a, testing.io, .{
+            .worker = try join(a, &.{ s.root, "worker" }),
+            .tools = .{
+                .zig = s.root,
+                .shims = s.root,
+                .digest = @splat(0),
+                .runtimes = try join(a, &.{ s.root, "runtimes" }),
+            },
+            .source = source,
+            .out = out,
+            .reads = &.{},
+            .env = &.{
+                .{ .name = "HOST", .value = "x86_64-unknown-linux-gnu" },
+                .{ .name = "TARGET", .value = "x86_64-unknown-linux-gnu" },
+            },
+            .probes = null,
+        });
+        defer b.deinit();
+        for (commands, 0..) |command, i| {
+            const request: native_tool.Request = .{ .program = command[0], .cwd = source, .args = command[1..] };
+            try b.ask.writeFile(testing.io, .{
+                .sub_path = try fmt.allocPrint(a, "{d}.json", .{i}),
+                .data = try fmt.allocPrint(a, "{f}", .{json.fmt(request, .{})}),
+            });
+        }
+        try b.start();
+        for (0..commands.len) |i| {
+            const file = try fmt.allocPrint(a, "{d}.status", .{i});
+            const status = while (true) {
+                break b.answer.readFileAlloc(testing.io, file, a, .unlimited) catch |err| {
+                    if (err != error.FileNotFound) return err;
+                    try Io.sleep(testing.io, .fromMilliseconds(5), .awake);
+                    continue;
+                };
+            };
+            try testing.expectEqualStrings("0", status);
+        }
+        b.finish();
+        try testing.expectEqual(null, b.failed);
+    }
+};
+
 test "rust.host the commands that a script starts at once run at once" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    try tmp.dir.createDirPath(testing.io, "source");
-    try tmp.dir.createDirPath(testing.io, "out");
-    // Stands for the supervisor of a tool. It ends well once another one is there.
-    try tmp.dir.writeFile(testing.io, .{
-        .sub_path = "worker",
-        .data =
+    var s: Stand = undefined;
+    // It ends well once another one is there.
+    try s.init(
         \\#!/bin/sh
         \\PATH=/usr/bin:/bin
         \\: > "$6/here-$$"
@@ -625,49 +743,36 @@ test "rust.host the commands that a script starts at once run at once" {
         \\done
         \\exit 1
         \\
-        ,
-        .flags = .{ .permissions = .executable_file },
-    });
-    const source = try join(a, &.{ root, "source" });
-    var b: Broker = try .init(a, testing.io, .{
-        .worker = try join(a, &.{ root, "worker" }),
-        .tools = .{ .zig = root, .shims = root, .digest = @splat(0) },
-        .source = source,
-        .out = try join(a, &.{ root, "out" }),
-        .reads = &.{},
-        .env = &.{
-            .{ .name = "HOST", .value = "x86_64-unknown-linux-gnu" },
-            .{ .name = "TARGET", .value = "x86_64-unknown-linux-gnu" },
-        },
-        .probes = null,
-    });
-    defer b.deinit();
-    const names = [_]S{ "one", "two" };
-    for (names) |name| {
-        const request: native_tool.Request = .{
-            .program = "cc",
-            .cwd = source,
-            .args = &.{ "-c", "a.c", "-o", "../out/a.o" },
-        };
-        try b.ask.writeFile(testing.io, .{
-            .sub_path = try mem.concat(a, u8, &.{ name, ".json" }),
-            .data = try fmt.allocPrint(a, "{f}", .{json.fmt(request, .{})}),
-        });
-    }
-    try b.start();
-    for (names) |name| {
-        const file = try mem.concat(a, u8, &.{ name, ".status" });
-        const status = while (true) {
-            break b.answer.readFileAlloc(testing.io, file, a, .unlimited) catch |err| {
-                if (err != error.FileNotFound) return err;
-                try Io.sleep(testing.io, .fromMilliseconds(5), .awake);
-                continue;
-            };
-        };
-        try testing.expectEqualStrings("0", status);
-    }
-    b.finish();
-    try testing.expectEqual(null, b.failed);
+    );
+    defer s.deinit();
+    const command: []const S = &.{ "cc", "-c", "a.c", "-o", "../out/a.o" };
+    try s.script("out", &.{ command, command });
+}
+
+test "rust.host what Zig builds for a link is built once for all scripts" {
+    var s: Stand = undefined;
+    // As Zig does, it builds a library and then its record, unless the cache has the record and all that it names.
+    try s.init(
+        \\#!/bin/sh
+        \\PATH=/usr/bin:/bin
+        \\root=${0%/*} store=$6
+        \\while [ "$1" != -- ]; do shift; done
+        \\case "$*" in *" -c "*) exit 0 ;; *-O*) kind=fast ;; *) kind=plain ;; esac
+        \\cd "$store" || exit 1
+        \\if ! [ -e h/$kind ] || ! [ -e b/$kind/source ]; then
+        \\    echo $kind >> "$root/built"
+        \\    mkdir -p h o/$kind b/$kind && : > b/$kind/source && echo $kind > o/$kind/lib && : > h/$kind
+        \\fi
+        \\[ "$(cat o/$kind/lib)" = $kind ] && : >> h/$kind || exit 1
+        \\case "$store" in "$root"/runtimes/*) ;; *) echo spoiled > o/$kind/lib ;; esac
+        \\
+    );
+    defer s.deinit();
+    try s.script("one", &.{ &.{ "cc", "-c", "a.c", "-o", "../one/a.o" }, &.{ "cc", "a.c", "-o", "../one/a" } });
+    try s.script("two", &.{ &.{ "cc", "a.c", "-o", "../two/a" }, &.{ "cc", "-O3", "-g", "a.c", "-o", "../two/b" } });
+    try s.script("six", &.{&.{ "cc", "-O1", "a.c", "-o", "../six/a" }});
+    const built = try s.tmp.dir.readFileAlloc(testing.io, "built", s.arena.allocator(), .limited(100));
+    try testing.expectEqualStrings("plain\nfast\n", built);
 }
 
 test "rust.host a confined script compiles C, twice with the same bytes" {

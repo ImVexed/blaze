@@ -197,6 +197,7 @@ pub const Store = struct {
             .zig = lines.first(),
             .shims = try self.tool(a, bin_folder),
             .digest = undefined,
+            .runtimes = try self.tool(a, "runtimes"),
         };
         const digest = lines.next() orelse return error.CorruptHostStore;
         if (digest.len != 64) return error.CorruptHostStore;
