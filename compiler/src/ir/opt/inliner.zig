@@ -3,6 +3,7 @@ const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Bitset = @import("../../fast/bitset.zig").Bitset;
+const Team = @import("../../fast/team.zig").Team;
 const Inst = ssa.Inst;
 const Module = ssa.Module;
 const PhiIncoming = ssa.PhiIncoming;
@@ -132,20 +133,49 @@ fn forwarded(f: *const ssa.Function, i: u32, funcs: []const ssa.Function, eligib
 
 /// Arena-backed view borrowing unchanged columns from the input. Always
 /// read a fixed set of callees per pass so traversal order cannot affect eligibility.
-pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
+pub fn inlineSingle(a: Allocator, team: Team, module: *const Module) !Module {
     var view = module.*;
     view.functions = try module.functions.clone(a);
-    const funcs = module.functions.items;
-    const eligible = try a.alloc(Replacement, funcs.len);
+    const eligible = try a.alloc(Replacement, module.functions.items.len);
     defer a.free(eligible);
-    for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
-    for (view.functions.items, 0..) |*caller, caller_id| {
+    var made: Made = undefined;
+    // The notes of a trace name the functions around it.
+    const workers: Team = if (module.traces == null) team else .{};
+    try made.init(a, workers);
+    defer made.deinit();
+    const singles: Singles = .{ .functions = module.functions.items, .eligible = eligible, .view = &view, .made = &made };
+    workers.each(eligible.len, &singles, Singles.find);
+    workers.each(eligible.len, &singles, Singles.replace);
+    try made.failures.check();
+    try Trace.capture(&view, "inline");
+    try nativeExpressions(a, workers, &made, &view);
+    return view;
+}
+
+const Made = ssa.jobs.Made(error{ OutOfMemory, InvalidRewrite });
+
+const Singles = struct {
+    functions: []const ssa.Function,
+    eligible: []Replacement,
+    view: *Module,
+    made: *Made,
+
+    fn find(s: *const Singles, _: usize, i: usize) void {
+        s.eligible[i] = singleOperation(&s.functions[i]);
+    }
+
+    fn replace(s: *const Singles, lane: usize, i: usize) void {
+        s.inCaller(s.made.allocator(lane), i) catch |err| s.made.failures.put(lane, i, err);
+    }
+
+    fn inCaller(s: *const Singles, a: Allocator, caller_id: usize) Allocator.Error!void {
+        const caller = &s.view.functions.items[caller_id];
         var shared = true;
         var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
         sites: while (edges.next(false)) |site| {
             const id = caller.insts.items(.aux)[site];
-            if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site) or caller.tailCall(site)) continue;
-            const f = &funcs[id];
+            if (id >= s.eligible.len or s.eligible[id] == .none or caller.unwinds(site) or caller.tailCall(site)) continue;
+            const f = &s.functions[id];
             const args = caller.callArgsOf(site);
             if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue;
             var map: [ssa.MAX_PARAMS + native_size]ValueId = undefined;
@@ -158,71 +188,92 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
                 const value = named(f, @intCast(i));
                 if (value <= args.len) map[i] = map[value];
             }
-            var result: Inst = switch (eligible[id]) {
+            var result: Inst = switch (s.eligible[id]) {
                 .none => unreachable,
                 .operation => |i| f.insts.get(i),
                 .param => |v| .{ .op = .copy, .ty = f.ret_type, .lhs = v },
-                .forward => |i| .{ .op = .copy, .ty = f.ret_type, .lhs = forwarded(f, i, funcs, eligible) orelse continue },
+                .forward => |i| .{ .op = .copy, .ty = f.ret_type, .lhs = forwarded(f, i, s.functions, s.eligible) orelse continue },
             };
             operands(&result, &map);
             if (shared) {
                 caller.insts = try caller.insts.clone(a);
                 shared = false;
             }
-            if (Trace.get(&view, caller_id)) |t| try t.insert(&view, id, site, f, site, site + 1, @intCast(site), eligible[id] != .forward);
+            if (Trace.get(s.view, caller_id)) |t| try t.insert(s.view, id, site, f, site, site + 1, @intCast(site), s.eligible[id] != .forward);
             caller.insts.set(site, result);
         }
     }
-    try Trace.capture(&view, "inline");
-    try nativeExpressions(a, &view);
-    return view;
-}
+};
 
 /// Tiny marked expressions can contain literals, reads and casts as
 /// well as the operation itself. Reuse the SSA remapper only for callers
 /// that need extra slots. The native view borrows all unchanged columns.
-fn nativeExpressions(a: Allocator, view: *Module) !void {
-    const funcs = view.functions.items;
-    var leaves = try Bitset.init(a, funcs.len);
+fn nativeExpressions(a: Allocator, team: Team, made: *Made, view: *Module) !void {
+    const count = view.functions.items.len;
+    const found = try a.alloc(bool, count);
+    defer a.free(found);
+    var leaves = try Bitset.init(a, count);
     defer leaves.deinit(a);
-    var any = false;
-    candidates: for (funcs, 0..) |*f, id| {
-        _ = nativeResult(f) orelse continue;
-        if (f.insts.len < @as(usize, f.param_count) + 4) continue;
+    const expressions: Expressions = .{ .view = view, .made = made, .found = found, .leaves = leaves };
+    team.each(count, &expressions, Expressions.find);
+    if (std.mem.findScalar(bool, found, true) == null) return;
+    for (found, 0..) |leaf, id| if (leaf) leaves.set(id);
+    team.each(count, &expressions, Expressions.replace);
+    try made.failures.check();
+}
+
+/// A worker changes the callers and reads the leaves, and no leaf is changed as a caller.
+const Expressions = struct {
+    view: *Module,
+    made: *Made,
+    found: []bool,
+    leaves: Bitset,
+
+    const most = 8192;
+
+    fn find(e: *const Expressions, _: usize, id: usize) void {
+        e.found[id] = isLeaf(&e.view.functions.items[id]);
+    }
+
+    fn isLeaf(f: *const ssa.Function) bool {
+        if (nativeResult(f) == null or f.insts.len < @as(usize, f.param_count) + 4) return false;
         for (f.blocks.items) |block| {
             for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| {
-                if (op != .param and !substitutable(op)) continue :candidates;
+                if (op != .param and !substitutable(op)) return false;
             }
         }
-        leaves.set(id);
-        any = true;
+        return true;
     }
-    if (!any) return;
-    const graphs = try a.alloc(Graph, funcs.len);
-    defer a.free(graphs);
-    @memset(graphs, .{ .refused = .size });
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
-    callers: for (funcs, 0..) |*caller, id| {
-        if (caller.insts.len > 8192 or leaves.get(id)) continue;
+
+    fn replace(e: *const Expressions, lane: usize, id: usize) void {
+        defer e.made.scratch(lane).reset();
+        e.inCaller(e.made.allocator(lane), e.made.scratch(lane).allocator(), id) catch |err| e.made.failures.put(lane, id, err);
+    }
+
+    fn inCaller(e: *const Expressions, a: Allocator, scratch: Allocator, id: usize) !void {
+        const funcs = e.view.functions.items;
+        const caller = &funcs[id];
+        if (caller.insts.len > most or e.found[id]) return;
+        var sites: std.ArrayList(u16) = .empty;
         var added: usize = 0;
         var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
         while (edges.next(false)) |site| {
-            if (refusal(id, funcs, site, leaves, graphs) != null) continue;
-            if (caller.attrs.cold) continue :callers;
-            const f = &funcs[caller.insts.items(.aux)[site]];
+            const callee = caller.insts.items(.aux)[site];
+            if (callee >= funcs.len or !e.found[callee] or refusal(id, funcs, site, e.leaves, &.{}) != null) continue;
+            if (caller.attrs.cold) return;
+            const f = &funcs[callee];
             const args = caller.callArgsOf(site);
-            if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) continue :callers;
-            for (args, 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) continue :callers;
+            if (args.len != f.param_count or caller.insts.items(.ty)[site] != f.ret_type) return;
+            for (args, 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return;
             // Charge even elided parameters against the growth budget.
             added += f.insts.len - 3;
-            if (added > 128) continue :callers;
+            if (added > 128) return;
+            try sites.append(scratch, @intCast(site));
         }
-        if (added == 0) continue;
-        _ = scratch.reset(.retain_capacity);
-        try rewrite(a, scratch.allocator(), view, id, added, leaves, graphs, null, .borrowed);
+        if (added == 0) return;
+        try rewrite(a, scratch, e.view, id, added, e.leaves, &.{}, sites.items, .borrowed);
     }
-}
+};
 
 /// Inlines straight-line leaves and small control-flow graphs
 /// directly at call sites across the module, returning the number of inlined call sites.
@@ -920,13 +971,13 @@ fn countOrder(trace: *Trace, c: Call, plain: ?call_graph.Refusal, copied: bool) 
     if (without != copied) trace.asked.changed += 1;
 }
 
-/// Why this call cannot be replaced by the body, whatever it would cost.
+/// Why this call cannot be replaced by the body, whatever it would cost. Only what is no leaf has a graph.
 fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, graphs: []const Graph) ?call_graph.Refusal {
     const caller = &funcs[id];
     const target = caller.insts.items(.aux)[site];
     if (caller.tailCall(site)) return .tail;
     if (target == id) return .recursion;
-    if (target >= graphs.len or funcs[target].blocks.items.len == 0) return .external;
+    if (target >= funcs.len or funcs[target].blocks.items.len == 0) return .external;
     // `dropPads` takes the pad from a callee that cannot unwind before this looks again.
     if (caller.unwinds(site) and leaves.get(target)) return .unwinds;
     const f = &funcs[target];
@@ -1617,7 +1668,7 @@ test "a copy that says something of a parameter does not stop the replacement of
     for (0..std.enums.values(Body).len) |callee| v = try b.call(@intCast(callee), .u64, &.{v});
     try b.ret(v);
     const caller = try m.addFunction(a, try b.finish());
-    const view = try inlineSingle(a, &m);
+    const view = try inlineSingle(a, .{}, &m);
     try ssa.validateModule(a, &view);
     const ops = view.functions.items[caller].insts.items(.op);
     try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .call));

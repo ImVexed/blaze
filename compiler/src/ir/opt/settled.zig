@@ -217,7 +217,7 @@ fn testFlag(a: A, second: enum { nothing, write, pass }, reached: enum { call, a
     try c.ret(try c.constTyped(.u32, 0));
     _ = try m.addFunction(a, try c.finish());
     m.entries = if (reached == .exported) &.{ 0, 1 } else &.{0};
-    try @import("reach.zig").run(a, &m, .functions);
+    try @import("reach.zig").run(a, .{}, &m, .functions);
     const n = try run(&m);
     const ops = m.functions.items[0].insts;
     var sum: u64 = 0;
@@ -270,7 +270,7 @@ test "settled: a static that is written only through its end is no constant, and
         // Alone it keeps the list in the program, and the store is in it.
         var alone = m;
         alone.functions = try m.functions.clone(a);
-        try @import("reach.zig").run(a, &alone, .all);
+        try @import("reach.zig").run(a, .{}, &alone, .all);
         const p = alone.data_pointers.items[0];
         try testing.expectEqualSlices(u8, &.{ 7, 0 }, alone.globals.items[p.target.global - 16 ..][0..2]);
 

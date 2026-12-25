@@ -289,7 +289,7 @@ fn machineFacts(a: A, db: *session.Database, answer: *rust_world.World, request:
     if (product.owners.len == 0) return;
     var sink: rust_world.machine.Sink = .{ .a = a, .o = o, .owners = product.owners, .arguments = args };
     const selected = try sink.select(request.definition);
-    try native.inspect(a, general, &product.module, selected, &sink);
+    try native.inspect(a, &product.module, selected, &sink);
     const decisions = sink.decisions.items;
     answer.table = try rust_world.machine.join(a, answer.table, decisions, request, cpu, goal);
     if (cache) |k| try rust_world.Decision.write(a, k, name, decisions);

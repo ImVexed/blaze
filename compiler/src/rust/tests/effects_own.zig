@@ -382,7 +382,7 @@ test "rust.ext_effects a trusted function is not folded, moved or dropped as a p
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}\n  {s}\n", .{ case[0], out.fault orelse "" });
         try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, case[0] }), null, &out, .blaze);
-        const view = try @import("../../codegen/native.zig").optimized(a, t.allocator, &out.module, .speed);
+        const view = try @import("../../codegen/native.zig").optimized(a, &out.module, .speed);
         var left: usize = 0;
         for (view.functions.items[out.entry].insts.items(.op)) |op| left += @intFromBool(op == .call or op == .call_indirect);
         try t.expectEqual(case[1], left);

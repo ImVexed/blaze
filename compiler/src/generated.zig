@@ -183,7 +183,7 @@ fn compare(p: *const Program, finding: *Finding) !void {
         };
         var phase = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer phase.deinit();
-        const view = try native.optimized(phase.allocator(), std.heap.page_allocator, &product.module, goal);
+        const view = try native.optimized(phase.allocator(), &product.module, goal);
         try execute(phase.allocator(), &view, row, finding);
     }
     for (std.enums.values(opt.OptLevel)) |level| {

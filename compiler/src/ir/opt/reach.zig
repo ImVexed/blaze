@@ -9,6 +9,8 @@ const ssa = @import("../ssa/mod.zig");
 const A = std.mem.Allocator;
 const Module = ssa.Module;
 const Piece = Module.Piece;
+const Team = @import("../../fast/team.zig").Team;
+const general = @import("../../fast/general.zig").general;
 
 pub const What = enum {
     /// Bodies, and the addresses in data that nobody can read any more.
@@ -19,13 +21,14 @@ pub const What = enum {
 
 /// `m` owns the list of its functions. All else may belong to someone else, and is replaced instead of changed.
 /// `a` is an arena.
-pub fn run(a: A, m: *Module, what: What) !void {
+pub fn run(a: A, team: Team, m: *Module, what: What) !void {
     if (!@import("../passes.zig").runs(.reach)) return;
     const entries = m.entries orelse return;
     std.debug.assert(entries.len != 0);
     var temp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer temp.deinit();
     var r: Reach = try .init(temp.allocator(), m);
+    r.team = team;
     try r.walk(entries);
     for (m.functions.items, r.functions) |*f, there| if (!there and !f.absent()) {
         f.* = .{ .name = f.name };
@@ -90,6 +93,163 @@ const Area = struct {
     }
 };
 
+const Found = union(enum) { function: u32, constant: u32, global: u32 };
+
+/// One worker, who marks what it reaches and keeps what it was the first to reach.
+const Walker = struct {
+    r: *Reach align(128),
+    found: std.ArrayList(Found) = .empty,
+    failure: ?Failure = null,
+
+    const Failure = error{ OutOfMemory, InvalidFunctionReference, InvalidSymbol, InvalidThreadLocal };
+
+    fn first(mark: *bool) bool {
+        return !@atomicLoad(bool, mark, .monotonic) and !@atomicRmw(bool, mark, .Xchg, true, .monotonic);
+    }
+
+    fn fix(w: *Walker) void {
+        @atomicStore(bool, &w.r.fixed, true, .monotonic);
+    }
+
+    fn function(w: *Walker, id: u32) Failure!void {
+        if (id >= w.r.functions.len) return error.InvalidFunctionReference;
+        if (first(&w.r.functions[id])) try w.found.append(general, .{ .function = id });
+    }
+
+    fn data(w: *Walker, global: bool, at: u32) Failure!void {
+        const x = w.r.area(global);
+        // The addresses outside all pieces stay in any case.
+        const i = x.find(at) orelse return w.fix();
+        if (first(&x.there[i])) try w.found.append(general, if (global) .{ .global = i } else .{ .constant = i });
+    }
+
+    /// The same for an address that does not say what it belongs to: also what ends there.
+    fn around(w: *Walker, global: bool, at: u32) Failure!void {
+        try w.data(global, at);
+        const x = w.r.area(global);
+        const i = x.find(at -| 1) orelse return;
+        if (x.pieces[i].at + x.pieces[i].len == at) try w.data(global, x.pieces[i].at);
+    }
+
+    fn import(w: *Walker, sym: u32) Failure!void {
+        if (sym >= w.r.imports.len) return error.InvalidSymbol;
+        if (!first(&w.r.imports[sym])) return;
+        // The program itself can define what it imports.
+        for (w.r.m.definitions.items) |d| if (d.sym == sym) switch (d.at) {
+            .code => |c| try w.function(c.function),
+            .global => |at| try w.around(true, at),
+        };
+    }
+
+    fn pointer(w: *Walker, p: ssa.DataPointer) Failure!void {
+        switch (p.target) {
+            .function => |id| try w.function(id),
+            .external => |to| try w.import(to.sym),
+            .rodata, .global => |at| if (p.object == ssa.NONE)
+                try w.around(p.target == .global, at)
+            else
+                try w.data(p.target == .global, p.object),
+        }
+    }
+
+    fn thread(w: *Walker, number: u32) Failure!void {
+        const r = w.r;
+        if (number >= r.threads.len) return error.InvalidThreadLocal;
+        if (!first(&r.threads[number])) return;
+        const start = r.m.threads.at + r.m.threads.offsets[number];
+        for (r.pointersIn(start, start + r.m.threads.shapes[number].len)) |p| try w.pointer(p);
+    }
+
+    fn roots(w: *Walker, entries: []const ssa.FnId) Failure!void {
+        const r = w.r;
+        const m = r.m;
+        for (entries) |id| try w.function(id);
+        if (m.personality) |id| try w.function(id);
+        for (r.constants.pieces) |p| if (p.kept) try w.data(false, p.at);
+        for (r.globals.pieces) |p| if (p.kept) try w.data(true, p.at);
+        for (m.data_pointers.items) |p| if (r.globals.holds(p.at) == null and !Reach.threaded(m.threads, p.at)) {
+            w.fix();
+            try w.pointer(p);
+        };
+        // By place, as they are made.
+        const slots = m.vtable_entries.items;
+        std.debug.assert(std.sort.isSorted(ssa.VtableEntry, slots, {}, struct {
+            fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
+                return x.rodata_offset < y.rodata_offset;
+            }
+        }.less));
+        for (slots) |s| if (r.constants.holds(s.rodata_offset) == null) {
+            w.fix();
+            try w.function(s.callee);
+        };
+    }
+
+    fn visit(w: *Walker, found: Found) Failure!void {
+        const r = w.r;
+        switch (found) {
+            .function => |id| try w.body(&r.m.functions.items[id]),
+            .global => |i| {
+                const p = r.globals.pieces[i];
+                for (r.pointersIn(p.at, p.at + p.len)) |x| try w.pointer(x);
+            },
+            .constant => |i| {
+                const p = r.constants.pieces[i];
+                const slots = r.m.vtable_entries.items;
+                const start = std.sort.lowerBound(ssa.VtableEntry, slots, p.at, struct {
+                    fn order(at: u32, s: ssa.VtableEntry) std.math.Order {
+                        return std.math.order(at, s.rodata_offset);
+                    }
+                }.order);
+                for (slots[start..]) |s| {
+                    if (s.rodata_offset >= p.at + p.len) break;
+                    try w.function(s.callee);
+                }
+            },
+        }
+    }
+
+    fn body(w: *Walker, f: *const ssa.Function) Failure!void {
+        if (f.machine) |x| return w.machine(x);
+        const lhs = f.insts.items(.lhs);
+        const aux = f.insts.items(.aux);
+        for (f.insts.items(.op), 0..) |op, i| switch (op) {
+            .call, .fn_ptr => try w.function(aux[i]),
+            .str_ptr, .global_addr => try w.data(op == .global_addr, lhs[i]),
+            .extern_addr => try w.import(lhs[i]),
+            .thread_addr => try w.thread(lhs[i]),
+            else => {},
+        };
+    }
+
+    fn machine(w: *Walker, x: *const ssa.Machine) Failure!void {
+        for (x.refs) |ref| switch (ref.kind) {
+            .call, .function => |id| try w.function(id),
+            .external => |sym| {
+                try w.import(sym);
+                w.fix();
+            },
+            .rodata, .global => |at| {
+                try w.around(ref.kind == .global, at);
+                w.fix();
+            },
+            // Its number and its distance stand in the bytes of the code.
+            .thread => |t| {
+                try w.thread(t.number);
+                w.fix();
+            },
+        };
+        for (x.fields) |field| {
+            w.fix();
+            switch (field.target) {
+                .global => |at| try w.around(true, at),
+                .symbol => |sym| try w.import(sym),
+                .thread => |t| try w.thread(t.number),
+                .code, .absolute, .tls_index => {},
+            }
+        }
+    }
+};
+
 const Reach = struct {
     a: A,
     m: *Module,
@@ -98,9 +258,9 @@ const Reach = struct {
     threads: []bool,
     constants: Area,
     globals: Area,
-    work: std.ArrayList(union(enum) { function: u32, constant: u32, global: u32 }) = .empty,
     /// Something here holds a place that cannot change: compiled C, assembly, or an address in no piece.
     fixed: bool,
+    team: Team = .{},
 
     fn init(a: A, m: *Module) !Reach {
         const r: Reach = .{
@@ -124,63 +284,6 @@ const Reach = struct {
         return if (global) &r.globals else &r.constants;
     }
 
-    fn function(r: *Reach, id: u32) !void {
-        if (id >= r.functions.len) return error.InvalidFunctionReference;
-        if (r.functions[id]) return;
-        r.functions[id] = true;
-        try r.work.append(r.a, .{ .function = id });
-    }
-
-    fn data(r: *Reach, global: bool, at: u32) !void {
-        const x = r.area(global);
-        // The addresses outside all pieces stay in any case.
-        const i = x.find(at) orelse {
-            r.fixed = true;
-            return;
-        };
-        if (x.there[i]) return;
-        x.there[i] = true;
-        try r.work.append(r.a, if (global) .{ .global = i } else .{ .constant = i });
-    }
-
-    /// The same for an address that does not say what it belongs to: also what ends there.
-    fn around(r: *Reach, global: bool, at: u32) !void {
-        try r.data(global, at);
-        const x = r.area(global);
-        const i = x.find(at -| 1) orelse return;
-        if (x.pieces[i].at + x.pieces[i].len == at) try r.data(global, x.pieces[i].at);
-    }
-
-    fn import(r: *Reach, sym: u32) !void {
-        if (sym >= r.imports.len) return error.InvalidSymbol;
-        if (r.imports[sym]) return;
-        r.imports[sym] = true;
-        // The program itself can define what it imports.
-        for (r.m.definitions.items) |d| if (d.sym == sym) switch (d.at) {
-            .code => |c| try r.function(c.function),
-            .global => |at| try r.around(true, at),
-        };
-    }
-
-    fn pointer(r: *Reach, p: ssa.DataPointer) !void {
-        switch (p.target) {
-            .function => |id| try r.function(id),
-            .external => |to| try r.import(to.sym),
-            .rodata, .global => |at| if (p.object == ssa.NONE)
-                try r.around(p.target == .global, at)
-            else
-                try r.data(p.target == .global, p.object),
-        }
-    }
-
-    fn thread(r: *Reach, number: u32) !void {
-        if (number >= r.threads.len) return error.InvalidThreadLocal;
-        if (r.threads[number]) return;
-        r.threads[number] = true;
-        const start = r.m.threads.at + r.m.threads.offsets[number];
-        for (r.pointersIn(start, start + r.m.threads.shapes[number].len)) |p| try r.pointer(p);
-    }
-
     fn pointersIn(r: *const Reach, start: usize, end: usize) []const ssa.DataPointer {
         const list = r.m.data_pointers.items;
         const order = struct {
@@ -198,86 +301,36 @@ const Reach = struct {
     }
 
     fn walk(r: *Reach, entries: []const ssa.FnId) !void {
-        const m = r.m;
-        for (entries) |id| try r.function(id);
-        if (m.personality) |id| try r.function(id);
-        for (r.constants.pieces, 0..) |p, i| if (p.kept) try r.data(false, r.constants.pieces[i].at);
-        for (r.globals.pieces, 0..) |p, i| if (p.kept) try r.data(true, r.globals.pieces[i].at);
-        for (m.data_pointers.items) |p| if (r.globals.holds(p.at) == null and !threaded(m.threads, p.at)) {
-            r.fixed = true;
-            try r.pointer(p);
-        };
-        // By place, as they are made.
-        const slots = m.vtable_entries.items;
-        std.debug.assert(std.sort.isSorted(ssa.VtableEntry, slots, {}, struct {
-            fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
-                return x.rodata_offset < y.rodata_offset;
-            }
-        }.less));
-        for (slots) |s| if (r.constants.holds(s.rodata_offset) == null) {
-            r.fixed = true;
-            try r.function(s.callee);
-        };
+        const walkers = try r.a.alloc(Walker, r.team.size());
+        @memset(walkers, .{ .r = r });
+        defer for (walkers) |*w| w.found.deinit(general);
+        try walkers[0].roots(entries);
+        var work: std.ArrayList(Found) = .empty;
         // Ends, as each function and each piece comes in once.
-        while (r.work.pop()) |next| switch (next) {
-            .function => |id| try r.body(&m.functions.items[id]),
-            .global => |i| {
-                const p = r.globals.pieces[i];
-                for (r.pointersIn(p.at, p.at + p.len)) |x| try r.pointer(x);
-            },
-            .constant => |i| {
-                const p = r.constants.pieces[i];
-                const first = std.sort.lowerBound(ssa.VtableEntry, slots, p.at, struct {
-                    fn order(at: u32, s: ssa.VtableEntry) std.math.Order {
-                        return std.math.order(at, s.rodata_offset);
-                    }
-                }.order);
-                for (slots[first..]) |s| {
-                    if (s.rodata_offset >= p.at + p.len) break;
-                    try r.function(s.callee);
-                }
-            },
-        };
-    }
-
-    fn body(r: *Reach, f: *const ssa.Function) !void {
-        if (f.machine) |x| {
-            for (x.refs) |ref| switch (ref.kind) {
-                .call, .function => |id| try r.function(id),
-                .external => |sym| {
-                    try r.import(sym);
-                    r.fixed = true;
-                },
-                .rodata, .global => |at| {
-                    try r.around(ref.kind == .global, at);
-                    r.fixed = true;
-                },
-                // Its number and its distance stand in the bytes of the code.
-                .thread => |t| {
-                    try r.thread(t.number);
-                    r.fixed = true;
-                },
-            };
-            for (x.fields) |field| {
-                r.fixed = true;
-                switch (field.target) {
-                    .global => |at| try r.around(true, at),
-                    .symbol => |sym| try r.import(sym),
-                    .thread => |t| try r.thread(t.number),
-                    .code, .absolute, .tls_index => {},
-                }
+        while (true) {
+            work.clearRetainingCapacity();
+            for (walkers) |*w| {
+                try work.appendSlice(r.a, w.found.items);
+                w.found.clearRetainingCapacity();
             }
-            return;
+            if (work.items.len == 0) return;
+            const Round = struct {
+                walkers: []Walker,
+                work: []const Found,
+
+                fn visit(round: *const @This(), lane: usize, i: usize) void {
+                    const w = &round.walkers[lane];
+                    w.visit(round.work[i]) catch |err| {
+                        w.failure = err;
+                    };
+                }
+            };
+            const round: Round = .{ .walkers = walkers, .work = work.items };
+            // Few are done before a team has woken.
+            const team: Team = if (work.items.len < 256) .{} else r.team;
+            team.each(work.items.len, &round, Round.visit);
+            for (walkers) |w| if (w.failure) |err| return err;
         }
-        const lhs = f.insts.items(.lhs);
-        const aux = f.insts.items(.aux);
-        for (f.insts.items(.op), 0..) |op, i| switch (op) {
-            .call, .fn_ptr => try r.function(aux[i]),
-            .str_ptr, .global_addr => try r.data(op == .global_addr, lhs[i]),
-            .extern_addr => try r.import(lhs[i]),
-            .thread_addr => try r.thread(lhs[i]),
-            else => {},
-        };
     }
 
     fn slotStays(r: *const Reach, s: ssa.VtableEntry) bool {
@@ -418,21 +471,41 @@ const Reach = struct {
             try m.pieces.append(a, own);
         };
 
-        for (m.functions.items) |*f| {
-            const names = for (f.insts.items(.op)) |op| switch (op) {
-                .str_ptr, .global_addr, .extern_addr, .thread_addr => break true,
-                else => {},
-            } else false;
-            if (!names) continue;
-            f.insts = try f.insts.clone(a);
-            for (f.insts.items(.op), f.insts.items(.lhs)) |op, *lhs| switch (op) {
-                .str_ptr => lhs.* = moved(r.constants, lhs.*),
-                .global_addr => lhs.* = moved(r.globals, lhs.*),
-                .extern_addr => lhs.* = syms[lhs.*],
-                .thread_addr => lhs.* = locals[lhs.*],
-                else => {},
-            };
-        }
+        var made: ssa.jobs.Made(A.Error) = undefined;
+        try made.init(a, r.team);
+        defer made.deinit();
+        const rename: Rename = .{ .r = r, .functions = m.functions.items, .made = &made, .syms = syms, .locals = locals };
+        r.team.each(m.functions.items.len, &rename, Rename.function);
+        try made.failures.check();
+    }
+};
+
+/// Gives the functions the new places of what they name.
+const Rename = struct {
+    r: *const Reach,
+    functions: []ssa.Function,
+    made: *ssa.jobs.Made(A.Error),
+    syms: []const u32,
+    locals: []const u32,
+
+    fn function(n: *const Rename, lane: usize, i: usize) void {
+        n.instructions(n.made.allocator(lane), &n.functions[i]) catch |err| n.made.failures.put(lane, i, err);
+    }
+
+    fn instructions(n: *const Rename, a: A, f: *ssa.Function) A.Error!void {
+        const names = for (f.insts.items(.op)) |op| switch (op) {
+            .str_ptr, .global_addr, .extern_addr, .thread_addr => break true,
+            else => {},
+        } else false;
+        if (!names) return;
+        f.insts = try f.insts.clone(a);
+        for (f.insts.items(.op), f.insts.items(.lhs)) |op, *lhs| switch (op) {
+            .str_ptr => lhs.* = Reach.moved(n.r.constants, lhs.*),
+            .global_addr => lhs.* = Reach.moved(n.r.globals, lhs.*),
+            .extern_addr => lhs.* = n.syms[lhs.*],
+            .thread_addr => lhs.* = n.locals[lhs.*],
+            else => {},
+        };
     }
 };
 
@@ -503,10 +576,10 @@ test "reach: functions stay that calls, addresses, tables, data, imports and thr
     try testFunction(a, &m, 3, &.{ .{ .import = sym }, .{ .thread = 1 } });
     for (4..11) |i| try testFunction(a, &m, i, &.{});
 
-    try run(a, &m, .functions);
+    try run(a, .{}, &m, .functions);
     for (m.functions.items) |*f| try testing.expect(!f.absent());
     m.entries = &.{0};
-    try run(a, &m, .functions);
+    try run(a, .{}, &m, .functions);
     for (m.functions.items, 0..) |*f, i| try testing.expectEqual(i == 2 or i > 8, f.absent());
     try testing.expectEqual(3, m.vtable_entries.items.len);
     try testing.expectEqual(2, m.data_pointers.items.len);
@@ -538,7 +611,7 @@ test "reach: data that stays closes up, keeps its alignment and is named by its 
     m.entries = &.{0};
     const input = m;
     m.functions = try m.functions.clone(a);
-    try run(a, &m, .all);
+    try run(a, .{}, &m, .all);
     try ssa.validateModule(a, &m);
     // The kept product still reads the columns that this view borrowed.
     try testing.expectEqual(x, testPlace(&input, 0, .str_ptr));
@@ -578,7 +651,7 @@ test "reach: a thread-local that only C names stays with its number and its firs
     _ = try m.addFunction(a, .{ .name = "assembly", .machine = &code });
     for (2..4) |i| try testFunction(a, &m, @intCast(i), &.{});
     m.entries = &.{0};
-    try run(a, &m, .all);
+    try run(a, .{}, &m, .all);
     try testing.expectEqual(2, m.threads.offsets.len);
     try testing.expectEqual(1, refs[0].kind.thread.number);
     try testing.expectEqual(1, m.data_pointers.items.len);
@@ -599,7 +672,7 @@ test "reach: a thread-local keeps its addresses when the globals in front of it 
         try testFunction(a, &m, 0, &.{.{ .thread = 0 }});
         for (1..3) |i| try testFunction(a, &m, @intCast(i), &.{});
         m.entries = &.{0};
-        try run(a, &m, .all);
+        try run(a, .{}, &m, .all);
         try testing.expectEqual(1, m.threads.offsets.len);
         try testing.expectEqual(1, m.data_pointers.items.len);
         try testing.expectEqual(1, m.data_pointers.items[0].target.function);
@@ -624,10 +697,10 @@ test "reach: used data, C and named sections keep every place" {
     var plain = m;
     plain.functions = try m.functions.clone(a);
     plain.functions.items[1].machine = null;
-    try run(a, &m, .all);
+    try run(a, .{}, &m, .all);
     try testing.expectEqual(text, testPlace(&m, 0, .str_ptr));
     try testing.expectEqual(used, refs[0].kind.global);
-    try run(a, &plain, .all);
+    try run(a, .{}, &plain, .all);
     try testing.expectEqual(0, testPlace(&plain, 0, .str_ptr));
     try testing.expectEqualStrings("used", plain.globals.items[plain.pieces.items[1].at..][0..4]);
 }

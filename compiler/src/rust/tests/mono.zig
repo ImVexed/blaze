@@ -357,7 +357,7 @@ test "rust.mono native single operation inlining respects inline attributes and 
         });
         var out: Product = .{};
         try single(a, src, null, &out);
-        const view = try @import("../../ir/opt.zig").inlineSingle(a, &out.module);
+        const view = try @import("../../ir/opt.zig").inlineSingle(a, .{}, &out.module);
         const Op = @import("../../ir/ssa/mod.zig").Op;
         try t.expectEqual(2, std.mem.countScalar(Op, out.module.functions.items[out.entry].insts.items(.op), .call));
         const ops = view.functions.items[out.entry].insts.items(.op);
@@ -391,7 +391,7 @@ test "rust.mono native pure expressions survive repeated arguments and branches"
     const main = out.module.functions.items[out.entry].insts;
     const call = std.mem.indexOfScalar(Op, main.items(.op), .call) orelse return error.MissingProbe;
     const probe = main.items(.aux)[call];
-    const view = try @import("../../ir/opt.zig").inlineSingle(a, &out.module);
+    const view = try @import("../../ir/opt.zig").inlineSingle(a, .{}, &out.module);
     try t.expectEqual(3, std.mem.countScalar(Op, out.module.functions.items[probe].insts.items(.op), .call));
     try t.expectEqual(1, std.mem.countScalar(Op, view.functions.items[probe].insts.items(.op), .call));
     var image = try @import("../../codegen/tests/calling.zig").publish(a, &view);
@@ -421,7 +421,7 @@ test "rust.mono native projection through a forwarded call preserves argument or
         });
         var out: Product = .{};
         try single(a, src, null, &out);
-        const view = try @import("../../ir/opt.zig").inlineSingle(a, &out.module);
+        const view = try @import("../../ir/opt.zig").inlineSingle(a, .{}, &out.module);
         const ops = view.functions.items[out.entry].insts.items(.op);
         try t.expectEqual(case[1], std.mem.countScalar(Op, ops, .call));
         var image = try @import("../../codegen/tests/calling.zig").publish(a, &view);
@@ -446,7 +446,7 @@ test "rust.mono native expressions cross consecutive call continuations but keep
     var out: Product = .{};
     try single(a, src, null, &out);
     const Op = @import("../../ir/ssa/mod.zig").Op;
-    const view = try @import("../../ir/opt.zig").inlineSingle(a, &out.module);
+    const view = try @import("../../ir/opt.zig").inlineSingle(a, .{}, &out.module);
     const ops = view.functions.items[out.entry].insts.items(.op);
     try t.expectEqual(1, std.mem.countScalar(Op, ops, .call));
     try t.expectEqual(2, std.mem.countScalar(Op, ops, .bit_xor));
@@ -478,7 +478,7 @@ test "rust.mono native field reads stay on opposite sides of a write" {
     ;
     var out: Product = .{};
     try single(a, src, null, &out);
-    const view = try @import("../../ir/opt.zig").inlineSingle(a, &out.module);
+    const view = try @import("../../ir/opt.zig").inlineSingle(a, .{}, &out.module);
     const Op = @import("../../ir/ssa/mod.zig").Op;
     const ops = view.functions.items[out.entry].insts.items(.op);
     try t.expectEqual(1, std.mem.countScalar(Op, ops, .call));

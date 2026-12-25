@@ -8,6 +8,7 @@ const arm = @import("aarch64/module.zig");
 const executable = @import("executable.zig");
 const Image = executable.Image;
 const opt = @import("../ir/opt.zig");
+const Team = @import("../fast/team.zig").Team;
 
 /// The ladder and single-module clients have one slot. A project names each
 /// output separately so that its test programs do not evict one another.
@@ -66,7 +67,7 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     try explain.Trace.capture(&source, "input");
     const session = if (cache) |c| c.session else null;
     var timer = @import("../accel/platform.zig").Timer.start();
-    const module = try optimizeCached(scratch, a, if (ex != null) &source else input, goal, target.vectors(), session);
+    const module = try optimizeCached(scratch, if (ex != null) &source else input, goal, target.vectors(), session);
     timer.lap("native optimize");
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
@@ -99,14 +100,14 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
 }
 
 /// What every build does: marked leaves in place of their calls, and vectors. The input keeps its columns.
-pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
-    return prepareFor(a, temp, input, executable.host_vectors);
+pub fn prepare(a: A, input: *const ssa.Module) !ssa.Module {
+    return prepareFor(a, .{}, input, executable.host_vectors);
 }
 
-fn prepareFor(a: A, temp: A, input: *const ssa.Module, vectors: bool) !ssa.Module {
-    var view = try opt.inlineSingle(a, input);
+fn prepareFor(a: A, team: Team, input: *const ssa.Module, vectors: bool) !ssa.Module {
+    var view = try opt.inlineSingle(a, team, input);
     try explain.Trace.capture(&view, "inline");
-    try opt.mapModule(a, temp, &view, vectors);
+    try opt.mapModule(a, team, &view, vectors);
     try explain.Trace.capture(&view, "vector");
     return view;
 }
@@ -157,7 +158,7 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         if (case.first) _ = try m.addFunction(a, f);
         _ = try m.addFunction(a, try caller.finish());
         if (!case.first) _ = try m.addFunction(a, f);
-        const view = try opt.inlineSingle(a, &m);
+        const view = try opt.inlineSingle(a, .{}, &m);
         const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
         var inv: Inventory = .{ .a = a };
@@ -303,13 +304,13 @@ test "rust.mono native functions stay in the store when a backend numbers their 
 pub const Goal = saved.Goal;
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.
-pub fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
-    return optimizeCached(a, temp, input, goal, executable.host_vectors, null);
+pub fn optimized(a: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
+    return optimizeCached(a, input, goal, executable.host_vectors, null);
 }
 
 /// Capture the inliner decisions before the trace arenas disappear. Vector
 /// widths come from actual operations in the final SSA, after simplification.
-pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, sink: anytype) !void {
+pub fn inspect(a: A, input: *const ssa.Module, selected: []const bool, sink: anytype) !void {
     std.debug.assert(input.functions.items.len == selected.len);
     var source = input.*;
     const traces = try a.alloc(explain.Trace, selected.len + extra_symbols);
@@ -320,7 +321,7 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
     };
     defer for (traces) |*t| t.arena.deinit();
     try explain.Trace.capture(&source, "input");
-    const view = try optimized(a, temp, &source, .speed);
+    const view = try optimized(a, &source, .speed);
     for (selected, 0..) |yes, i| {
         if (!yes) continue;
         for (traces[i].sites.items) |site| try sink.inlined(i, site.callee);
@@ -337,17 +338,20 @@ pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, 
 
 const Session = @import("optimized.zig").Session;
 /// `a` is an arena.
-fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: bool, reuse: ?*Session) !ssa.Module {
+fn optimizeCached(a: A, input: *const ssa.Module, goal: Goal, vectors: bool, reuse: ?*Session) !ssa.Module {
+    const lease = try ssa.jobs.lease(input.functions.items.len, 0);
+    defer if (lease) |l| l.release();
+    const team: Team = .{ .pool = if (lease) |l| l.pool else null };
     var view = switch (goal) {
-        .build, .speed => try prepareFor(a, temp, input, vectors),
+        .build, .speed => try prepareFor(a, team, input, vectors),
         // Substituting tiny marked leaves often removes a whole call sequence.
-        .size => try opt.inlineSingle(a, input),
+        .size => try opt.inlineSingle(a, team, input),
     };
     if (goal == .build) {
-        try opt.reach(a, &view, .all);
+        try opt.reach(a, team, &view, .all);
         return view;
     }
-    try opt.reach(a, &view, .functions);
+    try opt.reach(a, team, &view, .functions);
     _ = try opt.settle(&view);
     try explain.Trace.capture(&view, "inline");
     const constants = view.rodata.items.len;
@@ -361,7 +365,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: 
     const tables = std.mem.alignForward(usize, constants, 8);
     if (view.entries != null and view.rodata.items.len > tables)
         try view.pieces.append(a, .{ .at = @intCast(tables), .len = @intCast(view.rodata.items.len - tables), .alignment = 8, .global = false });
-    try opt.reach(a, &view, .all);
+    try opt.reach(a, team, &view, .all);
     try @import("forward.zig").run(a, &view);
     return view;
 }
@@ -384,7 +388,7 @@ test "rust.mono optimization goals keep the stored program intact" {
     _ = try m.addFunction(a, try caller.finish());
 
     for ([_]Goal{ .speed, .size, .build }) |goal| {
-        const view = try optimized(a, t.allocator, &m, goal);
+        const view = try optimized(a, &m, goal);
         try ssa.validateModule(a, &view);
         const funcs = view.functions.items;
         const ret = funcs[1].terminator(0).lhs;
@@ -400,12 +404,93 @@ test "rust.mono optimization goals keep the stored program intact" {
     }
 
     m.functions.items[0].attrs.inlining = .hint;
-    const small = try optimized(a, t.allocator, &m, .size);
+    const small = try optimized(a, &m, .size);
     try ssa.validateModule(a, &small);
     const folded = small.functions.items[1];
     const result = folded.terminator(0).lhs;
     try t.expectEqual(ssa.Op.const_u64, folded.insts.items(.op)[result]);
     try t.expectEqual(42, folded.constValueAt(result));
+}
+
+/// Functions of each kind that the passes of a build change, and some that nothing reaches.
+fn testModule(a: A, count: u32) !ssa.Module {
+    var m: ssa.Module = .{ .entries = try a.dupe(u32, &.{ count - 1, count - 2 }) };
+    const sym = try m.internExternSym(a, "outside");
+    var random = std.Random.DefaultPrng.init(7);
+    const r = random.random();
+    for (0..count) |i| {
+        const text = try m.addAlignedRodata(a, std.mem.asBytes(&(i *% 0x9e37_79b9_7f4a_7c15)), 8);
+        try m.pieces.append(a, .{ .at = text, .len = 8, .alignment = 8, .global = false });
+        const global = try m.addGlobal(a, std.mem.asBytes(&i), 8);
+        try m.pieces.append(a, .{ .at = global, .len = 8, .alignment = 8, .global = true });
+        if (i % 3 == 0) try m.addDataPointer(a, .{ .at = global, .target = .{ .function = r.uintLessThan(u32, count) } });
+        var b = try ssa.SsaBuilder.init(a, "", &.{ .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        var v = try b.param(1);
+        switch (i % 5) {
+            0 => v = if (i % 2 == 0) try b.load64(p, 8) else try b.add(v, try b.load64(p, 8)),
+            1 => v = try b.add(try b.mul(v, try b.constU64(3)), try b.constU64(i)),
+            2 => {
+                const head = try b.createBlock();
+                const body = try b.createBlock();
+                const exit = try b.createBlock();
+                try b.writeVar(0, entry, try b.constU64(0));
+                try b.jump(head);
+                b.switchToBlock(head);
+                const k = try b.readVar(0, head);
+                try b.branch(try b.cmp(.cmp_ult, k, v), body, exit);
+                b.switchToBlock(body);
+                const place = try b.gep(p, k, 1);
+                try b.store8(place, try b.add(try b.load8(place, 0), try b.constU64(i % 100)), 0);
+                try b.writeVar(0, body, try b.add(k, try b.constU64(1)));
+                try b.jump(head);
+                b.switchToBlock(exit);
+            },
+            else => {
+                for (0..r.uintLessThan(usize, 12)) |_| v = try b.call(r.uintLessThan(u32, count), .u64, &.{ p, v });
+                v = try b.add(v, try b.load64(try b.strPtr(text, 8), 0));
+                if (r.boolean()) v = try b.add(v, try b.load64(try b.globalAddr(global), 0));
+                if (r.boolean()) v = try b.add(v, try b.load64(try b.externAddr(sym), 0));
+            },
+        }
+        try b.ret(v);
+        var f = try b.finish();
+        if (i % 5 < 2 and i % 7 != 0) f.attrs.inlining = .hint;
+        _ = try m.addFunction(a, f);
+    }
+    return m;
+}
+
+test "rust.mono the passes of a build give the same with any number of workers" {
+    const t = std.testing;
+    const digest = ssa.digest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try testModule(a, 3000);
+    const input = digest.data(&m);
+    var alone = try prepareFor(a, .{}, &m, true);
+    const changed = for (m.functions.items, alone.functions.items) |*x, *y| {
+        if (std.mem.countScalar(ssa.Op, y.insts.items(.op), .store128) > std.mem.countScalar(ssa.Op, x.insts.items(.op), .store128)) break true;
+    } else false;
+    try t.expect(changed);
+    try opt.reach(a, .{}, &alone, .all);
+    var gone: usize = 0;
+    for (alone.functions.items) |*f| gone += @intFromBool(f.absent());
+    try t.expect(gone > 20 and gone < 2000);
+    for ([_]usize{ 2, 5 }) |workers| {
+        const pool = try @import("../fast/work_pool.zig").WorkPool.init(t.allocator, t.io, workers);
+        defer pool.deinit();
+        const team: Team = .{ .pool = pool };
+        var view = try prepareFor(a, team, &m, true);
+        try ssa.validateModule(a, &view);
+        try opt.reach(a, team, &view, .all);
+        try t.expectEqual(digest.data(&alone), digest.data(&view));
+        for (alone.functions.items, view.functions.items) |*x, *y| try t.expectEqual(digest.of(x), digest.of(y));
+    }
+    try t.expectEqual(input, digest.data(&m));
 }
 
 test "rust.mono speed runs the module pipeline on ordinary native functions" {
@@ -419,7 +504,7 @@ test "rust.mono speed runs the module pipeline on ordinary native functions" {
     b.switchToBlock(try b.createBlock());
     try b.ret(try b.udiv(try b.param(0), try b.constU64(7)));
     _ = try m.addFunction(a, try b.finish());
-    const fast = try optimized(a, t.allocator, &m, .speed);
+    const fast = try optimized(a, &m, .speed);
     try ssa.validateModule(a, &fast);
     const ops = fast.functions.items[0].insts.items(.op);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .udiv) == null);
@@ -439,7 +524,7 @@ test "rust.mono parallel size cleanup preserves shared input across workers" {
     try b.ret(try b.add(try b.constU64(11), try b.constU64(31)));
     const original = try b.finish();
     for (0..64) |_| _ = try m.addFunction(a, original);
-    const small = try optimized(a, t.allocator, &m, .size);
+    const small = try optimized(a, &m, .size);
     for (small.functions.items) |*f| {
         const value = f.terminator(0).lhs;
         try t.expectEqual(ssa.Op.const_u64, f.insts.items(.op)[value]);
@@ -477,8 +562,8 @@ test "rust.mono reuse optimized callers across private edits but track callee he
                 _ = try m.addFunction(a, try b.finish());
             }
             session.hits = 0;
-            const actual = try optimizeCached(a, t.allocator, &m, goal, executable.host_vectors, &session);
-            const expected = try optimized(a, t.allocator, &m, goal);
+            const actual = try optimizeCached(a, &m, goal, executable.host_vectors, &session);
+            const expected = try optimized(a, &m, goal);
             try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
             for (expected.functions.items, actual.functions.items) |*x, *y| try t.expectEqual(digest.of(x), digest.of(y));
             const hits: usize = switch (step) {

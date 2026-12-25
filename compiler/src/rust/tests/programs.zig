@@ -490,7 +490,7 @@ fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
     var product: mono.Product = .{};
     const source = try std.mem.concat(a, u8, &.{ program, "type Word=", element, "; const MASK:Word=", mask, ";" });
     try compile.single(a, source, null, &product);
-    const view = try native.prepare(a, a, &product.module);
+    const view = try native.prepare(a, &product.module);
     var maps: usize = 0;
     for (view.functions.items, product.module.functions.items) |*f, *original| {
         // `main` calls the others.
@@ -573,7 +573,7 @@ test "rust.code a program links what it needs of an archive" {
         const image = try native.compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
         // `nobody_calls` is gone then, and only then is anything. Where it was says nothing: what comes after it can
         // be of the archive, which starts at a round address.
-        const view = try native.optimized(a, t.allocator, &out.module, .speed);
+        const view = try native.optimized(a, &out.module, .speed);
         var gone: usize = 0;
         for (out.module.functions.items, view.functions.items[0..out.module.functions.items.len]) |*all, *left| gone += @intFromBool(left.absent() and !all.absent());
         try t.expectEqual(case[2], gone != 0);
@@ -1052,7 +1052,7 @@ test "rust.mono overlapping task loans carry no atomic reference count" {
     const a = arena.allocator();
     var product: mono.Product = .{};
     try compile.single(a, program, null, &product);
-    const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
+    const view = try @import("../../codegen/native.zig").prepare(a, &product.module);
     try std.testing.expect(view.functions.items.len != 0);
     for (view.functions.items) |*f| {
         for (f.insts.items(.op)) |op| {

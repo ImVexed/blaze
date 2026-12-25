@@ -8,6 +8,7 @@ const rotate = @import("rotate.zig");
 const sets = @import("sets.zig");
 const pipeline = @import("pipeline.zig");
 const runs = @import("../passes.zig").runs;
+const Team = @import("../../fast/team.zig").Team;
 
 /// For one function that is about to be emitted. `f` may belong to someone else. None if it stays as it is.
 pub fn lower(a: Allocator, f: *const Function) !?Function {
@@ -34,21 +35,34 @@ fn vectorsOf(f: *const Function) usize {
 }
 
 /// Vectors for the loops that map one array to another, for builds that skip the other passes. Columns may belong
-/// to someone else, and only a function that got a map is replaced.
-pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module, vectors: bool) !void {
+/// to someone else, and only a function that got a map is replaced. `a` is an arena if there is a team.
+pub fn mapModule(a: Allocator, team: Team, module: *ssa.Module, vectors: bool) !void {
     if (!vectors) return;
-    var arena = std.heap.ArenaAllocator.init(temp);
-    defer arena.deinit();
-    for (module.functions.items) |*f| {
-        if (!mayMap(f)) continue;
-        defer _ = arena.reset(.retain_capacity);
-        const scratch = arena.allocator();
-        var candidate = try f.clone(scratch);
-        _ = try pipeline.optimizeFuncFor(scratch, &candidate, true);
-        if (vectorsOf(&candidate) <= vectorsOf(f)) continue;
-        _ = try pipeline.optimizeFuncDev(scratch, &candidate);
-        f.* = try candidate.clone(a);
-    }
+    var made: Made = undefined;
+    try made.init(a, team);
+    defer made.deinit();
+    const Work = struct {
+        functions: []ssa.Function,
+        made: *Made,
+
+        fn map(w: *const @This(), lane: usize, i: usize) void {
+            if (!mayMap(&w.functions[i])) return;
+            defer w.made.scratch(lane).reset();
+            mapped(w.made.allocator(lane), w.made.scratch(lane).allocator(), &w.functions[i]) catch |err| w.made.failures.put(lane, i, err);
+        }
+    };
+    team.each(module.functions.items.len, &Work{ .functions = module.functions.items, .made = &made }, Work.map);
+    try made.failures.check();
+}
+
+const Made = ssa.jobs.Made(error{ OutOfMemory, InvalidRewrite, SilentChange, BrokenFunction });
+
+fn mapped(a: Allocator, scratch: Allocator, f: *ssa.Function) !void {
+    var candidate = try f.clone(scratch);
+    _ = try pipeline.optimizeFuncFor(scratch, &candidate, true);
+    if (vectorsOf(&candidate) <= vectorsOf(f)) return;
+    _ = try pipeline.optimizeFuncDev(scratch, &candidate);
+    f.* = try candidate.clone(a);
 }
 
 /// A small function that writes in a loop, as these builds should not pay for more.

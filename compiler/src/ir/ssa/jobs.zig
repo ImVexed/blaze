@@ -8,6 +8,7 @@ const work_pool = @import("../../fast/work_pool.zig");
 /// Memory of one worker, emptied after each job.
 pub const Scratch = chase.CoreScratch;
 pub const Team = work_pool.WorkPool;
+const Lanes = @import("../../fast/team.zig").Team;
 
 /// Fewer jobs than this are done before a team has woken.
 pub const team_min = 16;
@@ -40,6 +41,41 @@ pub const Output = struct {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
     }
 };
+
+/// For workers that change the functions of a module in the arena `a`. What they make for it comes from there, in chunks
+/// that each has for itself and that go away with that arena. Stays where it is.
+pub fn Made(comptime E: type) type {
+    return struct {
+        const Self = @This();
+        output: Output,
+        lanes: []Lane,
+        failures: First(E),
+
+        const Lane = struct {
+            arena: std.heap.ArenaAllocator align(128),
+            scratch: Scratch,
+        };
+
+        pub fn init(made: *Self, a: Allocator, team: Lanes) Allocator.Error!void {
+            made.* = .{ .output = .{ .child = a }, .lanes = try a.alloc(Lane, team.size()), .failures = try .init(a, team.pool) };
+            for (made.lanes) |*lane| {
+                lane.arena = .init(made.output.allocator());
+                lane.scratch.init(std.heap.smp_allocator);
+            }
+        }
+        pub fn deinit(made: *Self) void {
+            for (made.lanes) |*lane| lane.scratch.deinit();
+        }
+        /// Alone, a caller needs no more than an allocator.
+        pub fn allocator(made: *const Self, lane: usize) Allocator {
+            return if (made.lanes.len == 1) made.output.child else made.lanes[lane].arena.allocator();
+        }
+        /// For one function. The worker empties it.
+        pub fn scratch(made: *const Self, lane: usize) *Scratch {
+            return &made.lanes[lane].scratch;
+        }
+    };
+}
 
 fn prefetch(f: *const ssa.Function) void {
     if (f.insts.len != 0) @prefetch(f.insts.items(.op).ptr, .{ .locality = 3, .rw = .read });

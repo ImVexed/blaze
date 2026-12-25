@@ -43,7 +43,7 @@ test "rust.mono adjacent byte maps keep their order in vectors" {
     const a = arena.allocator();
     var product: mono.Product = .{};
     try compile.single(a, source, null, &product);
-    const view = try native.prepare(a, a, &product.module);
+    const view = try native.prepare(a, &product.module);
     var maps = false;
     for (view.functions.items) |*f| {
         try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
@@ -73,7 +73,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
     const a = arena.allocator();
     var product: @import("../mono/mod.zig").Product = .{};
     try @import("../compile.zig").single(a, source, null, &product);
-    const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
+    const view = try @import("../../codegen/native.zig").prepare(a, &product.module);
     const proved = for (view.functions.items, 0..) |*f, i| {
         try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         if (f.param_noalias_mask == 2) break i;
@@ -81,7 +81,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
     try std.testing.expectEqual(host_vectors, wide(&view.functions.items[proved]));
     // Without the proof the same loads may overlap the stores by one byte, so the groups have to ask first.
     for (product.module.functions.items) |*f| f.param_noalias_mask = 0;
-    const unknown = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
+    const unknown = try @import("../../codegen/native.zig").prepare(a, &product.module);
     try std.testing.expectEqual(host_vectors, wide(&unknown.functions.items[proved]));
     if (host_vectors) try std.testing.expect(unknown.functions.items[proved].insts.len > view.functions.items[proved].insts.len);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &view);
