@@ -707,13 +707,19 @@ pub const Follow = struct {
         for (changed, l.files_of_sites) |*to, x| to.* = now.get(x.name) != x.state;
         var there: Records = .{ .f = f };
         var nodes: Nodes = .{ .k = k, .a = scratch };
+        // The files of those that edited functions had.
+        var files: IdMap(u32, u128) = .empty;
         for (l.sites) |*x| {
             if (changed[x.file]) {
+                const file = l.files_of_sites[x.file].name;
                 const site: Site = switch (x.node) {
                     .unknown => return "a caller location stands in no function that is known",
                     .declared => @import("mono/dispatch.zig").definitionSite(f.queue.q, x.item),
                     // What it asks for now is in `others`.
-                    .of => |n| if (f.isEdited(x.item)) continue else blk: {
+                    .of => |n| if (f.isEdited(x.item)) {
+                        try files.put(scratch, x.offset, file);
+                        continue;
+                    } else blk: {
                         const place = (try nodes.of(x.item))[n];
                         break :blk .{
                             .crate = x.item.crate,
@@ -724,7 +730,7 @@ pub const Follow = struct {
                         };
                     },
                 };
-                if (try there.add(site, x.called, x.offset)) |why| return why;
+                if (try there.add(site, x.called, x.offset, file)) |why| return why;
             }
         }
         if (!same) return null;
@@ -733,7 +739,7 @@ pub const Follow = struct {
                 if (need == .site) {
                     if (need.site.site.crate < k.reuse.facts.crates) continue;
                     if (n == unknown) return "a caller location that nobody names";
-                    if (try there.add(need.site.site, need.site.called, n)) |why| return why;
+                    if (try there.add(need.site.site, need.site.called, n, files.get(n))) |why| return why;
                 }
             }
         }
@@ -754,7 +760,8 @@ pub const Follow = struct {
 
         const Place = struct { file: u128, line: u32, column: u32 };
 
-        fn add(r: *Records, site: Site, called: bool, offset: u32) !?S {
+        /// `file`: the one that the record names. An edit can move its line there, and no other file has its text.
+        fn add(r: *Records, site: Site, called: bool, offset: u32, file: ?u128) !?S {
             const f = r.f;
             const at = try Locations.in(f.k.db.crates.unkept[site.crate], site, called);
             const where = at.text.noted(at.byte);
@@ -763,6 +770,7 @@ pub const Follow = struct {
                 .line = where.line,
                 .column = where.column,
             };
+            if (file) |name| if (name != place.file) return "a caller location is in another file";
             const there = try r.by_place.getOrPut(f.queue.scratch, place);
             if (there.found_existing and there.value_ptr.* != offset) return "two caller locations are one now";
             there.value_ptr.* = offset;

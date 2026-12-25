@@ -1165,6 +1165,8 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         lib: Lib = .{},
         part: S = "both(1, super::here())",
         other: [2]S = .{ "", "" },
+        /// The module is in `part/mod.rs`.
+        moved: bool = false,
         walked: ?S = null,
         grown: bool = false,
         made: ?usize = null,
@@ -1316,6 +1318,11 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         },
         .{ .other = .{ "{f(1)}", "{both(2, f(1))}" }, .part = "both(3, super::here())", .lib = .{ .a = "both(3, N)" } },
         .{ .other = .{ "{f(1)}", "{f(1)}" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
+        // What reports a place says which file it is in. The same text in another one, and then in the first one again
+        // with an edit of the function that reports it.
+        .{ .lib = .{ .a = "both(3, N)" }, .moved = true, .walked = "a caller location is in another file" },
+        .{ .lib = .{ .a = "both(3, N)" }, .part = "both(2, super::here())", .grown = true },
+        .{ .lib = .{ .a = "both(4, N)" }, .part = "both(2, super::here())" },
         .{ .other = .{ "both(self.0, 2)", "both(self.0, 3)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
         // A static, a constant, a signature and an impl say more than their function.
         .{ .other = .{ "STEP:i32=3", "STEP:i32=4" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
@@ -1392,10 +1399,14 @@ test "rust.reuse a build follows the last program where only bodies were edited"
             .{ own, x.a, x.b, x.c, x.d, x.rest },
         );
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib });
+        const places = [_]S{ "app/src/part.rs", "app/src/part/mod.rs" };
+        try tmp.dir.createDirPath(t.io, "app/src/part");
         try tmp.dir.writeFile(t.io, .{
-            .sub_path = "app/src/part.rs",
+            .sub_path = places[@intFromBool(row.moved)],
             .data = try fmt.allocPrint(a, "use super::*; pub fn inner()->i32 {{{s}}}", .{row.part}),
         });
+        tmp.dir.deleteFile(t.io, places[@intFromBool(!row.moved)]) catch |err|
+            if (err != error.FileNotFound) return err;
         errdefer debug.print("step {d}\n", .{n});
         const whole = try rig.run(a, false, true);
         const again = try rig.run(a, true, true);
