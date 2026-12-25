@@ -1055,6 +1055,13 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         \\#[cfg(any())] mod off { use super::*; fn seven() { 7 } }
         \\#[cfg(any())] fn eight() { 8 }
     ;
+    // Enough names in one operand, and enough operands after it, that their lists grow.
+    const lets, const operands = comptime many: {
+        var out: struct { []const u8, []const u8 } = .{ "", "" };
+        for (0..8) |_| out[0] = out[0] ++ " let m = k; let n = m; let o = n; let p = o;";
+        for (0..99) |_| out[1] = out[1] ++ " && 1 == 1";
+        break :many out;
+    };
     // The third says whether the edit can be put in.
     for ([_]struct { []const u8, []const u8, bool }{
         .{ "let c = a", "\n// said\nlet  c = a", true },
@@ -1070,6 +1077,7 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "let f = |y: L| y;", "", true },
         .{ "{ 6 }", "{ || 6 }", true },
         .{ "{ 6 }", "{ missing }", true },
+        .{ "{ 6 }", "{ let k = 1; let l = 0 == 0 && {" ++ lets ++ " p == k }; let q = 0 == 0" ++ operands ++ "; k }", true },
         .{ "{ 6 }", "{ use inner::S; 6 }", true },
         .{ "{ 6 }", "{ const K: u8 = 6; static H: [u8; 2] = [K; 2]; fn own(x: u8) -> u8 { x } own(K) }", true },
         .{ "fn five() {} five()", "fn seven() {} seven()", true },

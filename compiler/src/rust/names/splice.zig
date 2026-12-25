@@ -371,7 +371,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = &added, .whole = true, .fresh = fresh };
         c.splice = &s;
         defer c.splice = null;
-        try walk(a, c, d, &added);
+        try walk(c, d, &added);
     }
     for (changed, works) |file, w| {
         var start = w.start;
@@ -695,15 +695,19 @@ fn replace(keep: A, a: A, c: *Crate, b: ids.Buffer, f: Body, start: u32, src: St
     var s: Splice = .{ .nested = nested.items, .taken = try .initEmpty(a, nested.items.len), .added = added, .fresh = c.rows.len };
     c.splice = &s;
     defer c.splice = null;
-    try walk(a, c, f.def, added);
+    try walk(c, f.def, added);
     return s;
 }
 
 /// Reads the names in the body of `d`, and in the items that it declares.
-fn walk(a: A, c: *Crate, d: Def, added: *const std.ArrayList(Def)) !void {
+fn walk(c: *Crate, d: Def, added: *const std.ArrayList(Def)) !void {
+    // Its lists grow while an operand is read, whose end gives back all of the crate's scratch since its start.
+    var lexical: std.heap.ArenaAllocator = .init(c.scratch.child);
+    defer lexical.deinit();
+    const names = lexical.allocator();
     var next = added.items.len;
-    try @import("late.zig").resolve(a, c, d);
-    while (next < added.items.len) : (next += 1) try @import("late.zig").resolve(a, c, added.items[next]);
+    try @import("late.zig").resolve(names, c, d);
+    while (next < added.items.len) : (next += 1) try @import("late.zig").resolve(names, c, added.items[next]);
 }
 
 /// Says anew what lies in each definition that got or lost one.
