@@ -62,10 +62,15 @@ pub fn optimizeScalar(allocator: Allocator, func: *Function, scratch: Allocator)
 /// Makes `func` small. Its columns are borrowed, so only the copy that `output` gets takes their place.
 pub fn compact(output: Allocator, func: *Function, scratch: Allocator, trace: ?*Trace) !void {
     var copy = try func.clone(scratch);
-    _ = try optimizePass(.release, scratch, &copy, scratch, &.{}, false, trace);
-    const changed = try cfg.simplify(scratch, &copy, scratch, trace);
-    if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, &.{}, false, trace);
+    try clean(&copy, scratch, trace);
     func.* = try copy.clone(output);
+}
+
+/// The same for a function in `scratch`.
+pub fn clean(func: *Function, scratch: Allocator, trace: ?*Trace) !void {
+    _ = try optimizePass(.release, scratch, func, scratch, &.{}, false, trace);
+    const changed = try cfg.simplify(scratch, func, scratch, trace);
+    if (changed) _ = try optimizePass(.dev, scratch, func, scratch, &.{}, false, trace);
 }
 
 pub const To = struct {

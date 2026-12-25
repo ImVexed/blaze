@@ -38,7 +38,7 @@ const native_caller_limit = 8192;
 
 /// Whether `f` ends in a tail call somewhere. Inlined, its frame would become the caller's, and the jump would grow
 /// that frame each time instead of reusing it, so such a body is never inlined, nor is a tail call inlined into one.
-fn tails(f: *const ssa.Function) bool {
+pub fn tails(f: *const ssa.Function) bool {
     for (f.insts.items(.op), f.insts.items(.rhs)) |op, rhs| if (op == .ret and rhs == ssa.TAIL) return true;
     return false;
 }
@@ -1125,7 +1125,7 @@ pub fn splice(
     f.* = both[0];
 }
 
-fn rewrite(
+pub fn rewrite(
     allocator: Allocator,
     scratch: Allocator,
     module: *Module,
@@ -1476,7 +1476,7 @@ fn countOrder(trace: *Trace, c: Call, plain: ?call_graph.Refusal, copied: bool) 
 }
 
 /// Why this call cannot be replaced by the body, whatever it would cost. Only what is no leaf has a graph.
-fn refusal(
+pub fn refusal(
     id: usize,
     funcs: []const ssa.Function,
     site: usize,
@@ -1519,7 +1519,7 @@ fn callsLibrary(module: *const Module, f: *const ssa.Function, call: usize) bool
 }
 
 /// Whether no call in the body can unwind, and only a call can.
-fn silentBody(module: *const Module, f: *const ssa.Function) bool {
+pub fn silentBody(module: *const Module, f: *const ssa.Function) bool {
     for (f.insts.items(.op), 0..) |op, i| switch (op) {
         .call => return false,
         .call_indirect => if (!callsLibrary(module, f, i)) return false,
@@ -1530,7 +1530,7 @@ fn silentBody(module: *const Module, f: *const ssa.Function) bool {
 
 /// Removes the landing pad of each call that cannot unwind: of the library, or of a function whose body cannot.
 /// `silent`: those functions, found once for the module and only when a pad exists.
-fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent: *?Bitset) !bool {
+pub fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent: *?Bitset) !bool {
     const f = &module.functions.items[id];
     const ops = f.insts.items(.op);
     if (mem.findScalar(ssa.Op, ops, .unwind) == null) return false;
@@ -1561,7 +1561,7 @@ fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent
 
 /// Whether `f` is one line of instructions without a call. They go where the call was, and no block of the caller is
 /// cut.
-fn straight(f: *ssa.Function, limit: usize) bool {
+pub fn straight(f: *ssa.Function, limit: usize) bool {
     const blocks = f.blocks.items;
     if (f.ret_type.isPair()) return pairLeaf(f);
     if (blocks.len == 0 or blocks.len > 64 or f.insts.len < 2 or f.insts.len > limit) return false;
@@ -1638,7 +1638,7 @@ fn bodyLimit(asked: Inlining) usize {
 
 /// What copying a body takes, or why it stays where it is. The number of its blocks says nothing: a block that calls
 /// is copied like any other.
-fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
+pub fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
     var graph: Graph = .{};
     graph.refused = scan(f, id, funcs, &graph, f.attrs.inlining);
     return graph;

@@ -22,7 +22,6 @@ pub const tried = @import("opt/tried.zig");
 const driver = @import("opt/driver.zig");
 pub const Kept = driver.Kept;
 pub const compactModule = driver.compactModule;
-pub const clean = driver.clean;
 pub const finish = driver.finish;
 pub const optimizeModule = driver.optimizeModule;
 pub const optimizeModuleWithOptions = driver.optimizeModuleWithOptions;
@@ -31,7 +30,8 @@ pub const max_clones = driver.max_clones;
 
 // Single steps, for builds that take no more than these.
 pub const inlineSingle = inliner.inlineSingle;
-pub const offers = inliner.offers;
+pub const finished = @import("opt/finished.zig");
+pub const offers = finished.offers;
 pub const Part = @import("opt/part.zig").Part;
 pub const reach = reached.run;
 pub const reached = @import("opt/reach.zig");

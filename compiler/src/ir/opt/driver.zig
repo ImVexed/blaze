@@ -162,11 +162,6 @@ pub fn compactModule(allocator: Allocator, module: *Module, kept: ?Kept) !void {
     _ = try each(.compact, allocator, module, null, if (lease) |owned| owned.pool else null, .{ .kept = kept });
 }
 
-/// Makes each function small by itself. `a` is an arena, and the columns of `module` are borrowed.
-pub fn clean(a: Allocator, team: ?*ssa.jobs.Team, module: *Module) !void {
-    _ = try each(.compact, a, module, null, team, .{});
-}
-
 pub fn optimizeModule(allocator: Allocator, module: *Module) !OptStats {
     return optimizeModuleWithOptions(allocator, module, .{});
 }

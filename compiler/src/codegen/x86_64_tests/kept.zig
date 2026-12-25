@@ -437,7 +437,7 @@ test "x86 a build that follows the last program gives the program of a build tha
         const home = try dir.dir.realPathFileAlloc(t.io, ".", storage.allocator());
         var rows: Rows = .{};
         defer rows.known.deinit(t.allocator);
-        for (0..40) |step| {
+        for (0..80) |step| {
             errdefer debug.print("step {d}\n", .{step});
             var arena: heap.ArenaAllocator = .init(t.allocator);
             defer arena.deinit();
@@ -469,7 +469,7 @@ test "x86 a build that follows the last program gives the program of a build tha
     }
     // Most edits are small, so few builds are of all.
     errdefer debug.print("seed {d}: {d} builds followed, and one kept {d} functions\n", .{ seed, followed, most });
-    try t.expect(followed > 80 and most > 10);
+    try t.expect(followed > 200 and most > 10);
 }
 
 test "x86 an edit is seen through a function that only passes its call on" {

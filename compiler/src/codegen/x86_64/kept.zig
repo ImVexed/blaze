@@ -439,7 +439,8 @@ const Follow = struct {
                 const at = f.now(i);
                 const new: Known = if (at) |id| .of(&f.input.functions.items[id], rows[i]) else .{};
                 f.touched.set(i);
-                if (new.offers or f.known[i].offers) f.offered.set(i);
+                // A caller is also made for a callee that is rare or that does not come back.
+                if (new.offers or f.known[i].offers or !meta.eql(new.attrs, f.known[i].attrs)) f.offered.set(i);
                 const had = f.program.calls[i] != none;
                 // Compiled C never has a row.
                 if (had or !meta.eql(new, f.known[i])) {
@@ -461,13 +462,15 @@ const Follow = struct {
             fn one(w: *Work, _: *program.Lane, found: *ArrayList(u32), i: usize) A.Error!void {
                 const lists = w.f.program.lists(i) orelse return;
                 var calls = false;
+                var takes = false;
                 inline for (.{ lists.inlined, lists.callees }) |list| {
                     for (list) |id| {
                         if (id >= w.rows.len) continue;
-                        if (w.f.offered.get(id)) return found.append(general, @intCast(i));
                         calls = calls or w.f.touched.get(id);
+                        takes = takes or w.f.offered.get(id);
                     }
                 }
+                if (takes) try found.append(general, @intCast(i));
                 if (calls and regalloc_check.wrongCall(w.f.input, w.f.now(i).?) != null) {
                     w.wrong.store(true, .monotonic);
                 }

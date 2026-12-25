@@ -237,7 +237,7 @@ pub fn prepare(a: A, input: *const ssa.Module) !ssa.Module {
 /// that `opt.offers` names.
 pub fn prepareBuild(a: A, team: Team, input: *const ssa.Module, vectors: bool) !ssa.Module {
     var view = try prepareFor(a, team, input, vectors);
-    try opt.clean(a, team.pool, &view);
+    try opt.finished.run(a, team, &view);
     return view;
 }
 

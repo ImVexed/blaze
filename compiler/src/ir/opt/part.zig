@@ -1,7 +1,7 @@
 //! Some functions of a module as a module of their own, so that the steps of a build need not go through all of them.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const offers = @import("inliner.zig").offers;
+const offers = @import("finished.zig").offers;
 const A = std.mem.Allocator;
 
 pub const Part = struct {
