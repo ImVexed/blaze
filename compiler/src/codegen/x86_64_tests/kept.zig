@@ -20,7 +20,8 @@ const mem = std.mem;
 
 const signature = [_]ssa.IrType{ .ptr, .u64 };
 
-const Body = enum { sum, load, same, passes, expression, loop, calls, guarded, machine };
+/// Each edit of a `long` one makes it too long for the place of its call, or short enough again.
+const Body = enum { sum, load, same, passes, expression, loop, long, calls, guarded, machine };
 /// One function of the program, from which `Source.module` makes its body.
 const Function = struct {
     body: Body,
@@ -68,6 +69,9 @@ const Function = struct {
             .load => v = try b.load64(p, 8 * f.n),
             .same => {},
             .passes => v = try b.call(data.functions[f.to[0]], .u64, &.{ p, v }),
+            .long => for (0..3 + 90 * (f.n % 2)) |k| {
+                v = try b.bitXor(try b.mul(v, try b.load64(p, 8 * @as(u32, @intCast(k)))), n);
+            },
             .expression => v = try b.bitXor(try b.mul(v, n), try b.load64(p, 16)),
             .loop => {
                 const head = try b.createBlock();
@@ -511,6 +515,51 @@ test "x86 an edit is seen through a function that only passes its call on" {
     }
 }
 
+test "x86 an edit that says that a function does not return is seen through its caller" {
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const most = @import("../../ir/opt/call_graph.zig").max_calls;
+    var functions: [most + 3]Function = @splat(.{
+        .body = .long,
+        .n = 1,
+        .to = @splat(1),
+        .hint = false,
+        .cold = false,
+        .names = .{},
+    });
+    functions[0].body = .calls;
+    const source: Source = try .of(a, &functions, .linux);
+    const trial: Trial = .{ .home = try dir.dir.realPathFileAlloc(t.io, ".", a), .target = .x86_64_linux };
+    var rows: Rows = .{};
+    defer rows.known.deinit(t.allocator);
+    // The second function calls one too many for a body that takes the place of a call, but for those that do not
+    // return.
+    for ([_]bool{ false, true, false }, 0..) |stops, i| {
+        var m = try source.module(a);
+        var b = try ssa.SsaBuilder.init(a, "", &signature, .u64);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        var v = try b.param(1);
+        for (2..functions.len) |id| v = try b.call(@intCast(id), .u64, &.{ p, v });
+        try b.ret(v);
+        m.functions.items[1] = try b.finish();
+        m.functions.items[1].attrs.inlining = .always;
+        m.functions.items[2].attrs.noreturn_ = stops;
+        var now = try trial.options(a, &source, &rows);
+        now.origin.?.rows = try rows.of(a, &m);
+        const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
+        var hits: usize = 0;
+        const image = if (i == 0)
+            try native.build(a, t.io, trial.home, trial.target, &m, &hits, now)
+        else
+            (try trial.follow(a, &m, now)).?.image;
+        try t.expectEqualSlices(u8, fresh, try image.link(a, 0, "program"));
+    }
+}
+
 test "x86 a build follows no file that is damaged, of another front end or of another target" {
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
@@ -601,4 +650,6 @@ test "x86 a build does not follow an edit after which a call does not fit its ca
     var now = try trial.options(a, &source, &rows);
     now.origin.?.rows = try rows.of(a, &m);
     try t.expectEqual(null, try trial.follow(a, &m, now));
+    // A build of all says so, though the callee is small enough for the place of the call.
+    try t.expectError(error.WrongAllocation, native.emit(a, trial.target, &m, .build));
 }

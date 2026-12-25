@@ -439,7 +439,7 @@ const Follow = struct {
                 const at = f.now(i);
                 const new: Known = if (at) |id| .of(&f.input.functions.items[id], rows[i]) else .{};
                 f.touched.set(i);
-                // A caller is also made for a callee that is rare or that does not come back.
+                // Whether a callee returns can decide what its caller offers to others.
                 if (new.offers or f.known[i].offers or !meta.eql(new.attrs, f.known[i].attrs)) f.offered.set(i);
                 const had = f.program.calls[i] != none;
                 // Compiled C never has a row.
