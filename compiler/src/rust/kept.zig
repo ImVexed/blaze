@@ -989,6 +989,19 @@ pub const Kept = struct {
             if (k.followed == null) "walked: " else "followed",
             if (k.followed == null) k.walked else "",
         });
+        if (k.followed == null and !k.parts_hold and @import("../fast/os_fast.zig").why()) k.because();
+    }
+
+    /// What changed of all that the program read for what it made for itself.
+    fn because(k: *const Kept) void {
+        var out: std.Io.Writer.Allocating = .init(k.backing);
+        defer out.deinit();
+        for ([_]?*const reuse.Reuse{ &k.reuse, if (k.since) |*s| s else null }) |each| {
+            const r = each orelse continue;
+            const n = r.old.units.len;
+            if (n != 0) r.because(n - 1, 40, &out.writer) catch {};
+        }
+        std.debug.print("{s}", .{out.written()});
     }
 
     /// Writes file `n`, which `choice` gave after `finish`, into `to`. Null for one that nobody may use. Many threads

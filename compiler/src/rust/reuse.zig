@@ -622,6 +622,74 @@ pub const Reuse = struct {
         return if (r.holdsBeside(i)) r.nameBeside(i) else null;
     }
 
+    /// Writes up to `most` changes that old answer `i` read, each with the answers through which it did. For whoever
+    /// wants fewer changes to reach it.
+    pub fn because(r: *const Reuse, i: usize, most: usize, w: *Io.Writer) !void {
+        const g = &r.old;
+        var arena: heap.ArenaAllocator = .init(r.backing);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var by: std.AutoHashMapUnmanaged(Vertex, Vertex) = .empty;
+        var list: List(Vertex) = .empty;
+        try list.append(a, .{ .kind = .unit, .index = @intCast(i) });
+        var next: usize = 0;
+        var said: usize = 0;
+        while (next < list.items.len and said < most) : (next += 1) {
+            const v = list.items[next];
+            const below: []const Vertex = switch (v.kind) {
+                .fact, .bucket, .piece => {
+                    try w.writeAll("  because of");
+                    var at = v;
+                    while (true) {
+                        try r.write(at, w);
+                        at = by.get(at) orelse break;
+                    }
+                    try w.writeByte('\n');
+                    said += 1;
+                    continue;
+                },
+                .node => g.edges[g.nodes[v.index].start..][0..g.nodes[v.index].len],
+                .step => &.{g.steps[v.index].from},
+                .unit => &.{g.units[v.index].from},
+            };
+            for (below) |x| {
+                if (x == Vertex.nothing or !r.red.isSet(flat(g, x))) continue;
+                const slot = try by.getOrPut(a, x);
+                if (slot.found_existing) continue;
+                slot.value_ptr.* = v;
+                try list.append(a, x);
+            }
+        }
+    }
+
+    fn write(r: *const Reuse, v: Vertex, w: *Io.Writer) !void {
+        const g = &r.old;
+        const place, const what: S = switch (v.kind) {
+            .fact => .{
+                g.facts[v.index].what / 4,
+                @tagName(@as(reads.Part, @fromBackingInt(@as(u2, @intCast(g.facts[v.index].what % 4))))),
+            },
+            .step => .{
+                g.steps[v.index].what / width,
+                (comptime meta.fieldNames(cache.Topic) ++ [_]S{"nothing"})[g.steps[v.index].what % width],
+            },
+            .bucket => return w.print(" the impls {x}", .{g.buckets[v.index].name}),
+            .node, .unit, .piece => return,
+        };
+        try w.print(" {s} of ", .{what});
+        const at = if (place < r.places.len) r.places[place] else gone;
+        try r.path(r.definition(at) orelse return w.writeAll("what is gone"), w);
+        if (v.kind == .step) try w.writeAll(",");
+    }
+
+    fn path(r: *const Reuse, d: Def, w: *Io.Writer) Io.Writer.Error!void {
+        const c = r.db.crates.unkept[d.crate];
+        const row = c.row(d);
+        if (row.parent == Def.none) return w.writeAll(c.options.name);
+        try r.path(row.parent, w);
+        try w.print("::{s}", .{if (row.name == .empty) @tagName(row.kind) else c.symbols.get(row.name)});
+    }
+
     pub fn stands(r: *const Reuse, d: Def, question: reads.Ask) bool {
         // A crate below the program's own has one verdict for all of it.
         const at = r.facts.position(d) orelse return false;
