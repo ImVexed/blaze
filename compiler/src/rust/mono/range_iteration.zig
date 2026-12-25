@@ -46,7 +46,7 @@ pub fn lower(queue: *Queue, index: u32, f: *ssa.Function) !void {
     const option = (queue.records.get(result) orelse return).enumeration orelse return;
     if (option.memory or option.words() != 2 or option.count != 2 or option.values.len != 0 or
         option.payload != 1 or option.elem() != elem) return;
-    f.* = try build(queue.a, f, size);
+    f.* = try build(queue.stays, f, size);
 }
 
 fn build(a: std.mem.Allocator, f: *const ssa.Function, size: u8) !ssa.Function {

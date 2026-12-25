@@ -308,7 +308,7 @@ pub const Kept = struct {
     pub fn keeper(k: *Kept) !record.Keeper {
         const lanes = try k.a.alloc(*reads.Reads, k.sides.len);
         for (lanes, k.sides) |*to, *s| to.* = &s.reads;
-        return .{ .of = k, .first_lane = k.checked.len, .positions = &k.positions, .lanes = lanes, .main = &k.main, .expected = k.held, .take = take, .walk = walk, .begin = begin, .use = use, .follow = follow, .summaries = &k.summaries, .allocator = k.a };
+        return .{ .of = k, .first_lane = k.checked.len, .positions = &k.positions, .lanes = lanes, .main = &k.main, .expected = k.held, .take = take, .walk = walk, .begin = begin, .use = use, .follow = follow, .summaries = &k.summaries, .allocator = k.a, .backing = k.backing };
     }
 
     /// The numbers of the crates below stay as long as the key is the same.

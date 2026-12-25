@@ -3,6 +3,8 @@
 const std = @import("std");
 const reads = @import("../types/reads.zig");
 const general = @import("../../fast/general.zig").general;
+const Arena = @import("../../fast/arena.zig");
+const leaving = @import("leaving.zig");
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
@@ -467,12 +469,15 @@ pub const Queue = struct {
         // Who asks what type an identity is of, or where a line is, touches `faulty`.
         .unkept = &.{ "assembled", "foreign", "jobs", "locations", "mades", "sections", "type_ids", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "valued", "nested", "open", "opened", "origins", "out", "outside", "pages", "panic", "past", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "valued", "nested", "open", "opened", "origins", "out", "outside", "pages", "panic", "past", "preparing", "program", "q", "root", "scratch", "shared", "stays", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
     }
     a: A,
+    /// For what the program keeps when this queue ends: the code of its functions, and what `kept` hears of. `a` can
+    /// end with the queue.
+    stays: A,
     ts: tys.Types,
     q: *DB.Worker,
     scratch: A,
@@ -598,7 +603,7 @@ pub const Queue = struct {
         const local = try a.create(tys.Types.Local);
         try local.init(a);
         const arena = &memory[1];
-        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try .init(q, .symbol), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .stays = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try .init(q, .symbol), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
         if (q.reads != null) for ([_]*types.solve.Cache{ &queue.solve_cache, &queue.proof_cache }) |cache| {
             cache.sources = try .create(a, .small);
         };
@@ -2074,7 +2079,7 @@ pub const Queue = struct {
             self.pool.images.items[@backingInt(image.*)].undef = d.undef;
             try self.pool.place(image.*, false);
         }
-        const out = try self.a.alloc(u32, c.sites.len);
+        const out = try self.stays.alloc(u32, c.sites.len);
         for (c.sites, out) |site, *to| to.* = switch (site.to) {
             .need => |n| numbers[n].number,
             .datum => |n| (try self.pool.image(images[n]).placement()).offset,
@@ -2347,6 +2352,11 @@ pub const Queue = struct {
     /// After the last function.
     fn close(self: *Queue) !void {
         if (self.out.linked) |*l| l.notes = try self.pool.log.finish(self.a, &self.out.module);
+        if (self.a.ptr != self.stays.ptr) try leaving.leave(self);
+    }
+    /// From here on `a` is for what only the walk needs.
+    fn walkIn(self: *Queue, a: A) void {
+        self.a, self.scratch, self.layout.arena, self.pool.allocator, self.pool.log.a = .{ a, a, a, a, a };
     }
     /// Prepares the jobs from `i` to `end`.
     pub fn turn(self: *Queue, i: *usize, end: usize) !void {
@@ -2428,8 +2438,8 @@ pub const Queue = struct {
         try self.out.module.mergeDataPointers(self.a, try self.pool.nativePointers(self.a));
         timer.lap("mono data");
         const n = self.jobs.items.len;
-        try self.out.module.functions.resize(self.a, n);
-        const owners = try self.a.alloc(Def, n);
+        try self.out.module.functions.resize(self.stays, n);
+        const owners = try self.stays.alloc(Def, n);
         for (owners, self.jobs.items) |*d, job| d.* = self.ts.get(job.key).fn_def.def;
         self.out.owners = owners;
         if (self.out.arguments) |dest| {
@@ -2451,12 +2461,12 @@ pub const Queue = struct {
                 if (mine.failure) |err| return err;
                 if (mine.linked) |l| {
                     // The rest only needs its operands patched in the final copy.
-                    if (l.own == .no) func.* = try record.link(self.a, l.code.?, l.sites);
-                } else try retain(self.a, func);
+                    if (l.own == .no) func.* = try record.link(self.stays, l.code.?, l.sites);
+                } else try retain(self.stays, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
-            const lowered = try self.lower(j, self.a);
+            const lowered = try self.lower(j, self.stays);
             self.out.module.functions.items[j] = lowered;
         }
         timer.lap("mono emit");
@@ -2510,7 +2520,7 @@ pub const Queue = struct {
     /// `attach`, once it lies where it stays.
     pub fn another(self: *Queue, out: *Product, last: *past.Past, notes: *const @import("../code/requests.zig").Notes) !Queue {
         const a = self.a;
-        var made: Queue = .{ .layout = .{ .arena = a, .types = self.layout.types, .items = self.q }, .a = a, .scratch = self.scratch, .q = self.q, .out = out, .c = self.c, .tupled = self.tupled, .ts = self.ts, .pool = .{ .allocator = a, .module = &out.module, .past = last, .log = .from(a, notes) }, .panic = self.panic, .root = self.root, .shared = self.shared, .past = last };
+        var made: Queue = .{ .layout = .{ .arena = a, .types = self.layout.types, .items = self.q }, .a = a, .stays = self.stays, .scratch = self.scratch, .q = self.q, .out = out, .c = self.c, .tupled = self.tupled, .ts = self.ts, .pool = .{ .allocator = a, .module = &out.module, .past = last, .log = .from(a, notes) }, .panic = self.panic, .root = self.root, .shared = self.shared, .past = last };
         made.solve_cache.wide = try .create(a);
         made.globals = .{ .blocks = self.globals.blocks, .names = self.globals.names, .names_items = self.globals.names_items };
         made.sections.placed = true;
@@ -2641,6 +2651,11 @@ const has = @import("../items/data.zig").hasAttribute;
 pub const Measurement = struct { backing: A, coverage: *Coverage, from: enum { crate, entry } = .crate };
 
 pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?Measurement) !void {
+    var walk: Arena = .init(if (out.kept) |k| k.backing else a);
+    defer walk.deinit();
+    errdefer leaving.said(a, out) catch {
+        out.fault, out.member = .{ null, "" };
+    };
     var q = db.worker(db.types.allocator(), 0);
     defer bodies.release(&q);
     if (db.passing) |p| if (p.until == .readers and p.until.readers.programs == 0) return error.GapPassedBody;
@@ -2658,7 +2673,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.panics(), .root = root };
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .stays = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.panics(), .root = root };
     out.module.word = queue.ts.word();
     if (out.kept) |k| {
         queue.pool.log.a = a;
@@ -2717,14 +2732,20 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             try queue.seed(d);
             if (queue.jobs.items.len != i + 1) return error.DuplicateRoot;
         }
-        if (usual) if (out.kept) |k| if (try k.follow(k.of, &queue, workers)) return;
+        if (usual) if (out.kept) |k| {
+            if (try k.follow(k.of, &queue, workers)) return;
+            queue.walkIn(walk.allocator());
+        };
         try queue.finish(workers);
         // Nothing here runs before the roots.
         if (queue.sections.begins()) return error.GapLinkSection;
         return queue.close();
     }
     if (out.library) return exports.make(&queue, root, workers, measurement);
-    if (usual) if (out.kept) |k| if (try k.follow(k.of, &queue, workers)) return;
+    if (usual) if (out.kept) |k| {
+        if (try k.follow(k.of, &queue, workers)) return;
+        queue.walkIn(walk.allocator());
+    };
     var wrap = false;
     {
         // `items/entry.zig` says why, where the crate was checked.

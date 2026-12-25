@@ -250,7 +250,7 @@ pub const Source = struct {
         if (s.lane) |lane| return lane;
         const lane = if (s.variant.db != null) try s.variant.borrow() else lane: {
             const lane = try queue.a.create(Lane);
-            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.a, s.reads);
+            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.stays, s.reads);
             break :lane lane;
         };
         lane.queue.forms = queue.forms;
@@ -277,6 +277,8 @@ pub const From = union(enum) {
 pub const Keeper = struct {
     summaries: *Summaries,
     allocator: A,
+    /// For memory that goes with the queue.
+    backing: A,
     of: *anyopaque,
     /// How many instances the last program had, so that a table gets its room at once.
     expected: usize,
@@ -330,7 +332,7 @@ pub const Ahead = struct {
         };
         var made: IdMap(T, Made) = .empty;
         if (queue.out.kept) |k| try made.ensureTotalCapacity(queue.a, @intCast(k.expected));
-        return .{ .made = made, .pool = pool, .queue = queue, .threads = threads, .own = .{ .a = queue.a, .db = null, .options = .{ .panic = queue.panic, .target = queue.out.target, .code = true, .obligations = db.obligations } } };
+        return .{ .made = made, .pool = pool, .queue = queue, .threads = threads, .own = .{ .a = queue.stays, .db = null, .options = .{ .panic = queue.panic, .target = queue.out.target, .code = true, .obligations = db.obligations } } };
     }
 
     pub fn close(h: *Ahead) void {
@@ -582,7 +584,7 @@ pub const Lane = struct {
         const a = l.arena.allocator();
         try l.local.init(a);
         l.asks = .{ .a = a };
-        l.queue = .{ .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker }, .a = a, .scratch = l.scratch.allocator(), .q = &l.worker, .out = &l.out, .c = try .init(&l.worker, .symbol), .tupled = try l.worker.symbol("rust-call"), .ts = .{ .global = l.worker.types.global, .local = &l.local }, .pool = .{ .allocator = a, .module = &l.out.module, .traced = true }, .panic = v.options.panic };
+        l.queue = .{ .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker }, .a = a, .stays = a, .scratch = l.scratch.allocator(), .q = &l.worker, .out = &l.out, .c = try .init(&l.worker, .symbol), .tupled = try l.worker.symbol("rust-call"), .ts = .{ .global = l.worker.types.global, .local = &l.local }, .pool = .{ .allocator = a, .module = &l.out.module, .traced = true }, .panic = v.options.panic };
         if (l.worker.reads != null) for ([_]*Cache{ &l.queue.solve_cache, &l.queue.proof_cache }) |c| {
             c.sources = try .create(a, .small);
         };
@@ -970,8 +972,24 @@ pub fn deep(x: anytype, y: @TypeOf(x)) bool {
     }
 }
 
+/// Whether a value has all that it says in itself.
+fn flat(comptime V: type) bool {
+    return switch (@typeInfo(V)) {
+        .pointer => false,
+        .optional => |x| flat(x.child),
+        .array => |x| flat(x.child),
+        .@"struct" => |s| s.layout == .@"packed" or for (std.meta.fieldNames(V)) |name| {
+            if (!flat(@FieldType(V, name))) break false;
+        } else true,
+        .@"union" => |u| for (u.field_types) |F| {
+            if (!flat(F)) break false;
+        } else true,
+        else => true,
+    };
+}
+
 /// `x` with all that it points at in memory of `a`.
-fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
+pub fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
     const V = @TypeOf(x);
     if (V == ssa.Function) {
         var f = x;
@@ -984,7 +1002,7 @@ fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
         .pointer => |p| {
             const own = if (p.size == .slice) try a.alloc(p.child, x.len) else try a.create(p.child);
             if (p.size == .slice) {
-                for (x, own) |from, *to| to.* = try copy(a, from);
+                if (comptime flat(p.child)) @memcpy(own, x) else for (x, own) |from, *to| to.* = try copy(a, from);
             } else own.* = try copy(a, x.*);
             return own;
         },
