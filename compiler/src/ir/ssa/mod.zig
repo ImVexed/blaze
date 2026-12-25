@@ -11,6 +11,7 @@ pub const convention = @import("convention.zig");
 pub const digest = @import("digest.zig");
 pub const order = @import("order.zig");
 pub const jobs = @import("jobs.zig");
+pub const columns = @import("columns.zig");
 pub const remap = @import("remap.zig");
 pub const meaning = @import("meaning.zig");
 pub const overflow = @import("overflow.zig");
