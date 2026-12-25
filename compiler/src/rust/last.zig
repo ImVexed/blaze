@@ -843,6 +843,8 @@ pub const Follow = struct {
     fn forget(f: *Follow) void {
         f.queue.out.module = .{ .word = f.queue.out.module.word };
         f.k.used.clearRetainingCapacity();
+        f.k.made = 0;
+        f.k.nameless.clearRetainingCapacity();
         f.k.summaries.clearRetainingCapacity();
     }
 

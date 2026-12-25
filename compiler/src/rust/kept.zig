@@ -13,8 +13,10 @@ const digest = @import("types/digest.zig");
 const reads = @import("types/reads.zig");
 const reuse = @import("reuse.zig");
 const Rows = @import("rows.zig").Rows;
+const codes = @import("codes.zig");
 const said_mod = @import("said.zig");
 const record = @import("mono/record.zig");
+const mono = @import("mono/mod.zig");
 const defs = @import("names/defs.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
@@ -47,7 +49,7 @@ pub const Wanted = union(enum) {
     site: struct { site: @import("code/constants.zig").Site, called: bool },
     own_site: struct { item: Def, node: u32, called: bool },
 };
-/// The front of the row is the function, by `columns`. At its sites it has the numbers of the program that left the
+/// The code is elsewhere in the file: see `codes.zig`. At its sites it has the numbers of the program that left the
 /// file.
 pub const Written = struct {
     /// It is a value of its own, since it can be there still where the others name what is gone.
@@ -92,6 +94,7 @@ pub const Kept = struct {
     main: reads.Reads,
     lanes: ?[]const *const reads.Reads = null,
     files: [2]?*portable.Record = @splat(null),
+    codes: [2]codes.Codes = @splat(.{}),
     /// By name, old answers that hold: all of them once the program is walked, and before that those that somebody put
     /// here.
     rows: IdMap(u128, From.Held) = .empty,
@@ -122,6 +125,15 @@ pub const Kept = struct {
     root: reuse.Key = @splat(0),
     /// Those that this build used.
     used: std.ArrayList(Used) = .empty,
+    /// How many of them it made.
+    made: usize = 0,
+    /// Set by whoever has a file for `save` before the program is made.
+    early: ?codes.Early = null,
+    /// How many of `used` the walk has put into that file, and how long their code is there.
+    settled: usize = 0,
+    wrote: u64 = 0,
+    /// Instances that this build made since then and that are not in `used`, because no file can name them.
+    nameless: std.ArrayList(*const Record) = .empty,
     summaries: record.Summaries = .empty,
     /// Instances that could not be kept when the last file was written, and the sum of their names.
     lost: u32 = 0,
@@ -159,13 +171,18 @@ pub const Kept = struct {
         from: From,
         numbers: []const u32,
         function: u32,
+        /// Where its code is in the new file, if the walk put it there.
+        place: ?codes.Extent = null,
     };
     pub const Files = [2][]align(16) u8;
     /// `used`: the bytes of a set of those rows of the first file that the program has, in the second.
     const Head = extern struct {
-        magic: u64 = 0x36736e69_6f625a42,
+        magic: u64 = 0x37736e69_6f625a42,
+        code: u64 = 0,
         graph: u64,
         used: u64 = 0,
+        /// Rows with code.
+        places: u64 = 0,
         lost: u32,
         program: u16 = 0,
         /// `Parts`. Their unit is the last one.
@@ -190,8 +207,10 @@ pub const Kept = struct {
     /// The parts of one file.
     pub const Part = struct {
         head: Head,
+        code: []align(16) const u8 = &.{},
         graph: []align(16) const u8 = &.{},
         used: S = &.{},
+        places: []const codes.Extent = &.{},
         rows: []align(8) const u8 = &.{},
 
         /// How many instances it has. The unit of the program and that of its own parts follow them.
@@ -210,18 +229,38 @@ pub const Kept = struct {
             const none: Part = .{ .head = .{ .graph = 0, .lost = 0 } };
             if (bytes.len < start) return none;
             const head = mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
-            const rest = bytes[start..];
-            if (head.magic != none.head.magic or head.graph > rest.len or head.used > rest.len) return none;
-            const to = mem.alignForward(usize, @intCast(head.graph), 16);
-            if (to > rest.len or mem.alignForward(usize, @intCast(head.used), 16) > rest.len - to) return none;
+            if (head.magic != none.head.magic) return none;
+            var it: Cut = .{ .rest = bytes[start..] };
+            const code = it.next(head.code) orelse return none;
+            const graph = it.next(head.graph) orelse return none;
+            const used = it.next(head.used) orelse return none;
+            const places = it.next(head.places *| @sizeOf(codes.Extent)) orelse return none;
             return .{
                 .head = head,
-                .graph = rest[0..@intCast(head.graph)],
-                .used = rest[to..][0..@intCast(head.used)],
-                .rows = @alignCast(rest[to + mem.alignForward(usize, @intCast(head.used), 16) ..]),
+                .code = code,
+                .graph = graph,
+                .used = used,
+                .places = @ptrCast(places),
+                .rows = it.rest,
             };
         }
+
+        /// Each piece of a file starts at a multiple of 16.
+        const Cut = struct {
+            rest: []align(16) const u8,
+
+            fn next(c: *Cut, len: u64) ?[]align(16) const u8 {
+                if (len > c.rest.len) return null;
+                const out = c.rest[0..@intCast(len)];
+                c.rest = @alignCast(c.rest[@min(c.rest.len, after(len))..]);
+                return out;
+            }
+        };
     };
+
+    fn after(len: u64) usize {
+        return @intCast(mem.alignForward(u64, len, 16));
+    }
 
     /// What one thread needs. Its worker asks what `reuse.zig` compares, and its reads are those of the thread's lane
     /// too.
@@ -409,6 +448,7 @@ pub const Kept = struct {
             .walk = walk,
             .begin = begin,
             .use = use,
+            .settle = settle,
             .follow = follow,
             .parts = &k.parts,
             .summaries = &k.summaries,
@@ -458,6 +498,8 @@ pub const Kept = struct {
             d.* = if (at == reuse.Finder.gone) .none else k.db.definitions[k.reuse.facts.below + at];
         }
         file.own = own;
+        // The program writes into the bytes that `open` got.
+        k.codes[n] = .{ .bytes = @constCast(part.code), .list = part.places };
         for (0..k.counts[n]) |i| k.held += @intFromBool(r.holdsBeside(i));
         k.files[n] = file;
     }
@@ -485,7 +527,7 @@ pub const Kept = struct {
 
     fn follow(
         of: *anyopaque,
-        queue: *@import("mono/mod.zig").Queue,
+        queue: *mono.Queue,
         workers: ?*@import("../fast/work_pool.zig").WorkPool,
     ) anyerror!bool {
         const k: *Kept = @ptrCast(@alignCast(of));
@@ -542,9 +584,7 @@ pub const Kept = struct {
             ),
             inline .bounds, .personality, .@"resume" => |_, tag| @unionInit(Need, @tagName(tag), {}),
         };
-        if (!mem.isAligned(@intFromPtr(row.front.ptr), columns.alignment)) return null;
-        // It is in the bytes that `open` got, and nobody else takes this row.
-        var f = columns.over(@alignCast(@constCast(row.front))) orelse return null;
+        var f = k.function(at) orelse return null;
         f.name = x.name;
         const out = try k.a.create(Record);
         out.* = .{
@@ -569,8 +609,41 @@ pub const Kept = struct {
 
     /// The function in a row of a file, without its name.
     pub fn function(k: *const Kept, at: From.Held) ?ssa.Function {
-        const row = (k.files[at.file] orelse return null).find(at.row, .instance) orelse return null;
-        return columns.over(@alignCast(@constCast(row.front)));
+        return k.codes[at.file].function(at.row);
+    }
+
+    /// Whether this build made the code of `x`, and in a form that a file can have.
+    pub fn owns(k: *const Kept, x: *const Used) bool {
+        return x.from == .made and
+            x.from.made.lane >= k.checked.len and
+            x.record.result.code.?.function.machine == null;
+    }
+
+    /// The queue is between two waves, and what it took has its numbers. Whether the memory can go in which this build
+    /// made code: it is in the file then, or in `stays` where no file has it. `last_wave`: there is no other.
+    fn settle(of: *anyopaque, stays: A, scratch: A, last_wave: bool) anyerror!bool {
+        const k: *Kept = @ptrCast(@alignCast(of));
+        const list = k.used.items[k.settled..];
+        if (k.settled == 0) {
+            if (k.early == null or k.made < k.at_once or !k.many()) return false;
+        } else if (list.len < k.at_once and !last_wave) return false;
+        if (k.early) |*early| {
+            const end = try codes.Wave.write(k, scratch, list, early, start, k.wrote);
+            if (end) |n| k.wrote = n else k.early = null;
+        }
+        for (list) |*x| {
+            if (x.from != .made or x.from.made.lane < k.checked.len or k.early != null and k.owns(x)) continue;
+            try k.nameless.append(k.a, x.record);
+        }
+        for (k.nameless.items) |r| try mono.retain(stays, &@constCast(r).result.code.?.function);
+        k.nameless.clearRetainingCapacity();
+        k.settled = k.used.items.len;
+        return true;
+    }
+
+    /// Whether so many are made that the first file is written.
+    fn many(k: *const Kept) bool {
+        return k.files[0] == null or k.made > k.lost + k.held / 8;
     }
 
     /// Of all that instance `key` asks the program for and says to its callers, which is the record but for the body
@@ -727,7 +800,10 @@ pub const Kept = struct {
         // `take` found a kept one by its name.
         const name = switch (from) {
             .held => |at| k.graphOf(at.file).nameBeside(at.row),
-            .made => try k.sides[0].name(key) orelse return,
+            .made => |m| try k.sides[0].name(key) orelse {
+                if (m.lane >= k.checked.len) try k.nameless.append(k.a, r);
+                return;
+            },
         };
         try k.used.append(k.a, .{
             .name = name,
@@ -737,6 +813,7 @@ pub const Kept = struct {
             .numbers = numbers,
             .function = function_,
         });
+        k.made += @intFromBool(from == .made);
     }
 
     // Facts deliberately ignore numbering and places. A linked program cannot:
@@ -824,7 +901,8 @@ pub const Kept = struct {
                 names +%= x.name;
             }
         }
-        const n: u1 = @intFromBool(k.files[0] != null and made <= k.lost + k.held / 8);
+        std.debug.assert(made == k.made);
+        const n: u1 = @intFromBool(!k.many());
         if (n == 0 or made != k.lost or names != k.losing) return n;
         if (k.program != null and k.proof == null) return n;
         // Those that no file can have are made again by each build, and can ask for other parts.
@@ -923,7 +1001,8 @@ pub const Kept = struct {
         var since = k.since orelse try k.reuse.with(&.{}, k.workers, k.team);
         const olds: []const *const reuse.Reuse = if (n == 1) &.{&since} else &.{ &k.reuse, &since };
         const r = if (n == 1) &since else &k.reuse;
-        const graph = try r.saveBeside(olds, list, keep, lanes, k.workers, k.team, to, start) orelse return null;
+        const graph_at = start + after(rows.code);
+        const graph = try r.saveBeside(olds, list, keep, lanes, k.workers, k.team, to, graph_at) orelse return null;
         timer.lap("save graph");
         // A row goes by the number of its unit.
         const placed = try a.alloc(u32, count);
@@ -932,13 +1011,21 @@ pub const Kept = struct {
             at.* = if (yes) there else last.no_row;
             there += @intFromBool(yes);
         }
-        const used_at = mem.alignForward(u64, start + graph.len, 16);
+        const used_at = graph_at + after(graph.len);
         to.write(used_at, used);
         const w = &rows.all;
         // The row after those of the instances is that of the names.
-        const tables_at = mem.alignForward(u64, used_at + used.len, 16);
+        const places_at = used_at + after(used.len);
+        const tables_at = places_at + after(there * @sizeOf(codes.Extent));
         const bodies_at = tables_at + try w.room(there + 1);
-        try rows.write(placed, to, bodies_at);
+        try rows.write(placed, to, start, bodies_at);
+        const places = try scratch.alloc(codes.Extent, there);
+        for (placed, rows.extents) |row, x| {
+            if (row != last.no_row) {
+                places[row] = x;
+            }
+        }
+        to.write(places_at, mem.sliceAsBytes(places));
         try w.row(0, .names, &.{ mem.sliceAsBytes(w.own_names.items), mem.sliceAsBytes(w.own_positions.items) });
         to.write(bodies_at + w.apart, w.bodies.items);
         const tables = try w.start(k.reuse.key, try k.crates(), k.team);
@@ -946,8 +1033,10 @@ pub const Kept = struct {
         to.write(tables_at, tables);
         timer.lap("save rows");
         var head: Head = .{
+            .code = rows.code,
             .graph = graph.len,
             .used = used.len,
+            .places = there,
             .lost = 0,
             .program = @intFromBool(program and keep[count]),
             .parts = if (parts != Parts.nothing and keep[keep.len - 1]) parts else Parts.nothing,

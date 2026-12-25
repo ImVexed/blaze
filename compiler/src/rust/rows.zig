@@ -5,7 +5,7 @@ const std = @import("std");
 const portable = @import("types/portable.zig");
 const record = @import("mono/record.zig");
 const kept = @import("kept.zig");
-const columns = @import("../ir/ssa/mod.zig").columns;
+const codes = @import("codes.zig");
 const no_row = @import("last.zig").no_row;
 const Kept = kept.Kept;
 const Used = Kept.Used;
@@ -29,12 +29,16 @@ pub const Rows = struct {
     places: []const u32 = &.{},
     /// Has a number for all that the instances name.
     all: portable.Writer,
+    /// By instance, where its code is. The walk has put some there, and the others come behind these.
+    extents: []codes.Extent,
+    /// Room for the code of all.
+    code: u64,
     parts: []Part,
     /// The parts that are written now start with this one.
     now: usize = 0,
     to: Sink = undefined,
-    /// Where the bodies start in the file.
-    base: u64 = 0,
+    /// Where the code and the bodies start in the file.
+    bases: [2]u64 = @splat(0),
     failed: std.atomic.Value(u16) = .init(0),
 
     const Part = struct {
@@ -43,6 +47,9 @@ pub const Rows = struct {
         w: portable.Writer = undefined,
         rows: []const portable.Row = &.{},
         bodies: []const u8 = &.{},
+        /// What it writes of the code, and where that goes.
+        code: codes.Bytes = &.{},
+        code_at: u64 = 0,
         /// Of its rows, among all, and of its bodies.
         first: usize = 0,
         at: u64 = 0,
@@ -52,20 +59,37 @@ pub const Rows = struct {
     pub fn init(k: *Kept, a: A, list: []const *const Used, keep: []bool) !Rows {
         const parts = try a.alloc(Part, std.math.divCeil(usize, list.len, k.at_once) catch unreachable);
         for (parts) |*p| p.* = .{ .arena = .init(k.backing) };
-        var r: Rows = .{ .k = k, .list = list, .keep = keep, .all = k.writer(a), .parts = parts };
+        var r: Rows = .{
+            .k = k,
+            .list = list,
+            .keep = keep,
+            .all = k.writer(a),
+            .parts = parts,
+            .extents = try a.alloc(codes.Extent, list.len),
+            .code = k.wrote,
+        };
         defer for (parts) |*p| {
             _ = p.arena.reset(.free_all);
         };
         k.team.few(parts.len, &r, find);
         try r.sound();
         for (parts) |*p| try r.all.take(&p.w);
+        r.code = codes.place(r.extents, k.wrote);
         return r;
     }
 
-    /// Writes the bodies of those that `places` names from `base` on. Their rows are in `all`. Only the parts that
-    /// threads work on are in memory.
-    pub fn write(r: *Rows, places: []const u32, to: Sink, base: u64) !void {
-        r.places, r.to, r.base = .{ places, to, base };
+    /// Writes the code of those that `places` names from `code` on, and their bodies from `base` on. Their rows are in
+    /// `all`. Only the parts that threads work on are in memory.
+    pub fn write(r: *Rows, places: []const u32, to: Sink, code: u64, base: u64) !void {
+        r.places, r.to, r.bases = .{ places, to, .{ code, base } };
+        // The graph can lack some that had room.
+        for (r.extents, places) |*x, row| {
+            if (row == no_row) x.len = 0;
+        }
+        _ = codes.place(r.extents, r.k.wrote);
+        for (r.extents, r.list) |*x, from| {
+            if (from.place) |at| x.* = at;
+        }
         defer for (r.parts) |*p| p.arena.deinit();
         while (r.now < r.parts.len) {
             const some = r.parts[r.now..][0..@min(2 * r.k.team.size(), r.parts.len - r.now)];
@@ -102,7 +126,7 @@ pub const Rows = struct {
         var nodes: Kept.Nodes = .{ .arena = .init(r.k.backing) };
         defer nodes.arena.deinit();
         const first, const end = r.part(i);
-        for (r.list[first..end], r.keep[first..end]) |x, *yes| {
+        for (r.list[first..end], r.keep[first..end], r.extents[first..end]) |x, *yes, *extent| {
             _ = scratch.reset(.retain_capacity);
             const row = try rowOf(r.k, &nodes, scratch.allocator(), x);
             if (row) |*it| {
@@ -110,6 +134,8 @@ pub const Rows = struct {
                 try it.put(&b);
             }
             yes.* = row != null and p.w.failed == null;
+            const here = yes.* and x.place == null;
+            extent.* = .{ .at = 0, .len = if (here) try codes.length(&x.record.result.code.?.function) else 0 };
             // It names an item that the compiler made up for this run.
             if (p.w.failed) |err| if (err == error.OutOfMemory) return err;
             p.w.failed = null;
@@ -129,34 +155,33 @@ pub const Rows = struct {
         var nodes: Kept.Nodes = .{ .arena = .init(r.k.backing) };
         defer nodes.arena.deinit();
         const first, const end = r.part(i);
-        for (r.list[first..end], r.places[first..end]) |x, to| {
+        var from: ?u64 = null;
+        var after: u64 = 0;
+        for (r.list[first..end], r.extents[first..end]) |x, at| {
+            if (x.place != null or at.len == 0) continue;
+            if (from == null) from = at.at;
+            after = at.end();
+        }
+        p.code_at = from orelse 0;
+        p.code = try p.arena.allocator().alignedAlloc(u8, codes.aligned, @intCast(after - p.code_at));
+        for (r.list[first..end], r.places[first..end], r.extents[first..end]) |x, to, *at| {
             if (to != no_row) {
                 _ = scratch.reset(.retain_capacity);
-                const row = (try rowOf(r.k, &nodes, scratch.allocator(), x)).?;
                 var b = w.bytes(scratch.allocator());
-                try row.put(&b);
-                const f = &x.record.result.code.?.function;
-                const body = try scratch.allocator().alignedAlloc(
-                    u8,
-                    .fromByteUnits(columns.alignment),
-                    columns.size(f),
-                );
-                columns.put(body, f);
-                var own = columns.over(body).?;
-                if (x.numbers.len != 0) _ = record.number(&own, row.of.sites, x.numbers);
-                try w.alignTo(columns.alignment);
-                try w.row(to, .instance, &.{ body, b.bytes.items });
+                try (try rowOf(r.k, &nodes, scratch.allocator(), x)).?.put(&b);
+                try w.row(to, .instance, &.{ "", b.bytes.items });
+                if (x.place == null) codes.put(p.code, p.code_at, x, at);
             }
         }
-        try w.alignTo(columns.alignment);
         p.rows, p.bodies = .{ w.rows.items, w.bodies.items };
     }
 
     fn settle(r: *Rows, _: usize, i: usize) void {
         const p = &r.parts[r.now + i];
         portable.Writer.settle(r.all.rows.items[p.first..][0..p.rows.len], p.bodies);
-        r.to.write(r.base + p.at, p.bodies);
-        p.rows, p.bodies = .{ &.{}, &.{} };
+        r.to.write(r.bases[0] + p.code_at, p.code);
+        r.to.write(r.bases[1] + p.at, p.bodies);
+        p.rows, p.bodies, p.code = .{ &.{}, &.{}, &.{} };
         _ = p.arena.reset(.free_all);
     }
 };

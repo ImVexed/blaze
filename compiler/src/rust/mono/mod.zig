@@ -2830,6 +2830,7 @@ pub const Queue = struct {
         while (i < self.jobs.items.len) {
             if (ahead) |*h| try h.make(i);
             try self.turn(&i, self.jobs.items.len);
+            if (ahead) |*h| try h.settle(i == self.jobs.items.len);
         }
         // The program makes the few that are left itself.
         if (ahead) |*h| h.close();
@@ -3047,8 +3048,11 @@ pub const Queue = struct {
     }
 };
 
+/// The code of a function.
+pub const lists = .{ "insts", "blocks", "block_preds", "phi_incomings", "call_args" };
+
 pub fn retain(a: A, f: *ssa.Function) !void {
-    inline for (.{ "insts", "blocks", "block_preds", "phi_incomings", "call_args" }) |name| {
+    inline for (lists) |name| {
         @field(f, name) = try @field(f, name).clone(a);
     }
 }

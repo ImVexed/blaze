@@ -9,6 +9,10 @@ const Session = @import("../session.zig").Session;
 const Def = @import("../ids.zig").Def;
 const work = @import("../../fast/work_pool.zig");
 const prelude = @import("programs.zig").items;
+const codes = @import("../codes.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const Sink = @import("../../fast/sink.zig").Sink;
+const Memory = @import("../../fast/sink.zig").Memory;
 const A = std.mem.Allocator;
 const S = []const u8;
 const debug = std.debug;
@@ -16,11 +20,48 @@ const heap = std.heap;
 
 /// Who writes the file of a build once more.
 threadlocal var writers: []const *work.WorkPool = &.{};
+/// Where a build that walks puts the code of its waves.
+threadlocal var early: ?*Early = null;
 threadlocal var text: S = "";
 
 fn read(_: A, _: S) !S {
     return text;
 }
+
+/// A new file in memory while the program is walked.
+const Early = struct {
+    file: Memory,
+    /// Instances of a wave.
+    at_once: usize = 1,
+    /// Waves that can be used from the file.
+    room: usize = std.math.maxInt(usize),
+    /// What the program uses of them.
+    given: std.ArrayList(codes.Bytes) = .empty,
+
+    fn interface(e: *Early) codes.Early {
+        return .{ .of = e, .open = open, .map = map };
+    }
+
+    fn open(of: *anyopaque) ?Sink {
+        const e: *Early = @ptrCast(@alignCast(of));
+        return e.file.sink();
+    }
+
+    fn map(of: *anyopaque, at: u64, len: usize) ?codes.Bytes {
+        const e: *Early = @ptrCast(@alignCast(of));
+        if (e.given.items.len == e.room) return null;
+        const out = e.file.a.alignedAlloc(u8, codes.aligned, len) catch return null;
+        @memcpy(out, e.file.bytes.items[@intCast(at)..][0..len]);
+        e.given.append(e.file.a, out) catch return null;
+        return out;
+    }
+
+    fn has(e: *const Early, f: *const ssa.Function) bool {
+        return for (e.given.items) |x| {
+            if (@intFromPtr(f.insts.bytes) -% @intFromPtr(x.ptr) < x.len) break true;
+        } else false;
+    }
+};
 
 const Left = struct { checked: []align(16) const u8 = &.{}, instances: [2][]align(16) const u8 = @splat(&.{}) };
 const Built = struct {
@@ -106,6 +147,10 @@ const Built = struct {
         for (&files, last.instances) |*to, from| to.* = @constCast(try aligned(mem, &.{from}));
         const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), files, .{ .pool = pool });
         defer kept.close();
+        if (early) |e| {
+            e.file, e.given = .{ .{ .a = mem }, .empty };
+            kept.early, kept.at_once = .{ e.interface(), e.at_once };
+        }
         const held = kept.proof != null;
         // No build turns the graph of an earlier one again.
         for ([_]?*const reuse.Reuse{ &kept.reuse, if (kept.since) |*since| since else null }) |x| {
@@ -156,6 +201,14 @@ const Built = struct {
         const code = (try @import("../../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items;
         var left = last;
         if (past.left) |x| left.checked = try aligned(a, &.{x});
+        // The code of each instance that this build made is where the file has it, and is nowhere else.
+        if (early) |e| {
+            if (e.given.items.len != 0 and e.room > e.given.items.len) {
+                for (kept.used.items) |x| {
+                    try t.expectEqual(x.from == .made, e.has(&product.module.functions.items[x.function]));
+                }
+            }
+        }
         kept.at_once = 2;
         kept.tell();
         if (kept.choice()) |n| {
@@ -183,7 +236,8 @@ const Built = struct {
     }
 
     fn saved(a: A, mem: A, kept: *Kept, n: u1) !?[]align(16) const u8 {
-        var memory: @import("../../fast/sink.zig").Memory = .{ .a = mem };
+        var own: Memory = .{ .a = mem };
+        const memory = if (early) |e| &e.file else &own;
         const left = try kept.save(mem, n, memory.sink()) orelse return null;
         try t.expect(!memory.failed and left.file == n);
         return try aligned(a, &.{memory.bytes.items});
@@ -282,6 +336,40 @@ test "rust.kept the instances of a file are the same bytes however many threads 
     defer writers = &.{};
     const built: Built = try .of(arena.allocator(), lease.pool, program, .{}, .asked);
     try t.expect(Kept.Part.of(built.left.instances[0]).rows.len != 0);
+}
+
+test "rust.kept a build that puts its code into the file while it walks leaves the file and the program of one that does not" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: Built = try .of(a, lease.pool, program, .{}, .asked);
+    const edited = try std.mem.replaceOwned(u8, a, program, "{ s.side }", "{ s.side + 1 }");
+    const whole: Built = try .of(a, lease.pool, edited, .{}, .asked);
+    for ([_]usize{ 1, 3, 1000 }) |at_once| {
+        for ([_]usize{ 0, 1, 2, std.math.maxInt(usize) }) |room| {
+            errdefer debug.print("{d} at once, {d} waves\n", .{ at_once, room });
+            var e: Early = .{ .file = undefined, .at_once = at_once, .room = room };
+            early = &e;
+            defer early = null;
+            const same: Built = try .of(a, lease.pool, program, .{}, .asked);
+            // The program has fewer than 1000 instances.
+            const least: usize = if (at_once == 1000) 0 else if (at_once == 1) 3 else 1;
+            try t.expect(e.given.items.len >= @min(room, least) and (least != 0 or e.given.items.len == 0));
+            try t.expectEqualSlices(u8, first.code, same.code);
+            // Another build can have met more open goals on the way to an instance, which its row says.
+            const one: Kept.Part = .of(first.left.instances[0]);
+            const other: Kept.Part = .of(same.left.instances[0]);
+            try t.expectEqualSlices(u8, one.code, other.code);
+            try t.expectEqualSlices(codes.Extent, one.places, other.places);
+            // The next one makes few, so it writes the second file, and at the end.
+            const after: Built = try .of(a, lease.pool, edited, same.left, .asked);
+            try t.expectEqual(0, e.given.items.len);
+            try t.expectEqualSlices(u8, whole.code, after.code);
+            try t.expectEqualStrings("small", after.made);
+        }
+    }
 }
 
 test "rust.kept two files are the program of one that was written at once" {

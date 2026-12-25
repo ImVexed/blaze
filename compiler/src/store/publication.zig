@@ -66,6 +66,22 @@ pub fn map(io: Io, dir: Io.Dir, path: []const u8) Io.Cancelable!?Mapping {
     return posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch null;
 }
 
+/// The same for `len` bytes of an open file from `at` on. What it gives starts there, and `unmap` gets the first.
+pub fn mapPart(file: Io.File, at: u64, len: usize) ?struct { Mapping, []u8 } {
+    if (windows) return null;
+    const from = std.mem.alignBackward(u64, at, heap.pageSize());
+    const before: usize = @intCast(at - from);
+    const memory = posix.mmap(
+        null,
+        before + len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE },
+        file.handle,
+        from,
+    ) catch return null;
+    return .{ memory, memory[before..] };
+}
+
 pub fn unmap(memory: Mapping) void {
     if (windows) heap.page_allocator.free(memory) else posix.munmap(memory);
 }
