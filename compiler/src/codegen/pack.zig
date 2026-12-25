@@ -104,11 +104,13 @@ pub const Store = struct {
         return s;
     }
 
+    /// Of a whole file, which each build reads again, so it is the hash that takes many bytes at once.
     fn sum(s: *const Store, bytes: S) Key {
-        var h = Hash.init(.{});
-        h.update(&s.domain);
+        var h = std.crypto.hash.Blake3.init(.{ .key = s.domain });
         h.update(bytes);
-        return h.finalResult();
+        var out: Key = undefined;
+        h.final(&out);
+        return out;
     }
 
     fn read(s: *Store, bytes: S, base: bool) !void {
