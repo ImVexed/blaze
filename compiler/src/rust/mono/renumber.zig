@@ -254,7 +254,9 @@ pub const Map = struct {
         for (block.offsets, block.shapes, 0..) |offset, shape, i| {
             const at = m.thread(@intCast(i)) orelse continue;
             n += 1;
-            const bytes = if (block.at + offset + shape.len <= end and shape.len != 0)
+            // One of zeros has none, and where they would be there can be data that this build added.
+            const there = shape.len != 0 and block.at + offset + shape.len <= end;
+            const bytes = if (there)
                 from.globals.items[block.at + offset ..][0..shape.len]
             else blk: {
                 const zeros = try scratch.alloc(u8, shape.len);
@@ -262,7 +264,7 @@ pub const Map = struct {
                 break :blk zeros;
             };
             const first = std.sort.partitionPoint(ssa.DataPointer, from.data_pointers.items, block.at + offset, below);
-            const linked = first != from.data_pointers.items.len and
+            const linked = there and first != from.data_pointers.items.len and
                 from.data_pointers.items[first].at < block.at + offset + shape.len;
             images[at] = .{ .bytes = bytes, .alignment = shape.alignment, .linked = linked };
         }

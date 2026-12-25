@@ -114,7 +114,7 @@ pub const Settings = struct {
 
 /// No key has it, so an answer about the crate must not follow from it. The test below names who may read it.
 pub const Unkeyed = struct {
-    pub const unsaved = .{ "queue", "expander", "lane" };
+    pub const unsaved = .{ "queue", "expander", "lane", "like" };
 
     source: Given("source"),
     queue: Given("queue") = null,
@@ -128,6 +128,7 @@ pub const Unkeyed = struct {
     link_dirs: Given("link_dirs"),
     expander: Given("expander") = null,
     lane: Given("lane") = null,
+    like: Given("like") = null,
 
     pub fn of(o: Options) Unkeyed {
         var u: Unkeyed = undefined;

@@ -296,7 +296,6 @@ pub fn standingIn(
     left: ?Kept.Left,
     next: ?*const Program,
 ) !?mono.Standing {
-    const linked = p.linked orelse return null;
     const new = if (left) |x| x.rows else null;
     const about, const numbers = if (new != null) .{ left.?.about, k.numbers } else .{ k.rows_id, k.heads[0][1] };
     for ([_]Key{ numbers, k.root }) |x| if (mem.allEqual(u8, &x, 0)) return null;
@@ -313,6 +312,7 @@ pub fn standingIn(
         }
         return .{ .file = file, .rows = rows, .numbers = k.standing.numbers };
     }
+    const linked = p.linked orelse return null;
     const rows = try a.alloc(u32, p.module.functions.items.len);
     @memset(rows, no_row);
     for (k.used.items, 0..) |*x, i| {
@@ -868,11 +868,13 @@ pub const Follow = struct {
         const list = try k.used.addManyAsSlice(k.a, functions.items.len);
         var t: Taking = .{ .f = f, .p = p, .functions = functions.items, .list = list };
         k.team.few(math.divCeil(usize, list.len, k.at_once) catch unreachable, &t, Taking.some);
-        return switch (t.wrong.load(.monotonic)) {
-            0 => null,
-            Taking.gone => "the code of a function in the file is damaged",
-            else => |n| @as(A.Error, @errorCast(@errorFromInt(n))),
-        };
+        switch (t.wrong.load(.monotonic)) {
+            0 => {},
+            Taking.gone => return "the code of a function in the file is damaged",
+            else => |n| return @as(A.Error, @errorCast(@errorFromInt(n))),
+        }
+        for (list) |x| try k.summaries.put(k.a, x.key, x.record.result.code.?.summary);
+        return null;
     }
 
     const Taking = struct {

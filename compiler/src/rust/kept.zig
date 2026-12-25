@@ -593,7 +593,7 @@ pub const Kept = struct {
             ),
             inline .bounds, .personality, .@"resume" => |_, tag| @unionInit(Need, @tagName(tag), {}),
         };
-        var f = k.function(at) orelse return null;
+        var f = k.function(at) orelse return .{ .key = key };
         f.name = x.name;
         const out = try k.a.create(Record);
         out.* = .{
