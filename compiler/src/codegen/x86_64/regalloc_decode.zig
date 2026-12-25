@@ -49,7 +49,6 @@ const sysv = check.Abi{
     .result = .{ RAX, RDX },
     .volatiles = vectors_lost | regs(&.{ RAX, RCX, RDX, RSI, RDI, 8, 9, 10, 11 }),
     .preserved = regs(&.{ RBX, RBP, 12, 13, 14, 15 }),
-    .pinned = regs(&.{15}),
     .thread = regs(&.{RCX}),
     .syscall_args = &.{ RDI, RSI, RDX, 10, 8, 9 },
     .syscall_number = RAX,
@@ -73,23 +72,14 @@ fn convention(kind: Convention) check.Abi {
             abi.preserved |= kept;
         },
         .strict => {
-            abi.pinned |= regs(&.{14});
+            // The guest's memory and its fuel.
+            abi.pinned = regs(&.{ 14, 15 });
             abi.preserved &= ~regs(&.{14});
             abi.staged = .{ RAX, 10, 11 };
             abi.frame = NO;
         },
     }
     return abi;
-}
-
-/// Whether a native function can safely allocate r15 as a callee-saved register.
-/// Restrict to leaf functions without SFI accesses so callers never overwrite a callee's sandbox base.
-pub fn canUseR15(f: *const ssa.Function) bool {
-    for (f.insts.items(.op)) |op| switch (op) {
-        .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64, .call, .call_indirect => return false,
-        else => {},
-    };
-    return true;
 }
 
 /// Refuses the function when a register or slot does not hold what its
@@ -126,7 +116,6 @@ pub fn input(
     const framed = e.framed and kind != .strict;
     var abi = named[@backingInt(f.convention)];
     if (!framed) abi.frame = NO;
-    if (kind != .strict and canUseR15(f)) abi.pinned = 0;
     const starts = try a.alloc(u32, e.starts.len);
     for (starts, e.starts) |*to, from| to.* = @intCast(from);
     var jumps: std.ArrayListUnmanaged(check.Jump) = .empty;

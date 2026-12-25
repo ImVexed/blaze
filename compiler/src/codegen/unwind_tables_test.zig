@@ -348,7 +348,7 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
             }
         } else return error.NoCall;
         var kept: usize = 0;
-        for ([_]struct { u8, x86.Reg }{ .{ 3, .rbx }, .{ 12, .r12 }, .{ 13, .r13 }, .{ 14, .r14 } }) |r| {
+        for ([_]struct { u8, x86.Reg }{ .{ 3, .rbx }, .{ 12, .r12 }, .{ 13, .r13 }, .{ 14, .r14 }, .{ 15, .r15 } }) |r| {
             const below = found.saved[r[0]] orelse continue;
             var store: ArrayListUnmanaged(u8) = .empty;
             try x86.enc.storeBase64(&store, a, r[1], .rbp, 16 - @as(i32, @intCast(below)));

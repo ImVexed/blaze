@@ -38,10 +38,6 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.load16(ptr, 2);
     _ = try b.load32(ptr, 4);
     _ = try b.load64(ptr, 8);
-    try b.sfiStore8(n, d);
-    try b.sfiStore64(n, d);
-    _ = try b.sfiLoad8(n);
-    _ = try b.sfiLoad64(n);
     _ = try b.call(callee, .u64, &.{n});
     _ = try b.callIndirect(try b.fnPtr(callee), .u64, &.{n});
     _ = try b.syscall(39, &.{});
@@ -123,6 +119,25 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try foreign.addFunction(a, try word.finish());
     for (foreign.functions.items[0].insts.items(.op)) |op| covered.insert(op);
     try testing.expectError(error.UnsupportedOp, x.compileModule(a, &foreign, .native));
+    // Only a sandbox has the memory of a guest.
+    for (0..4) |access| {
+        var guest: ssa.Module = .{};
+        defer guest.deinit(a);
+        var sandboxed = try builder("guest");
+        defer sandboxed.deinit();
+        const at = try sandboxed.param(0);
+        try sandboxed.ret(switch (access) {
+            0 => try sandboxed.sfiLoad8(at),
+            1 => try sandboxed.sfiLoad64(at),
+            else => stored: {
+                if (access == 2) try sandboxed.sfiStore8(at, at) else try sandboxed.sfiStore64(at, at);
+                break :stored at;
+            },
+        });
+        _ = try guest.addFunction(a, try sandboxed.finish());
+        for (guest.functions.items[0].insts.items(.op)) |op| covered.insert(op);
+        try testing.expectError(error.UnsupportedOp, x.compileModule(a, &guest, .native));
+    }
     var missing = covered.complement().iterator();
     while (missing.next()) |op| debug.print("no function has {t}\n", .{op});
     try testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());
@@ -767,10 +782,10 @@ test "x86 native caller saves preserve live values across cold, indirect, recurs
     }
 }
 
-test "x86 native caller saves survive unwinding landing pads and r15 respects sfi and calls" {
+test "x86 native caller saves survive unwinding landing pads and r15 holds values" {
     const decode = @import("../x86_64/regalloc_decode.zig");
     const regalloc_check = @import("../regalloc_check.zig");
-    // 1. Unwinding call with 6 live values (exceeds 4 non-leaf callee-saved regs) forces caller-save store
+    // 1. Unwinding call with 6 live values (exceeds 5 callee-saved regs) forces caller-save store
     //    before the call and reload after the call and in the landing pad.
     {
         var m: ssa.Module = .{ .personality = 0 };
@@ -860,17 +875,15 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         try expect(call_pos != 0 and normal_ret_pos != 0 and saved_slot != null and normal_reload and pad_reload);
         try testing.expectError(error.NoUnwindTables, JitArena.load(a, &code));
     }
-    // 2. Native leaf without SFI ops allocates r15 under pressure; leaf with SFI ops and any non-leaf
-    //    (e.g. caller calling a callee with SFI ops) never write r15.
-    const R15Case = enum { leaf_plain, leaf_sfi, caller_to_sfi };
-    for (std.enums.values(R15Case)) |case| {
+    // 2. Under pressure a leaf and a caller allocate r15.
+    for ([_]bool{ false, true }) |calls| {
         var m: ssa.Module = .{};
         defer m.deinit(a);
-        var sfi_callee = try Builder.init(a, "sfi_callee", &.{.u64}, .u64);
-        defer sfi_callee.deinit();
-        sfi_callee.switchToBlock(try sfi_callee.createBlock());
-        try sfi_callee.ret(try sfi_callee.sfiLoad64(try sfi_callee.param(0)));
-        const callee_id = try m.addFunction(a, try sfi_callee.finish());
+        var callee = try Builder.init(a, "callee", &.{.u64}, .u64);
+        defer callee.deinit();
+        callee.switchToBlock(try callee.createBlock());
+        try callee.ret(try callee.param(0));
+        const callee_id = try m.addFunction(a, try callee.finish());
 
         const pts: [10]ssa.IrType = @splat(.u64);
         var b = try Builder.init(a, "pressure", &pts, .u64);
@@ -878,11 +891,7 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         b.switchToBlock(try b.createBlock());
         var vs: [10]ssa.ValueId = undefined;
         for (&vs, 0..) |*v, idx| v.* = try b.param(@intCast(idx));
-        var sum = switch (case) {
-            .leaf_plain => try b.add(vs[0], vs[1]),
-            .leaf_sfi => try b.sfiLoad64(vs[0]),
-            .caller_to_sfi => try b.call(callee_id, .u64, &.{vs[0]}),
-        };
+        var sum = if (calls) try b.call(callee_id, .u64, &.{vs[0]}) else try b.add(vs[0], vs[1]);
         for (vs) |v| sum = try b.add(sum, v);
         for (vs) |v| sum = try b.bitXor(sum, v);
         try b.ret(sum);
@@ -899,6 +908,6 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
             if (step.rd == 15 or step.rd2 == 15) writes_r15 = true;
             pos = step.next;
         }
-        try testing.expectEqual(case == .leaf_plain, writes_r15);
+        try expect(writes_r15);
     }
 }

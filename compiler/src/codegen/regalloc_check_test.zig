@@ -78,24 +78,24 @@ fn Faulty(comptime Isa: type) type {
     };
 }
 
-/// Ten arguments, a pair result, a loop that exchanges two values and more
+/// Arguments, a pair result, a loop that exchanges two values and more
 /// live values than either ISA has registers. Only subtraction joins them,
 /// so exchanged operands always matter.
-fn busy(a: Allocator) !ssa.Module {
+fn busy(a: Allocator, comptime arguments: usize) !ssa.Module {
     var m = ssa.Module{};
     errdefer m.deinit(a);
-    const types: [10]ssa.IrType = @splat(.u64);
+    const types: [arguments]ssa.IrType = @splat(.u64);
     var b = try ssa.SsaBuilder.init(a, "busy", &types, .pair64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     try b.sealBlock(0);
-    var p: [10]u32 = undefined;
+    var p: [arguments]u32 = undefined;
     for (&p, 0..) |*v, i| v.* = try b.param(@intCast(i));
     const slot = try b.stackAlloc(16, 16);
     var v: [32]u32 = undefined;
     v[0] = try b.sub(p[0], p[1]);
     for (1..v.len) |i| v[i] = try b.sub(v[i - 1], p[(i + 1) % p.len]);
-    _ = try b.call(0, .pair64, &([_]u32{slot} ++ v[0..10].*));
+    _ = try b.call(0, .pair64, &([_]u32{slot} ++ v[0..arguments].*));
     try b.writeVar(0, 0, try b.load64(slot, 0));
     try b.writeVar(1, 0, try b.load64(slot, 8));
     try b.writeVar(2, 0, p[2]);
@@ -129,20 +129,20 @@ fn busy(a: Allocator) !ssa.Module {
 /// A call of itself with a landing pad. All but the result is live only into the pad, more of it
 /// than there are callee-saved registers. Both blocks compute with what they receive: a value that
 /// is only copied stays in two registers, and a fault that reads the other one is no fault.
-fn cleanup(a: Allocator) !ssa.Module {
+fn cleanup(a: Allocator, comptime arguments: usize) !ssa.Module {
     var m = ssa.Module{};
     errdefer m.deinit(a);
-    const types: [10]ssa.IrType = @splat(.u64);
+    const types: [arguments]ssa.IrType = @splat(.u64);
     var b = try ssa.SsaBuilder.init(a, "cleanup", &types, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     try b.sealBlock(0);
-    var p: [10]u32 = undefined;
+    var p: [arguments]u32 = undefined;
     for (&p, 0..) |*v, i| v.* = try b.param(@intCast(i));
     var v: [32]u32 = undefined;
     v[0] = try b.sub(p[0], p[1]);
     for (1..v.len) |i| v[i] = try b.sub(v[i - 1], p[(i + 1) % p.len]);
-    const result = try b.call(0, .u64, v[0..10]);
+    const result = try b.call(0, .u64, v[0..arguments]);
     const normal = try b.createBlock();
     const pad = try b.createBlock();
     try b.unwind(normal, pad);
@@ -357,9 +357,7 @@ test "planted allocation faults are all refused" {
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]bool{ false, true }) |pad| {
-        var m = try if (pad) cleanup(testing.allocator) else busy(testing.allocator);
-        defer m.deinit(testing.allocator);
-        try plantAll(a, &m, pad);
+        try plantAll(a, pad);
     }
 }
 
@@ -416,8 +414,12 @@ test "a vector register that the caller wants back and does not get is refused, 
     }
 }
 
-fn plantAll(a: Allocator, m: *const ssa.Module, pad: bool) !void {
+fn plantAll(a: Allocator, pad: bool) !void {
     inline for (.{ regalloc_decode, @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
+        // Of those that are read more than once several have to be in memory. Were it one alone, the scratch register
+        // would still hold it at the next read, and a reload that is left out would be no fault.
+        const arguments = if (isa == 0) 10 else 18;
+        const m = &(try if (pad) cleanup(a, arguments) else busy(a, arguments));
         const modes = if (isa == 0)
             .{arm.CodegenMode.native}
         else
@@ -492,9 +494,9 @@ const Flipper = struct {
 test "every flipped bit after the aarch64 peephole is refused in a busy module" {
     var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var m = try busy(testing.allocator);
+    var m = try busy(testing.allocator, 10);
     defer m.deinit(testing.allocator);
-    var unwinds = try cleanup(testing.allocator);
+    var unwinds = try cleanup(testing.allocator, 10);
     defer unwinds.deinit(testing.allocator);
     var flipper = Flipper{ .a = arena.allocator() };
     Flipper.proof.witness = &flipper.witness;

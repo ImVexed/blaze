@@ -60,6 +60,8 @@ fn memoryOp(c: *Lower, i: usize, x: ssa.Inst) CodegenError!Reg {
     const a = c.a;
     switch (x.op) {
         .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => {
+            // They find the guest's memory through r15, which holds values elsewhere.
+            if (!c.strict) return error.UnsupportedOp;
             // The index is always a scratch copy. Zero-extension must never
             // truncate an SSA value still live across the access.
             try c.read(x.lhs, .rax);
@@ -1029,7 +1031,6 @@ fn ArchConfig(comptime win: bool) type {
         }
 
         pub const REMAT_CONSTANTS = true;
-
         pub fn canFoldConst(func: *const ssa.Function, c: ssa.ValueId, user: u32, is_rhs: bool) bool {
             const val = func.constValueAt(c);
             const x = func.insts.get(user);
@@ -1087,9 +1088,8 @@ fn ArchConfig(comptime win: bool) type {
         pub const RESULT_REGS: []const u5 = row.result_gp;
         // rax, r10, r11 are scratch. Shifts and division own rcx and rdx.
         pub const CALLER_REGS: []const u5 = if (win) &.{ 8, 9 } else &.{ 7, 6, 8, 9 };
-        // Indexed sandbox accesses read r15; only native leaf functions without SFI accesses allocate it.
+
         pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14, 15 };
-        const CALLEE_REGS_NATIVE_NO_R15: []const u5 = &.{ 3, 12, 13, 14 };
         pub const CALLEE_REGS_SFI: []const u5 = &.{};
         // xmm0 and xmm1 are scalar scratch; xmm8 is scratch for SysV quad_lo/quad_hi shuffles.
         pub const FP_CALLER_REGS: []const u5 = if (win)
@@ -1114,9 +1114,8 @@ fn ArchConfig(comptime win: bool) type {
             };
         }
 
-        pub fn calleeRegs(func: *const ssa.Function, mode: @This().CodegenMode) []const u5 {
-            if (mode.isSfi()) return CALLEE_REGS_SFI;
-            return if (check.canUseR15(func)) CALLEE_REGS_NATIVE else CALLEE_REGS_NATIVE_NO_R15;
+        pub fn calleeRegs(_: *const ssa.Function, mode: @This().CodegenMode) []const u5 {
+            return if (mode.isSfi()) CALLEE_REGS_SFI else CALLEE_REGS_NATIVE;
         }
 
         comptime {
