@@ -145,7 +145,7 @@ const Built = struct {
         // The program writes into them.
         var files: Kept.Files = undefined;
         for (&files, last.instances) |*to, from| to.* = @constCast(try aligned(mem, &.{from}));
-        const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), files, .{ .pool = pool });
+        const kept = try Kept.open(mem, mem, t.allocator, &db, &past, @splat(9), files, .{ .pool = pool });
         defer kept.close();
         if (early) |e| {
             e.file, e.given = .{ .{ .a = mem }, .empty };
@@ -629,7 +629,7 @@ test "rust.mono native two programs share a new instance and save its original r
     var shared: Kept.Shared = .{};
     var last: Left = .{};
     for (0..2) |i| {
-        const k = try Kept.open(a, t.allocator, &db, &past, @splat(9), @splat(&.{}), .{ .pool = pool });
+        const k = try Kept.open(a, a, t.allocator, &db, &past, @splat(9), @splat(&.{}), .{ .pool = pool });
         defer k.close();
         shared.join(k, .{ .panic = try c.options.panics(), .target = null, .code = true });
         var product: mono.Product = .{

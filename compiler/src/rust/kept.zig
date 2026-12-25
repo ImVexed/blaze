@@ -297,10 +297,12 @@ pub const Kept = struct {
         }
     };
 
-    /// `bytes` become the memory of the functions that the program takes. `a` can be used by many threads. `past` is
+    /// `bytes` become the memory of the functions that the program takes. What the database learns is in `keep`, and
+    /// what only this, the next program and `reuse.Past` need is in `a`. Many threads can use both. `past` is
     /// what a check of the same database left, and `key` names all that decides about an instance and is not in the
     /// program's own crates, but for the passes that are left out.
     pub fn open(
+        keep: A,
         a: A,
         backing: A,
         db: *DB,
@@ -316,7 +318,7 @@ pub const Kept = struct {
         k.main = fresh(a, db);
         // A check that found every verdict in its file asked nothing, not even for the index.
         if (!db.indexed) {
-            var q = db.worker(a, 0);
+            var q = db.worker(keep, 0);
             q.reads = &k.main;
             try q.buildIndex();
         }
@@ -325,7 +327,7 @@ pub const Kept = struct {
         for (sides, workers, 0..) |*s, *w, i| {
             s.* = .{
                 .reads = fresh(a, db),
-                .worker = db.worker(a, @intCast(i)),
+                .worker = db.worker(keep, @intCast(i)),
                 .walk = undefined,
                 .nodes = .{ .arena = .init(backing) },
             };

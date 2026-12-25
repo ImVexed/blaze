@@ -854,7 +854,10 @@ pub const Follow = struct {
         const code = &x.made.?.record.result.code.?;
         std.debug.assert(!x.lost);
         var it = if (x.made.?.from.? == .held) code.function else try record.link(f.a, code, x.numbers);
-        if (x.made.?.from.? == .held) _ = record.number(&it, code.sites, x.numbers);
+        if (x.made.?.from.? == .held) {
+            try record.part(f.a, &it);
+            _ = record.number(&it, code.sites, x.numbers);
+        }
         std.debug.assert(f.from[x.function].kind == .again and f.from[x.function].at == f.again.items.len);
         try f.again.append(f.a, it);
         try Kept.use(k, x.function, x.key, x.made.?.record, x.made.?.from.?, x.numbers);
@@ -918,6 +921,7 @@ pub const Follow = struct {
         out.spans = try spansOf(a, map, p.spans);
         out.threads = try threadsOf(a, map, out.module.threads, p.threads);
         out.begins = p.begins;
+        out.apart = true;
         return null;
     }
 

@@ -691,14 +691,16 @@ const Rig = struct {
             .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps }
         else
             null;
-        const place = if (shelf) |*s|
+        defer if (shelf) |*s| s.deinit();
+        if (shelf) |*s| s.last = true;
+        var place = if (shelf) |*s|
             (try s.open(mem, t.allocator, db, root, &product, @splat(0), .{ .pool = rig.pool })).?
         else
             null;
         const kept_ = if (place) |x|
             x.kept
         else
-            try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{
+            try @import("../rust/kept.zig").Kept.open(mem, mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{
                 .pool = rig.pool,
             });
         defer if (place == null) kept_.close();
@@ -720,7 +722,7 @@ const Rig = struct {
             u8,
             (try @import("../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items,
         );
-        if (place) |x| {
+        if (place) |*x| {
             // An instance finds what it read by name, so nothing that is gone has one.
             const called = &x.kept.reuse.facts;
             for (called.names, db.definitions[called.below..]) |name, d| {
@@ -734,6 +736,8 @@ const Rig = struct {
                 .held => |at| said.second += at.file,
             };
             try meta.Child(@TypeOf(shelf)).close(x, mem, &product);
+            // What comes next needs nothing of what the walk left.
+            try t.expectEqual(0, shelf.?.room.capacity());
             try rig.native(a, mem, &product);
         }
     }

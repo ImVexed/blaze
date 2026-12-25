@@ -257,7 +257,13 @@ pub const Source = struct {
         if (s.lane) |lane| return lane;
         const lane = if (s.variant.db != null) try s.variant.borrow() else lane: {
             const lane = try queue.a.create(Lane);
-            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.stays, s.reads);
+            try lane.init(
+                s.variant,
+                queue.q.db,
+                queue.q.query_scratch orelse queue.q.db.scratch,
+                queue.instances,
+                s.reads,
+            );
             break :lane lane;
         };
         lane.queue.forms = queue.forms;
@@ -364,7 +370,8 @@ pub const Ahead = struct {
             .queue = queue,
             .threads = threads,
             .own = .{
-                .a = queue.stays,
+                .a = queue.instances,
+                .code = queue.stays,
                 .db = null,
                 .options = .{
                     .panic = queue.panic,
@@ -654,6 +661,7 @@ pub const Lane = struct {
             .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker },
             .a = a,
             .stays = a,
+            .instances = a,
             .scratch = l.scratch.allocator(),
             .q = &l.worker,
             .out = &l.out,
@@ -1048,10 +1056,17 @@ fn declared(queue: *Queue, key: T) !bool {
     return queue.q.node(d).item_fn.body == .none or adapters.linkage(queue.q, d) != .external;
 }
 
+/// Gives `f` what is no code of its own in memory of `a`.
+pub fn part(a: A, f: *ssa.Function) !void {
+    f.name = try a.dupe(u8, f.name);
+    f.machine = try copy(a, f.machine);
+}
+
 /// The code with the numbers of a program, one for each site.
 pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
     var f = c.function;
     try mono.retain(a, &f);
+    try part(a, &f);
     _ = number(&f, c.sites, numbers);
     return f;
 }
@@ -1160,8 +1175,7 @@ pub fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
     if (V == ssa.Function) {
         var f = x;
         try mono.retain(a, &f);
-        f.name = try a.dupe(u8, f.name);
-        f.machine = try copy(a, f.machine);
+        try part(a, &f);
         return f;
     }
     switch (@typeInfo(V)) {
