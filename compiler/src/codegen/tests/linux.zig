@@ -328,6 +328,56 @@ test "Linux images say which version of a function they mean" {
     }
 }
 
+test "Linux images have the same bytes from many threads and from one" {
+    const a = testing.allocator;
+    const pool = try @import("../../fast/work_pool.zig").WorkPool.init(a, testing.io, 4);
+    defer pool.deinit();
+    const bytes = try a.alloc(u8, 7 << 20);
+    defer a.free(bytes);
+    var random: std.Random.DefaultPrng = .init(1);
+    random.fill(bytes);
+    const thread: u32 = 3 << 20;
+    var input: elf64.LinkInput = .{
+        .code = bytes[0 .. (5 << 19) + 1],
+        .rodata = bytes[1..][0 .. (3 << 20) + 7],
+        .globals = bytes[2..][0 .. thread + 64],
+        .extern_syms = &.{"exit"},
+        .threads = .{ .at = thread, .size = 128, .alignment = 64, .offsets = &.{0} },
+        .data_pointers = &.{.{ .at = 8, .target = .{ .image = 9 } }},
+    };
+    const one = try elf64.emitLinkedElf(a, .x86_64, input);
+    defer a.free(one);
+    const r = try Reader.init(one);
+    const text = (try r.section(".text")).?.addr;
+    try testing.expectEqualSlices(u8, input.code, (try r.data(text))[0..input.code.len]);
+    try testing.expectEqualSlices(u8, input.rodata, (try r.data(text + input.code.len))[0..input.rodata.len]);
+    try testing.expectEqualSlices(u8, input.globals[thread..], (try r.data((try r.section(".tdata")).?.addr))[0..64]);
+    const data = (try r.data((try r.section(".data")).?.addr))[0..thread];
+    try testing.expectEqual(text + 9, std.mem.readInt(u64, data[8..16], .little));
+    try testing.expectEqualSlices(u8, input.globals[16..thread], data[16..]);
+    input.team = .{ .pool = pool };
+    // The bytes that no section has are zero whatever the memory had.
+    var dirty: Dirty = .{};
+    const many = try elf64.emitLinkedElf(dirty.allocator(), .x86_64, input);
+    defer a.free(many);
+    try testing.expectEqualSlices(u8, one, many);
+}
+
+/// Gives memory that something else used before.
+const Dirty = struct {
+    fn allocator(d: *Dirty) std.mem.Allocator {
+        return .{ .ptr = d, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, at: usize) ?[*]u8 {
+        const out = testing.allocator.rawAlloc(len, alignment, at) orelse return null;
+        @memset(out[0..len], 0xa5);
+        return out;
+    }
+    fn free(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, at: usize) void {
+        testing.allocator.rawFree(bytes, alignment, at);
+    }
+};
+
 test "Linux images name the libraries and symbols that the loader binds" {
     const a = testing.allocator;
     for (std.enums.values(elf64.Machine), [_]u32{ 6, 1025 }) |machine, kind| {
