@@ -638,14 +638,21 @@ test "wasm bit counts keep shared arithmetic and return the word width for zero"
 
 test "wasm bit counts take only the low word and require a truncated product" {
     const a = testing.allocator;
-    for ([_]bool{ false, true }) |truncated| {
+    const Case = enum { full_product, ones, trailing };
+    for (std.enums.values(Case)) |case| {
         var b = try ssa.SsaBuilder.init(a, "ones", &.{.u64}, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
         const mask = try b.constU64(math.maxInt(u32));
-        const x = try b.bitAnd(try b.param(0), mask);
+        const all = try b.param(0);
+        // Nothing below masks what is above the word.
+        const x = if (case == .trailing)
+            try b.bitAnd(try b.bitXor(all, mask), try b.sub(all, try b.constU64(1)))
+        else
+            try b.bitAnd(all, mask);
         const halves = try b.bitAnd(try b.lsr(x, try b.constU64(1)), try b.constU64(0x5555_5555));
-        const pairs = try b.bitAnd(try b.sub(x, halves), mask);
+        const twos = try b.sub(x, halves);
+        const pairs = if (case == .trailing) twos else try b.bitAnd(twos, mask);
         const m4 = try b.constU64(0x3333_3333);
         const low = try b.bitAnd(pairs, m4);
         const high = try b.bitAnd(try b.lsr(pairs, try b.constU64(2)), m4);
@@ -653,15 +660,19 @@ test "wasm bit counts take only the low word and require a truncated product" {
         const sum = try b.bitAnd(try b.add(groups, try b.lsr(groups, try b.constU64(4))), mask);
         const bytes = try b.bitAnd(sum, try b.constU64(0x0f0f_0f0f));
         const product = try b.mul(bytes, try b.constU64(0x0101_0101));
-        try b.ret(try b.lsr(if (truncated) try b.bitAnd(product, mask) else product, try b.constU64(24)));
+        const truncated = if (case == .full_product) product else try b.bitAnd(product, mask);
+        try b.ret(try b.lsr(truncated, try b.constU64(24)));
         var m: ssa.Module = .{};
         defer m.deinit(a);
         _ = try m.addFunction(a, try b.finish());
         const image_bytes = try emit(a, &m, &.{"ones"});
         defer a.free(image_bytes);
         // local.get 0, i32.wrap_i64, i32.popcnt, i64.extend_i32_u.
-        const selected = mem.indexOf(u8, image_bytes, "\x20\x00\xa7\x69\xad") != null;
-        try testing.expectEqual(truncated, selected);
+        const ones = mem.indexOf(u8, image_bytes, "\x20\x00\xa7\x69\xad") != null;
+        try testing.expectEqual(case == .ones, ones);
+        // i32.wrap_i64, i32.clz, i32.sub, i64.extend_i32_u.
+        const trailing = mem.indexOf(u8, image_bytes, "\xa7\x67\x6b\xad") != null;
+        try testing.expectEqual(case == .trailing, trailing);
     }
 }
 

@@ -25,24 +25,30 @@ pub fn narrow(p: Pattern, comptime Word: type, v: u32) ?u32 {
     return if (Word == u32) p.with(v, .bit_and, math.maxInt(Word)) else v;
 }
 
+/// `v`, or what a mask of the low word takes it from. Every step before the multiplication gets the bits of its low
+/// word from the low word of its input, so the optimizer takes such masks away.
+fn low(p: Pattern, comptime Word: type, v: u32) u32 {
+    return p.narrow(Word, v) orelse v;
+}
+
+/// The word whose ones `i` counts. Its bits above `Word` can be anything.
 pub fn source(p: Pattern, i: u32, comptime Word: type) ?u32 {
     const ones = math.maxInt(Word);
     // The multiply accumulates byte totals modulo the word width. Without
     // truncation, shifting the full product would leave extra high bits.
     const product = p.narrow(Word, p.with(i, .lsr, @bitSizeOf(Word) - 8) orelse return null) orelse return null;
     const bytes = p.with(product, .mul, 0x0101010101010101 & ones) orelse return null;
-    const sum = p.narrow(Word, p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f & ones) orelse return null) orelse
-        return null;
+    const sum = p.low(Word, p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f & ones) orelse return null);
     if (p.ops[sum] != .add) return null;
     const groups = @min(p.l[sum], p.r[sum]);
     if (p.with(@max(p.l[sum], p.r[sum]), .lsr, 4) != groups) return null;
-    const pairs = p.narrow(Word, groups) orelse return null;
+    const pairs = p.low(Word, groups);
     if (p.ops[pairs] != .add) return null;
     const a = p.with(p.l[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
     const b = p.with(p.r[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
     const dif = @min(a, b);
     if (p.with(@max(a, b), .lsr, 2) != dif) return null;
-    const sub = p.narrow(Word, dif) orelse return null;
+    const sub = p.low(Word, dif);
     if (p.ops[sub] != .sub) return null;
     const x = p.l[sub];
     const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555 & ones) orelse return null;
@@ -94,7 +100,7 @@ fn countOf(p: Pattern, i: u32, comptime Word: type) ?Count {
     if (p.ops[x] == .bit_and) {
         for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
             const v = p.with(inv, .bit_xor, ones) orelse continue;
-            const dec = p.narrow(Word, diff) orelse continue;
+            const dec = p.low(Word, diff);
             if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) {
                 return .{ .kind = .trailing, .wide = Word == u64, .src = p.with(v, .bit_and, ones) orelse v };
             }
@@ -239,4 +245,71 @@ pub fn markDead(f: *const Function, kinds: anytype, counts: []u32) void {
             else => {},
         }
     }
+}
+
+test "the optimizer leaves a count that is known, for each width" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Kind = @FieldType(Count, "kind");
+    inline for (.{ u32, u64 }) |Word| for (std.enums.values(Kind)) |kind| {
+        errdefer std.debug.print("{t} of {s}\n", .{ kind, @typeName(Word) });
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "count", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        // As the front end writes it: each step is one of the word.
+        const Step = struct {
+            b: *ssa.SsaBuilder,
+
+            fn word(s: @This(), v: u32) !u32 {
+                return if (Word == u64) v else s.b.bitAnd(v, try s.b.constU64(math.maxInt(Word)));
+            }
+
+            fn with(s: @This(), op: ssa.Op, v: u32, k: u64) !u32 {
+                const step = try s.b.binop(op, .u64, v, try s.b.constU64(@as(Word, @truncate(k))));
+                return if (op == .sub or op == .mul) s.word(step) else step;
+            }
+        };
+        const e: Step = .{ .b = &b };
+        const x = try e.word(try b.param(0));
+        const ones = math.maxInt(u64);
+        var v = switch (kind) {
+            .ones => x,
+            .trailing => try b.bitAnd(try e.with(.bit_xor, x, ones), try e.with(.sub, x, 1)),
+            .leading => blk: {
+                var smeared = x;
+                var by: u64 = 1;
+                while (by < @bitSizeOf(Word)) : (by *= 2) {
+                    smeared = try b.bitOr(smeared, try e.with(.lsr, smeared, by));
+                }
+                break :blk try e.with(.bit_xor, smeared, ones);
+            },
+        };
+        v = try e.word(try b.sub(v, try e.with(.bit_and, try e.with(.lsr, v, 1), 0x5555555555555555)));
+        const fours = 0x3333333333333333;
+        v = try e.word(try b.add(
+            try e.with(.bit_and, v, fours),
+            try e.with(.bit_and, try e.with(.lsr, v, 2), fours),
+        ));
+        v = try e.with(.bit_and, try e.word(try b.add(v, try e.with(.lsr, v, 4))), 0x0f0f0f0f0f0f0f0f);
+        try b.ret(try e.with(.lsr, try e.with(.mul, v, 0x0101010101010101), @bitSizeOf(Word) - 8));
+        const id = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[id];
+        _ = try @import("../opt.zig").optimizeFunc(a, f);
+        const result = f.terminator(0).lhs;
+        const found = Pattern.init(f).count(result) orelse return error.UnknownCount;
+        try t.expectEqual(kind, found.kind);
+        try t.expectEqual(Word == u64, found.wide);
+        for ([_]u64{ 0, 1, 0x8000_0000, 0x12345678_00000010, 1 << 32, ones }) |value| {
+            const word: Word = @truncate(value);
+            var i = ssa.Interp.init(a, &m, .{});
+            const expected: u64 = switch (kind) {
+                .ones => @popCount(word),
+                .leading => @clz(word),
+                .trailing => @ctz(word),
+            };
+            try t.expectEqual(expected, try (try i.call(id, &.{.{ .word = value }})).bits());
+        }
+    };
 }
