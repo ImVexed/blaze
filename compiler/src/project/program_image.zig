@@ -1513,12 +1513,12 @@ test "rust.reuse a build that follows the last program can write all instances a
         for (values[0..edits]) |*x| x.* = n;
         var lib: Io.Writer.Allocating = .init(a);
         const w = &lib.writer;
-        for (values, 0..) |x, i| try w.print("fn f{d}(x:i32)->i32 {{x+{d}}}\n", .{ i, x });
+        for (values, 0..) |x, i| try w.print("fn f{d}(x:i32)->i32 {{x^{d}}}\n", .{ i, x });
         try w.print(
-            "fn spare(x:i32)->i32 {{far(x)}} fn far(x:i32)->i32 {{x*3}}\npub fn all(x:i32)->i32 {{{s}",
+            "fn spare(x:i32)->i32 {{far(x)}} fn far(x:i32)->i32 {{x&3}}\npub fn all(x:i32)->i32 {{{s}",
             .{called},
         );
-        for (0..values.len) |i| try w.print("+f{d}(x)", .{i});
+        for (0..values.len) |i| try w.print("^f{d}(x)", .{i});
         try w.writeAll("}\n");
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.written() });
         const whole = try rig.run(a, false, true);
@@ -1548,13 +1548,13 @@ test "rust.reuse a build makes the functions again whose code in the file is dam
     defer rig.pool.deinit();
     try tmp.dir.writeFile(t.io, .{
         .sub_path = "app/src/main.rs",
-        .data = "fn main() {} fn start(x:i32)->i32 { app::a(x) + app::b() }",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::a(x) ^ app::b() }",
     });
     for ([_]S{ "1", "2", "3", "4" }, 0..) |body, n| {
         errdefer debug.print("step {d}\n", .{n});
         try tmp.dir.writeFile(t.io, .{
             .sub_path = "app/src/lib.rs",
-            .data = try fmt.allocPrint(a, "pub fn a(x:i32)->i32 {{x+77}} pub fn b()->i32 {{{s}}}", .{body}),
+            .data = try fmt.allocPrint(a, "pub fn a(x:i32)->i32 {{x^77}} pub fn b()->i32 {{{s}}}", .{body}),
         });
         const whole = try rig.run(a, false, true);
         const again = try rig.run(a, true, true);

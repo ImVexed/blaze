@@ -868,11 +868,13 @@ pub const Follow = struct {
         const list = try k.used.addManyAsSlice(k.a, functions.items.len);
         var t: Taking = .{ .f = f, .p = p, .functions = functions.items, .list = list };
         k.team.few(math.divCeil(usize, list.len, k.at_once) catch unreachable, &t, Taking.some);
-        return switch (t.wrong.load(.monotonic)) {
-            0 => null,
-            Taking.gone => "the code of a function in the file is damaged",
-            else => |n| @as(A.Error, @errorCast(@errorFromInt(n))),
-        };
+        switch (t.wrong.load(.monotonic)) {
+            0 => {},
+            Taking.gone => return "the code of a function in the file is damaged",
+            else => |n| return @as(A.Error, @errorCast(@errorFromInt(n))),
+        }
+        for (list) |x| try k.summaries.put(k.a, x.key, x.record.result.code.?.summary);
+        return null;
     }
 
     const Taking = struct {
