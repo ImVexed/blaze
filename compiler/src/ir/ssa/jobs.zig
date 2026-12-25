@@ -35,10 +35,19 @@ pub const Output = struct {
         self.child.rawFree(bytes, alignment, ra);
     }
 
+    /// Whether all threads may use `a` at once.
+    fn forAll(a: Allocator) bool {
+        if (@import("builtin").link_libc and a.vtable == heap.c_allocator.vtable) return true;
+        if (a.vtable == heap.smp_allocator.vtable or a.vtable == heap.page_allocator.vtable) return true;
+        var any: heap.ArenaAllocator = .init(a);
+        if (a.vtable != any.allocator().vtable) return false;
+        const arena: *const heap.ArenaAllocator = @ptrCast(@alignCast(a.ptr));
+        return forAll(arena.child_allocator);
+    }
+
     pub fn allocator(self: *@This()) Allocator {
-        // These two lock inside, and one mutex around them would make the workers wait for each other.
-        if (@import("builtin").link_libc and self.child.vtable == heap.c_allocator.vtable) return self.child;
-        if (self.child.vtable == heap.smp_allocator.vtable) return self.child;
+        // One mutex around an allocator that does without would only make the workers wait for each other.
+        if (forAll(self.child)) return self.child;
         return .{
             .ptr = self,
             .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free },
@@ -187,4 +196,22 @@ test "the first failing function names the error, whatever the order of the jobs
     fails.put(0, 3, error.Early);
     fails.put(0, 5, error.Late);
     try t.expectError(error.Early, fails.check());
+}
+
+test "workers wait for each other only where an allocator needs it" {
+    const t = std.testing;
+    var plain: heap.ArenaAllocator = .init(heap.smp_allocator);
+    defer plain.deinit();
+    var within: heap.ArenaAllocator = .init(plain.allocator());
+    defer within.deinit();
+    var bytes: [64]u8 = undefined;
+    var fixed: heap.FixedBufferAllocator = .init(&bytes);
+    var behind: heap.ArenaAllocator = .init(fixed.allocator());
+    defer behind.deinit();
+    for ([_]Allocator{
+        heap.smp_allocator, plain.allocator(), within.allocator(), fixed.allocator(), behind.allocator(),
+    }, [_]bool{ false, false, false, true, true }) |child, waits| {
+        var output: Output = .{ .child = child };
+        try t.expectEqual(waits, output.allocator().ptr == @as(*anyopaque, &output));
+    }
 }
