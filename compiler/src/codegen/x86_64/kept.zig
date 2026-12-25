@@ -34,6 +34,7 @@ const S = []const u8;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 const meta = std.meta;
+const Timer = @import("../../accel/platform.zig").Timer;
 
 /// Of one name.
 pub const Session = struct {
@@ -46,6 +47,7 @@ pub const Session = struct {
     /// The code of the last program lies in these.
     memory: [3]?publication.Mapping = @splat(null),
     cpu: CpuFeatures,
+    timer: Timer = .{ .started = 0 },
 
     pub fn init(
         a: A,
@@ -278,6 +280,7 @@ pub const Session = struct {
         s.head.beside = 0;
         const first = try s.read(team, 0, First, paths[0], .any) orelse return null;
         const third = try s.read(team, 2, Third, paths[2], .any) orelse return null;
+        s.timer.lap("native follow read");
         const count = first.known.len;
         if (first.group.len != count or first.calls.len != count) return null;
         if (third.keys.len != count or third.at.len != count) return null;
@@ -292,6 +295,7 @@ pub const Session = struct {
             if (!slot.found_existing or calls != none) slot.value_ptr.* = @intCast(i);
         }
         const found: Recipes = try .of(a, team, input, null, .{ .of = &there, .find = There.find });
+        s.timer.lap("native follow keys");
         errdefer found.deinit();
         var all: usize = 0;
         var same: usize = 0;
@@ -314,6 +318,7 @@ pub const Session = struct {
                 there.from,
                 found.named,
             ) orelse break :blk null;
+            s.timer.lap("native follow names");
             return .{ .old = .{ .known = known, .since = try .init(a, known.len), .program = p }, .recipes = found };
         };
         std.debug.assert(p == null);
@@ -341,10 +346,12 @@ pub const Session = struct {
         vectors: bool,
     ) !?Followed {
         const count = s.origin.rows.len;
+        s.timer = .start();
         if (try s.open(a, team, count)) |old| {
             var f: Follow = try .init(a, team, input, old, vectors, s.cpu);
             f.program.numbers = try s.both(a, input);
             const edited = try f.compare(s.origin.rows) orelse return null;
+            s.timer.lap("native follow compare");
             if (f.since.popCount() + edited.len <= count / 8 + few) return try s.go(&f, edited, mode, lower);
         }
         var x = try s.adopt(a, team, input) orelse return null;
@@ -370,17 +377,21 @@ pub const Session = struct {
             .learn = Follow.learned,
         });
         if (stays == null) try f.learn(try f.rest());
+        s.timer.lap("native follow reach");
         // The files still have their code, which each edit is compared with.
         for (f.program.calls, 0..) |at, i| {
             if (at != none) if (stays) |x| if (!x.functions[f.now(i).?]) f.program.drop(i);
         }
         const made = try f.compile(mode, lower);
+        s.timer.lap("native follow make");
         var all: usize = 0;
         for (f.program.calls) |at| all += @intFromBool(at != none);
         if (f.recipes) |x| {
             const own = try f.program.alone(a, team);
             try s.leave(a, team, f.known, &own, x.*);
         } else try s.save(a, team, f);
+        s.timer.report("native follow save");
+        if (s.timer.started != 0) f.say(made);
 
         for (input.functions.items, 0..) |*x, i| {
             if (x.machine != null and (stays == null or stays.?.functions[i])) {
@@ -701,6 +712,19 @@ const Follow = struct {
             }
         }
         return true;
+    }
+
+    /// What an earlier program with the same functions would have to bring for this one to make none.
+    fn say(f: *const Follow, made: usize) void {
+        var code: usize = 0;
+        var named: usize = 0;
+        for (f.made.items[0..made]) |x| {
+            const i = f.program.at(x.id);
+            const g = f.program.groupOf(i) orelse continue;
+            code += g.code.to - g.code.from;
+            named += g.refs.to - g.refs.from + g.names.to - g.names.from + f.program.lists(i).?.callees.len;
+        }
+        std.debug.print("native follow made {d}, {d} bytes of code, {d} names\n", .{ made, code, named });
     }
 
     /// Makes the code of those that something reaches, and says how many they are.
