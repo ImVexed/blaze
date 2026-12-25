@@ -456,6 +456,13 @@ fn ArchConfig(comptime win: bool) type {
 
         pub const REMAT_CONSTANTS = false;
 
+        /// Whether the next instruction reads the answer of comparison `v` from the flags. `v` has no other reader.
+        pub fn inFlags(f: *const ssa.Function, v: u32) bool {
+            if (v + 1 == f.insts.len or condition(f.insts.items(.op)[v]) == null) return false;
+            const next = f.insts.get(v + 1);
+            return next.op == .branch and next.lhs == v;
+        }
+
         pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
             return false;
         }

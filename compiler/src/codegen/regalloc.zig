@@ -482,7 +482,11 @@ pub fn For(comptime Config: type) type {
                 );
                 const often = profile.often;
                 const alive = try scratch.create(Alive);
-                alive.* = try Alive.init(scratch, func);
+                alive.* = try Alive.initWithout(
+                    scratch,
+                    func,
+                    if (@hasDecl(Config, "inFlags") and mode == .native) Config.inFlags else null,
+                );
                 const loose = try scratch.alloc(bool, func.insts.len);
                 const worth = try worths(scratch, func, mode, alive, often, loose);
                 const alone = try scratch.alloc(bool, func.insts.len);

@@ -76,6 +76,15 @@ pub const Alive = struct {
     }
 
     pub fn init(a: Allocator, f: *const Function) !Alive {
+        return initWithout(a, f, null);
+    }
+
+    /// `unplaced` says of a value with one reader whether that finds it elsewhere, so that it needs no place.
+    pub fn initWithout(
+        a: Allocator,
+        f: *const Function,
+        unplaced: ?*const fn (*const Function, u32) bool,
+    ) !Alive {
         const n = f.insts.len;
         const ops = f.insts.items(.op);
         const heads = try a.alloc(u32, n);
@@ -125,6 +134,7 @@ pub const Alive = struct {
             const v: u32 = @intCast(i);
             first[i] = @intCast(spans.items.len);
             if (!placed(op, f.insts.items(.ty)[i]) or (op == .phi and count[i] == 0)) continue;
+            if (unplaced) |yes| if (count[i] == 1 and yes(f, v)) continue;
             const block = f.blocks.items[home[i]];
             const start = switch (op) {
                 .phi => 2 * block.inst_start,

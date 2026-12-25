@@ -513,3 +513,36 @@ test "x86 the answer of a comparison is a number without a jump, in every regist
         try testing.expectEqual(0b010011011100, run(1, least));
     }
 }
+
+test "x86 a comparison that only a branch reads takes no register" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "least", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const small = try b.createBlock();
+    const large = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const q = try b.param(1);
+    try b.branch(try b.cmp(.cmp_ult, p, q), small, large);
+    b.switchToBlock(small);
+    try b.ret(p);
+    b.switchToBlock(large);
+    try b.ret(q);
+    for ([_]ssa.BlockId{ entry, small, large }) |block| try b.sealBlock(block);
+    _ = try m.addFunction(a, try b.finish());
+    var code = try x.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = code.functionBytes(0) };
+    var written: u64 = 0;
+    var pos: u32 = 0;
+    while (pos < decoder.code.len) : (pos = decoder.decode(pos).?.next) {
+        const s = decoder.decode(pos).?;
+        if (s.kind == .move) written |= @as(u64, 1) << @intCast(s.rd);
+    }
+    // No parameter makes room for the answer: only the registers in which an instruction works are written.
+    const works = [_]x.Reg{ .rax, .r10, .rbp, .rsp };
+    for (works) |r| written &= ~(@as(u64, 1) << @backingInt(r));
+    try testing.expectEqual(0, written);
+}
