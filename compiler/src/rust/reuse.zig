@@ -380,6 +380,13 @@ pub const Reuse = struct {
         try r.redden(workers, team);
         return r;
     }
+    /// The same for another file of such answers.
+    pub fn with(r: *const Reuse, bytes: []align(16) const u8, workers: []const *Database.Worker, team: Team) !Reuse {
+        var out: Reuse = .{ .a = r.a, .backing = r.backing, .db = r.db, .facts = r.facts, .buckets = r.buckets, .key = r.key, .holds = .{} };
+        out.old = Graph.read(bytes, r.key) orelse .{};
+        try out.redden(workers, team);
+        return out;
+    }
     /// The name of old answer `i`, or null where it does not hold.
     pub fn heldBeside(r: *const Reuse, i: usize) ?u128 {
         return if (r.red.isSet(flat(&r.old, .{ .kind = .unit, .index = @intCast(i) }))) null else r.old.names[r.old.units[i].what / 4];
@@ -564,7 +571,7 @@ pub const Reuse = struct {
         if (r.unchanged(lanes)) return null;
         var arena: std.heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), r, lanes);
+        var k: Keep = try .init(arena.allocator(), &.{r}, lanes);
         for (lanes, 0..) |l, lane| for (l.units.items) |u| {
             const at = u.position * 4 + @backingInt(u.ask);
             if (r.holds.isSet(at)) return error.CheckedTwice;
@@ -574,29 +581,29 @@ pub const Reuse = struct {
         const g = &r.old;
         for (g.units, 0..) |u, i| if (r.places.len != 0 and !r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
             const at = r.places[u.what / 4];
-            if (at != gone) try k.unit(at, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(u.from));
+            if (at != gone) try k.unit(at, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(0, u.from));
         };
         for (r.made.items) |p| try k.piece(p.name, try k.now(0, p.from), p.text);
         for (g.pieces, 0..) |p, i| {
             if (if (r.taken) |*t| !t.isSet(i) else r.red.isSet(flat(g, .{ .kind = .piece, .index = @intCast(i) }))) continue;
-            try k.piece(p.name, try k.before(p.from), g.text[p.start..][0..p.len]);
+            try k.piece(p.name, try k.before(0, p.from), g.text[p.start..][0..p.len]);
         }
         try k.drain();
         return try r.written(a, &k, workers, team);
     }
 
     /// An answer of `beside`: one that a lane made, or an old one by its number.
-    pub const Beside = struct { name: u128, from: union(enum) { made: struct { lane: usize, ref: reads.Ref }, held: u32 } };
-    /// A graph of `list`. Clears those of `keep` that read something which went wrong or that nobody recorded: they would never hold.
-    pub fn saveBeside(r: *Reuse, a: A, list: []const Beside, keep: []bool, lanes: []const *const Reads, workers: []const *Database.Worker, team: Team) !?[]align(16) const u8 {
+    pub const Beside = struct { name: u128, from: union(enum) { made: struct { lane: usize, ref: reads.Ref }, held: struct { of: usize, unit: u32 } } };
+    /// A graph of `list`, of which some are in `olds`. Clears those of `keep` that read something which went wrong or that nobody recorded: they would never hold.
+    pub fn saveBeside(r: *Reuse, a: A, olds: []const *const Reuse, list: []const Beside, keep: []bool, lanes: []const *const Reads, workers: []const *Database.Worker, team: Team) !?[]align(16) const u8 {
         for (lanes) |l| if (l.broken) return null;
         var arena: std.heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), r, lanes);
+        var k: Keep = try .init(arena.allocator(), olds, lanes);
         for (list, keep) |x, yes| if (yes) {
             const from = switch (x.from) {
                 .made => |m| try k.now(m.lane, m.ref),
-                .held => |i| try k.before(r.old.units[i].from),
+                .held => |h| try k.before(h.of, olds[h.of].old.units[h.unit].from),
             };
             try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
             try k.names.append(k.a, x.name);
@@ -727,20 +734,21 @@ const Keep = struct {
     step_at: []u32,
     lane_node: [][]u32,
     lane_bucket: [][]u32,
-    old_node: []u32,
-    old_bucket: []u32,
+    olds: []Old,
     bucket_at: IdMap(u128, u32) = .empty,
     /// By slot: the lane that made the answer, and the place in its `steps`.
     made: []Made,
 
     const none = std.math.maxInt(u32);
+    const Old = struct { r: *const Reuse, node: []u32, bucket: []u32 };
+    const Before = struct { of: u32, at: u32 };
     const Made = struct { lane: u32 = none, at: u32 = 0 };
     /// A node to fill, or a step to give its `from`.
     const Work = union(enum) {
         node: struct { lane: u32, from: u32, to: u32 },
-        old_node: struct { from: u32, to: u32 },
+        old_node: struct { of: u32, from: u32, to: u32 },
         step: struct { slot: u32, to: u32 },
-        old_step: struct { from: u32, to: u32 },
+        old_step: struct { of: u32, from: u32, to: u32 },
     };
 
     fn blank(a: A, n: usize) A.Error![]u32 {
@@ -748,7 +756,9 @@ const Keep = struct {
         @memset(out, none);
         return out;
     }
-    fn init(a: A, r: *const Reuse, lanes: []const *const Reads) A.Error!Keep {
+    /// All of `olds` are about the same crates.
+    fn init(a: A, olds: []const *const Reuse, lanes: []const *const Reads) A.Error!Keep {
+        const r = olds[0];
         const count = r.facts.names.len;
         const made = try a.alloc(Made, count * width);
         @memset(made, .{});
@@ -769,10 +779,10 @@ const Keep = struct {
             .step_at = try blank(a, count * width),
             .lane_node = nodes,
             .lane_bucket = buckets,
-            .old_node = try blank(a, r.old.nodes.len),
-            .old_bucket = try blank(a, r.old.buckets.len),
+            .olds = try a.alloc(Old, olds.len),
             .made = made,
         };
+        for (k.olds, olds) |*to, from| to.* = .{ .r = from, .node = try blank(a, from.old.nodes.len), .bucket = try blank(a, from.old.buckets.len) };
         // Most edits leave a graph of about the old size.
         const old = &r.old;
         try k.names.ensureTotalCapacity(a, old.names.len + old.names.len / 8);
@@ -833,16 +843,16 @@ const Keep = struct {
         return .{ .kind = .node, .index = @intCast(at.*) };
     }
     /// An answer that this run made is taken before an old one, which can hold and still have read other things.
-    fn step(k: *Keep, slot: u32, old: ?u32) A.Error!Vertex {
+    fn step(k: *Keep, slot: u32, old: ?Before) A.Error!Vertex {
         const at = &k.step_at[slot];
         if (at.* == none) {
             const fresh = k.made[slot].lane != none;
             // Nobody made it or its maker met a fault, so the question that led here says that too.
             if (!fresh and old == null) return .faulty;
             at.* = @intCast(k.steps.items.len);
-            try k.steps.append(k.a, .{ .digest = if (fresh) 0 else k.r.old.steps[old.?].digest, .what = @intCast(try k.name(slot / width) * width + slot % width), .from = .nothing });
+            try k.steps.append(k.a, .{ .digest = if (fresh) 0 else k.olds[old.?.of].r.old.steps[old.?.at].digest, .what = @intCast(try k.name(slot / width) * width + slot % width), .from = .nothing });
             if (fresh) try k.fresh.append(k.a, .{ .slot = slot, .step = at.* });
-            try k.work.append(k.a, if (fresh) .{ .step = .{ .slot = slot, .to = at.* } } else .{ .old_step = .{ .from = old.?, .to = at.* } });
+            try k.work.append(k.a, if (fresh) .{ .step = .{ .slot = slot, .to = at.* } } else .{ .old_step = .{ .of = old.?.of, .from = old.?.at, .to = at.* } });
         }
         return .{ .kind = .step, .index = @intCast(at.*) };
     }
@@ -858,21 +868,23 @@ const Keep = struct {
         };
     }
     /// Something of the old graph that holds, so that all it read is still there.
-    fn before(k: *Keep, v: Vertex) (A.Error || error{StaleRead})!Vertex {
+    fn before(k: *Keep, n: usize, v: Vertex) (A.Error || error{StaleRead})!Vertex {
         if (v == Vertex.nothing) return v;
-        const g = &k.r.old;
+        const old = k.olds[n];
+        const g = &old.r.old;
+        const places = old.r.places;
         switch (v.kind) {
             .fact => {
                 const what = g.facts[v.index].what;
-                if (v.index == 0 or k.r.places[what / 4] == Reuse.gone) return error.StaleRead;
-                return k.fact(k.r.places[what / 4], what % 4);
+                if (v.index == 0 or places[what / 4] == Reuse.gone) return error.StaleRead;
+                return k.fact(places[what / 4], what % 4);
             },
-            .bucket => return k.bucket(&k.old_bucket[v.index], g.buckets[v.index].name),
-            .node => return k.node(&k.old_node[v.index], @as(@FieldType(Work, "old_node"), .{ .from = v.index, .to = 0 }), .old_node),
+            .bucket => return k.bucket(&old.bucket[v.index], g.buckets[v.index].name),
+            .node => return k.node(&old.node[v.index], @as(@FieldType(Work, "old_node"), .{ .of = @intCast(n), .from = v.index, .to = 0 }), .old_node),
             .step => {
                 const what = g.steps[v.index].what;
-                if (k.r.places[what / width] == Reuse.gone) return error.StaleRead;
-                return k.step(@intCast(k.r.places[what / width] * width + what % width), v.index);
+                if (places[what / width] == Reuse.gone) return error.StaleRead;
+                return k.step(@intCast(places[what / width] * width + what % width), .{ .of = @intCast(n), .at = v.index });
             },
             .unit, .piece => return error.StaleRead,
         }
@@ -889,9 +901,10 @@ const Keep = struct {
                 k.nodes.items[x.to] = .{ .start = @intCast(first), .len = @intCast(k.edges.items.len - first) };
             },
             .old_node => |x| {
-                const n = k.r.old.nodes[x.from];
+                const g = &k.olds[x.of].r.old;
+                const n = g.nodes[x.from];
                 const first = k.edges.items.len;
-                for (k.r.old.edges[n.start..][0..n.len]) |v| try k.edges.append(k.a, try k.before(v));
+                for (g.edges[n.start..][0..n.len]) |v| try k.edges.append(k.a, try k.before(x.of, v));
                 k.nodes.items[x.to] = .{ .start = @intCast(first), .len = n.len };
             },
             .step => |x| {
@@ -900,7 +913,7 @@ const Keep = struct {
                 k.steps.items[x.to].from = from;
             },
             .old_step => |x| {
-                const from = try k.before(k.r.old.steps[x.from].from);
+                const from = try k.before(x.of, k.olds[x.of].r.old.steps[x.from].from);
                 k.steps.items[x.to].from = from;
             },
         };

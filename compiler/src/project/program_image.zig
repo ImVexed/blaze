@@ -352,7 +352,7 @@ const Rig = struct {
     }
 
     /// `edited` is null for a check that did not use the image, and `bodies` is how many it asked for.
-    const Said = struct { text: S, faults: bool = true, edited: ?usize = null, refused: ?anyerror = null, bodies: usize = 0, instructions: u64 = 0, whole: S = "", code: S = "", made: usize = 0, lost: u32 = 0 };
+    const Said = struct { text: S, faults: bool = true, edited: ?usize = null, refused: ?anyerror = null, bodies: usize = 0, instructions: u64 = 0, whole: S = "", code: S = "", made: usize = 0, second: usize = 0, lost: u32 = 0 };
 
     /// What is left for the next check, and what an earlier one left, only when `keeping`.
     fn check(rig: Rig, a: A, keeping: bool) !Said {
@@ -417,7 +417,7 @@ const Rig = struct {
         var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }} };
         var shelf: ?@import("instances.zig").Shelf = if (by) |x| .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps } else null;
         const place = if (shelf) |*s| (try s.open(mem, t.allocator, db, root, &product, .{ .pool = rig.pool })).? else null;
-        const kept_ = if (place) |x| x.kept else try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), &.{}, .{ .pool = rig.pool });
+        const kept_ = if (place) |x| x.kept else try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{ .pool = rig.pool });
         defer if (place == null) kept_.close();
         product.kept = try kept_.keeper();
         errdefer std.debug.print("fault {?s}\n", .{product.fault});
@@ -429,7 +429,10 @@ const Rig = struct {
             const called = &x.kept.reuse.facts;
             for (called.names, db.definitions[called.below..]) |name, d| try t.expect(d != @TypeOf(d).none or name == 0);
             said.lost = x.kept.lost;
-            for (x.kept.used.items) |i| said.made += @intFromBool(i.from == .made);
+            for (x.kept.used.items) |i| switch (i.from) {
+                .made => said.made += 1,
+                .held => |at| said.second += at.file,
+            };
             try std.meta.Child(@TypeOf(shelf)).close(x, mem, true);
         }
     }
@@ -502,13 +505,14 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
     const part = "use super::*; pub fn inner()->i32 {with(|x| x)}";
     const lib = head ++ "x.of()" ++ tail ++ "part::inner()}";
     const main = "fn main() {} fn start(x:i32)->i32 { app::both(app::total(app::Wide(app::One(x))), app::both(app::moved(), app::last())) }";
-    // `made` are the instances that differ from the last written ones.
-    const rows = [_]struct { lib: S = lib, part: S = part, main: S = main, edited: ?usize, made: usize }{
+    // `made` are the instances that neither file has. One that is made goes to the second file, more write the first again.
+    // `second` are those that the second file gave. An impl more is something that all have read who looked for one.
+    const rows = [_]struct { lib: S = lib, part: S = part, main: S = main, edited: ?usize, made: usize, second: usize = 0 }{
         .{ .edited = null, .made = 12 },
         .{ .lib = head ++ "x.or()" ++ tail ++ "part::inner()}", .edited = null, .made = 2 },
         .{ .edited = 1, .made = 1 },
         // The lines of what comes after it.
-        .{ .lib = head ++ "\n\nx.of()" ++ tail ++ "part::inner()}", .edited = 1, .made = 1 },
+        .{ .lib = head ++ "\n\nx.of()" ++ tail ++ "part::inner()}", .edited = 1, .made = 0, .second = 1 },
         // An instance that was not there, and one that is not any more.
         .{ .lib = head ++ "spare(x)" ++ tail ++ "part::inner()}", .edited = 1, .made = 2 },
         .{ .lib = head ++ "spare(One(2))" ++ tail ++ "part::inner()}", .edited = 1, .made = 2 },
@@ -538,6 +542,11 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
         .{ .edited = null, .made = 5 },
         .{ .main = "fn main() {} fn start(x:i32)->i32 { app::total(app::One(x)) }", .edited = null, .made = 2 },
         .{ .edited = 1, .made = 11 },
+        // The second file gets one instance after the other, and the first one all of them.
+        .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .edited = 2, .made = 1 },
+        .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .part = "use super::*; pub fn inner()->i32 {9}", .edited = 3, .made = 1, .second = 1 },
+        .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .part = "use super::*; pub fn inner()->i32 {both(with(|_x| 9), with(|x| x))}", .edited = 3, .made = 6, .second = 1 },
+        .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .part = "use super::*; pub fn inner()->i32 {9}", .edited = 3, .made = 1 },
     };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -557,6 +566,7 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
         try t.expectEqualSlices(u8, whole.code, kept_.code);
         try t.expectEqual(row.edited, kept_.edited);
         try t.expectEqual(row.made, kept_.made);
+        try t.expectEqual(row.second, kept_.second);
         try t.expectEqual(0, kept_.lost);
     }
 }
