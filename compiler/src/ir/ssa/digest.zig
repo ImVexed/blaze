@@ -78,6 +78,38 @@ pub fn nativeBody(h: anytype, f: ssa.Function) void {
     }
 }
 
+/// All of a function but the numbers that its module gave to what it uses. Whoever asks adds what those stand for.
+pub fn placeless(h: anytype, f: ssa.Function) void {
+    inline for (comptime meta.fieldNames(ssa.Function)) |name| {
+        if (comptime mem.eql(u8, name, "name")) continue;
+        if (comptime !mem.eql(u8, name, "insts")) {
+            add(h, @field(f, name));
+            continue;
+        }
+        add(h, f.insts.len);
+        inline for (comptime std.enums.values(meta.FieldEnum(ssa.Inst))) |field| {
+            const column = f.insts.items(field);
+            if (comptime field != .lhs and field != .aux) {
+                add(h, @as([]const @FieldType(ssa.Inst, @tagName(field)), column));
+                continue;
+            }
+            // The op column fixes the boundaries.
+            var start: usize = 0;
+            for (f.insts.items(.op), 0..) |op, i| {
+                const numbered = switch (op) {
+                    .call, .fn_ptr => field == .aux,
+                    .str_ptr, .global_addr, .extern_addr, .thread_addr => field == .lhs,
+                    else => false,
+                };
+                if (!numbered) continue;
+                h.update(mem.sliceAsBytes(column[start..i]));
+                start = i + 1;
+            }
+            h.update(mem.sliceAsBytes(column[start..]));
+        }
+    }
+}
+
 fn instructions(h: anytype, x: Instructions, comptime relocate: bool) void {
     const columns = x.slice();
     add(h, x.len);

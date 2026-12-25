@@ -3021,20 +3021,27 @@ fn checkedProgram(
         return null;
     }
     const footprint = now();
-    const tests: []const mono.footprint.Test = if (!child and root.harness == ids.Def.none)
-        &.{}
+    const team: @import("../fast/team.zig").Team = .{ .pool = workers };
+    const reach: ?mono.footprint.Graph = if (!child and root.harness == ids.Def.none)
+        null
     else
-        try mono.footprint.of(
+        try mono.footprint.graph(
             a,
             &queries,
             root,
-            &product.module,
-            product.owners,
-            product.spans,
-            product.threads,
-            product.begins,
-            try taken(a, root, if (dest) |d| d.select else null),
+            .{
+                .module = &product.module,
+                .owners = product.owners,
+                .spans = product.spans,
+                .threads = product.threads,
+                .begins = product.begins,
+            },
+            team,
         );
+    const tests: []const mono.footprint.Test = if (reach) |*g|
+        try g.describe(a, general, team, if (child) null else try taken(a, root, if (dest) |d| d.select else null))
+    else
+        &.{};
     const lowered = now();
     if (timing()) {
         debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{
