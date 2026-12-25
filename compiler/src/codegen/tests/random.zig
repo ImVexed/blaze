@@ -1,5 +1,6 @@
 //! Random programs do as machine code what the interpreter says they do.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const random = ssa.testing.random;
@@ -11,11 +12,18 @@ const splits = @import("../splits.zig");
 const fixture = @import("fixture.zig");
 const testing = std.testing;
 
+/// Whether what this machine runs is x86-64 code, called as on Unix.
+const x86_host = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows;
+
+fn requireJit() error{SkipZigTest}!void {
+    if (!x86_host) try fixture.requireArmJit();
+}
+
 /// Runs what `m` is compiled to on each input that ends with a result. A trap would end the test.
 fn compare(a: Allocator, m: *const ssa.Module, run: *const random.Run) !usize {
     var code = try aarch64.compileModule(a, m, .native, .native());
     defer code.deinit(a);
-    // It cannot run here. The checks of the allocation and of its splits still look at it.
+    // One of the two cannot run here. The checks of the allocation and of its splits still look at it.
     var other = try x86_64.compileModule(a, m, .native);
     defer other.deinit(a);
     var compared: usize = 0;
@@ -26,7 +34,7 @@ fn compare(a: Allocator, m: *const ssa.Module, run: *const random.Run) !usize {
         if (want.end != .returned) continue;
         errdefer std.debug.print("with {any}, without registers {x}\n", .{ input, regalloc.withheld });
         // Globals are new for each run.
-        var image = try jit.JitArena.load(a, &code);
+        var image = try jit.JitArena.load(a, if (x86_host) &other else &code);
         defer image.deinit();
         var array: [random.array_bytes]u8 align(16) = undefined;
         var object: [random.array_bytes]u8 align(16) = undefined;
@@ -63,7 +71,7 @@ fn asWritten(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
 }
 
 test "machine code does what random programs do" {
-    try fixture.requireArmJit();
+    try requireJit();
     try random.each(testing.allocator, 400, asWritten);
 }
 
@@ -73,23 +81,23 @@ fn optimized(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
 }
 
 test "a signed overflow result can reuse an eliminated temporary's register" {
-    try fixture.requireArmJit();
+    try requireJit();
     try random.replay(testing.allocator, 241220269500010, asWritten);
     try random.replay(testing.allocator, 241220269500341, optimized);
 }
 
 test "a signed overflow result can reuse the arithmetic result's register" {
-    try fixture.requireArmJit();
+    try requireJit();
     try random.replay(testing.allocator, 241220269500413, asWritten);
     try random.replay(testing.allocator, 241220269500398, optimized);
 }
 
 test "a spilled signed overflow result reaches its later reader" {
-    try fixture.requireArmJit();
+    try requireJit();
     try random.replay(testing.allocator, 241220269508854, asWritten);
 }
 
 test "machine code of an optimized module does what random programs do" {
-    try fixture.requireArmJit();
+    try requireJit();
     try random.each(testing.allocator, 400, optimized);
 }
