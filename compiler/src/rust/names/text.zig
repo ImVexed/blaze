@@ -23,6 +23,8 @@ pub const Text = struct {
     /// For `splice.zig`: no edit can be put in, and what its comments on items say.
     fixed: bool = false,
     docs: u64 = 0,
+    /// `tokensOf`, once the crate comes out of an image. Null for a file that an edit gave another text.
+    tokens: ?u128 = null,
 
     pub fn of(a: A, file: Str, bytes: Str) (A.Error || error{SourceTooLarge})!Text {
         const len = std.math.cast(u32, bytes.len) orelse return error.SourceTooLarge;
@@ -50,6 +52,11 @@ pub const Text = struct {
         const placed = try a.create(std.atomic.Value(bool));
         placed.* = .init(false);
         return .{ .file = file, .len = len, .bytes = bytes, .lines = lines, .rest = try rest.toOwnedSlice(a), .placed = placed };
+    }
+
+    /// Two files with the same have each token, each line and each column at the same place. `starts` are those of its tokens.
+    pub fn tokensOf(t: *const Text, starts: anytype) u128 {
+        return digestOf(&.{ std.mem.asBytes(&t.len), std.mem.sliceAsBytes(t.lines), std.mem.sliceAsBytes(t.rest), starts.bytes() });
     }
 
     /// How many of `list`, which rises, are at most `at`.
@@ -93,6 +100,20 @@ pub const Text = struct {
         return if (bytes.len == t.len) bytes else error.SourceChanged;
     }
 };
+
+/// A digest of all these, and of where each ends.
+pub fn digestOf(all: []const Str) u128 {
+    var out: [2]u64 = undefined;
+    for (&out, 0..) |*to, seed| {
+        var h: std.hash.Wyhash = .init(seed);
+        for (all) |x| {
+            h.update(std.mem.asBytes(&x.len));
+            h.update(x);
+        }
+        to.* = h.final();
+    }
+    return @bitCast(out);
+}
 
 test "rust.names source line offsets across streaming blocks and an incomplete tail" {
     const t = std.testing;

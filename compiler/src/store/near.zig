@@ -40,6 +40,13 @@ pub const Near = struct {
         return @ptrCast(s.past);
     }
 
+    /// The memory, which two lists of the same numbers have alike.
+    pub fn bytes(s: Near) []const u8 {
+        const from = s.before();
+        const width: usize = if (s.far == wide) 4 else 2;
+        return std.mem.sliceAsBytes((s.whole() - from)[0..from]).ptr[0 .. from * 4 + s.n * width];
+    }
+
     /// How many words stand before the address.
     fn before(s: Near) usize {
         return if (s.far == wide) 0 else groupsOf(s.n) + 2 * @as(usize, s.far);

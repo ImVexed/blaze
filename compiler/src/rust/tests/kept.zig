@@ -395,7 +395,7 @@ test "rust.mono native two programs share a new instance and save its original r
         k.watch(product.owners);
         try t.expect(k.used.items.len > 0);
         for (k.used.items) |x| try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
-        past.facts = k.reuse.facts;
+        past.known = try k.known();
         past.lanes = try k.finish(a);
         if (i == 1) last.instances[0] = try Built.aligned(a, (try k.save(a)).?.parts);
     }

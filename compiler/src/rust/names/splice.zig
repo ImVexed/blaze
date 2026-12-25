@@ -264,6 +264,7 @@ pub fn prepare(backing: A, c: *Crate, raw: *const std.StringHashMapUnmanaged(voi
     while (texts.next()) |e| {
         const text = e.value_ptr;
         const at = &c.sources()[@backingInt(e.key_ptr.*)];
+        if (at.tokens.starts) |starts| text.tokens = text.tokensOf(starts);
         // Its tokens are not all that somebody saw.
         text.fixed = text.bytes == null or (text.placed orelse return error.CrateFromImage).load(.monotonic) or raw.contains(text.file);
         if (text.fixed) continue;

@@ -2,11 +2,15 @@
 //! program, and one for what was made since, among a fixed number that programs share, so they need no cleaning. One that
 //! finds another's starts from nothing.
 const std = @import("std");
+const builtin = @import("builtin");
 const session = @import("../rust/session.zig");
 const reuse = @import("../rust/reuse.zig");
 const names = @import("../rust/names/crate.zig");
 const mono = @import("../rust/mono/mod.zig");
 const publication = @import("../store/publication.zig");
+const heap_image = @import("../store/heap_image.zig");
+const last = @import("../rust/last.zig");
+const Program = last.Program;
 const Kept = @import("../rust/kept.zig").Kept;
 const Team = @import("../fast/team.zig").Team;
 const verdicts = @import("verdicts.zig");
@@ -28,10 +32,13 @@ pub const Shelf = struct {
 
     const slots = 1 << 8;
 
-    pub const Place = struct { shelf: *Shelf, path: []const u8, kept: *Kept };
+    pub const Place = struct { shelf: *Shelf, path: []const u8, kept: *Kept, key: verdicts.Key, last: ?Image = null };
+    /// The program that was linked last.
+    const Image = heap_image.Image(Program, error{}, 5);
 
     /// Null where nobody says what the package is made from.
-    pub fn open(s: *Shelf, a: A, backing: A, db: *session.Database, root: *const names.Crate, product: *const mono.Product, team: Team) !?Place {
+    /// `linked` is of what the program links beside its own code.
+    pub fn open(s: *Shelf, a: A, backing: A, db: *session.Database, root: *const names.Crate, product: *const mono.Product, linked: [32]u8, team: Team) !?Place {
         const from = s.own.place orelse return null;
         // Who is the last reader of a body frees it, so its instances are made one by one.
         if (db.passing) |p| if (p.until == .readers) return null;
@@ -62,23 +69,61 @@ pub const Shelf = struct {
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
         const kept = try Kept.open(a, backing, db, &s.past.?, key, files, team);
         s.shared.join(kept, .{ .target = product.target, .panic = try root.options.panics(), .code = true, .obligations = db.obligations });
-        return .{ .shelf = s, .path = path, .kept = kept };
+        h = .init(.{});
+        for ([_][]const u8{ "program 1", heap_image.layout_rules, std.mem.asBytes(&comptime @import("../fast/shape.zig").all(&.{Program})), &key, &kept.reuse.key, &linked, &.{@intFromBool(product.test_child)} }) |x| h.update(x);
+        for (product.roots) |x| {
+            h.update(x.name);
+            h.update("\x00");
+        }
+        var p: Place = .{ .shelf = s, .path = path, .kept = kept, .key = undefined };
+        h.final(&p.key);
+        var timer = @import("../accel/platform.zig").Timer.start();
+        // Only a hint: whoever cannot use it makes the program from its instances.
+        p.last = Image.open(s.io, Io.Dir.cwd(), try programOf(a, path), p.key, a) catch |err| blk: {
+            kept.walked = @errorName(err);
+            break :blk null;
+        };
+        timer.lap("last program");
+        if (p.last) |x| kept.last = x.root;
+        return p;
+    }
+    fn programOf(a: A, path: []const u8) ![]const u8 {
+        return std.mem.concat(a, u8, &.{ path, "-program" });
     }
 
     fn fileOf(a: A, path: []const u8, n: u1) ![]const u8 {
         return if (n == 0) path else std.mem.concat(a, u8, &.{ path, "-since" });
     }
 
-    /// After the program is linked, or was refused.
-    pub fn close(p: Place, a: A, whole: bool) !void {
+    /// After the program is linked, or was refused. Null for `product` if it was.
+    pub fn close(p: Place, a: A, product: ?*mono.Product) !void {
         const s = p.shelf;
         defer p.kept.close();
-        if (!whole) p.kept.shared = null;
-        s.past.?.facts = p.kept.reuse.facts;
+        defer if (p.last) |x| x.close();
+        if (product == null) p.kept.shared = null;
+        s.past.?.known = try p.kept.known();
         s.past.?.lanes = try p.kept.finish(a);
-        if (!whole) return;
-        const left = try p.kept.save(a) orelse return;
-        try publication.write(s.io, Io.Dir.cwd(), try fileOf(a, p.path, left.file), left.parts, .{ .kind = .private, .make_path = true });
-        if (left.file == 0) Io.Dir.cwd().deleteFile(s.io, try fileOf(a, p.path, 1)) catch |err| if (err != error.FileNotFound) return err;
+        const made = product orelse return;
+        const n = p.kept.choice();
+        var timer = @import("../accel/platform.zig").Timer.start();
+        const rewritten: [2]bool = .{ n == 0, n != null };
+        var program = if (builtin.os.tag == .windows) null else if (p.kept.followed == null) try last.capture(p.kept, a, made, rewritten) else p.kept.next;
+        if (program) |*x| {
+            p.kept.numbers = x.id;
+            p.kept.root = x.root;
+            for (&x.files, p.kept.heads, rewritten) |*to, head, new| to.* = if (new) @splat(0) else head[0];
+        }
+        timer.lap("last capture");
+        const written = try p.kept.save(a);
+        if (written) |left| {
+            try publication.write(s.io, Io.Dir.cwd(), try fileOf(a, p.path, left.file), left.parts, .{ .kind = .private, .make_path = true });
+            if (left.file == 0) Io.Dir.cwd().deleteFile(s.io, try fileOf(a, p.path, 1)) catch |err| if (err != error.FileNotFound) return err;
+        }
+        made.standing = try last.standingIn(p.kept, a, made, written);
+        if (program) |*x| if (p.kept.followed == null) try last.locateRows(p.kept, a, x, if (written) |left| left.rows else null);
+        timer.lap("kept save");
+        var strange: ?anyerror = null;
+        if (program) |*x| _ = try Image.save({}, &strange, &.{}, p.kept.backing, s.io, Io.Dir.cwd(), try programOf(a, p.path), p.key, x, 0);
+        timer.lap("last save");
     }
 };

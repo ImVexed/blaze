@@ -26,6 +26,10 @@ fn entryOf(import: ssa.Import) ?*const Entry {
     return &entries.kvs.values[entries.getIndex(name) orelse return null];
 }
 
+pub fn has(symbol: []const u8) !bool {
+    return entryOf(try ssa.Import.parse(symbol)) != null;
+}
+
 /// Gives the program its own copy of each that it imports and that no archive defined. After everything else that can
 /// import something.
 pub fn define(queue: anytype) !void {
@@ -40,7 +44,7 @@ pub fn define(queue: anytype) !void {
             if (d.sym == sym) break;
         } else {
             const signature: ty.FnShape = .{ .term = try queue.ts.list(&.{.of(.ty, .unit)}) };
-            const key = try assembly.registerMade(queue, .{ .nonshared = entry }, signature, 1);
+            const key = try assembly.registerMade(queue, .{ .nonshared = entry }, signature, 1, .nameless);
             const id = queue.ids.get(key).?.id;
             try module.definitions.append(queue.a, .{ .sym = @intCast(sym), .at = .{ .code = .{ .function = id, .offset = 0 } } });
             _ = try module.internExternSym(queue.a, entry.shared);

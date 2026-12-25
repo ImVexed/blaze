@@ -32,6 +32,8 @@ pub const Library = struct {
     /// The row and the bodies made of the last image that this process wrote. The next one goes on from there: with a row
     /// of its own, what was saved above the last would lie on an image that nobody has.
     written: struct { row: []const u64 = &.{}, bodies: u32 = 0 } = .{},
+    /// The number that the images above have whose symbols this process took. The next image has these symbols too.
+    mounted: ?u64 = null,
     /// The error in an answer that kept an image from being written, because no source names it.
     strange: ?anyerror = null,
     /// See `upcoming`.
@@ -208,22 +210,27 @@ pub const Library = struct {
         return l.number.?;
     }
 
+    /// That of the last image, if there is one.
+    pub fn row(l: *const Library) []const u64 {
+        return if (l.written.row.len != 0) l.written.row else if (l.image) |x| x.root.row else &.{};
+    }
+
     /// Writes what this build found out for the next one. Returns the size of a new image.
     pub fn keep(l: *Library, backing: A) !?usize {
         if (l.unsaved) |err| return err;
         const place = l.place orelse return null;
         const more = if (l.dependencies) |*d| d.grown() else false;
         const bodies = l.db.?.memo.bodies.load(.monotonic);
-        const old: []const u64 = if (l.written.row.len != 0) l.written.row else if (l.image) |x| x.root.row else &.{};
+        const old = l.row();
         if (old.len != 0 and bodies == l.written.bodies and !more) return null;
-        const row = try l.front.a.alloc(u64, old.len + 1);
-        @memcpy(row[0..old.len], old);
-        row[old.len] = l.upcoming(place.io);
-        const size = try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols }, .row = row }, if (l.image) |x| x.memory.len else usual);
-        l.written = .{ .row = row, .bodies = bodies };
+        const mounted: []const u64 = if (l.mounted) |*x| x[0..1] else &.{};
+        const longer = try std.mem.concat(l.front.a, u64, &.{ old, mounted, &.{l.upcoming(place.io)} });
+        const size = try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols }, .row = longer }, if (l.image) |x| x.memory.len else usual);
+        l.written = .{ .row = longer, .bodies = bodies };
         // Names from now on can have symbols that this image lacks.
         l.number = null;
-        if (more) try l.dependencies.?.save(l, &l.strange, backing, row);
+        l.mounted = null;
+        if (more) try l.dependencies.?.save(l, &l.strange, backing, longer);
         return size;
     }
 

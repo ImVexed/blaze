@@ -17,6 +17,13 @@ pub const Locations = struct {
     files: std.StringHashMapUnmanaged(ImageId) = .empty,
     made: IdMap(Key, ImageId) = .empty,
     offsets: ?[3]u32 = null,
+    /// Those in the program's own crates, where somebody keeps the program.
+    own: std.ArrayList(Own) = .empty,
+    /// The program has a value that can follow from a line.
+    valued: bool = false,
+
+    /// `by` is the function that asked first. A `definition` is the place where that one is declared.
+    const Own = struct { site: constants.Site, called: bool, definition: bool, by: ids.Def, image: ImageId };
 
     /// Tells lowering what each block of a prepared body reports.
     pub fn body(self: *Locations, queue: anytype, b: *const g.Body, opts: code.calls.Options) !void {
@@ -28,23 +35,38 @@ pub const Locations = struct {
 
     /// `called` when an operator there is a function of its type.
     pub fn at(self: *Locations, queue: anytype, site: constants.Site, called: bool) !void {
+        return self.once(queue, site, called, false);
+    }
+    /// For the declaration of a function that the compiler makes a caller for.
+    pub fn declared(self: *Locations, queue: anytype, d: ids.Def) !void {
+        return self.once(queue, @import("dispatch.zig").definitionSite(queue.q, d), false, true);
+    }
+    fn once(self: *Locations, queue: anytype, site: constants.Site, called: bool, definition: bool) !void {
         if (queue.asks) |asks| try asks.add(.{ .site = .{ .site = site, .called = called } });
-        if (queue.pool.locations.contains(site)) return;
+        if (queue.pool.locations.get(site)) |known| return queue.pool.touch(known);
         // The site is a separate request above. Replay locates it again in the current source.
         const home = queue.q.db.crates.unkept[site.crate];
-        const found = try position(queue, site, called);
-        const where = found.text.noted(found.byte);
-        try queue.pool.locate(site, try self.record(queue, home.options.printed, found.text.file, where.line, where.column));
+        const there = try position(queue, site, called);
+        const where = there.text.noted(there.byte);
+        const image = try self.record(queue, home.options.printed, there.text.file, where.line, where.column);
+        try queue.pool.locate(site, image);
+        if (queue.asks != null or queue.out.kept == null or site.crate < if (queue.q.db.base) |b| b.crates.unkept.len else 0) return;
+        const by = if (queue.preparing) |i| queue.ts.get(queue.jobs.items[i].key).fn_def.def else ids.Def.none;
+        try self.own.append(queue.a, .{ .site = site, .called = called, .definition = definition, .by = by, .image = image });
     }
 
     /// `at` for a constant, whose value can follow from the line.
     pub fn read(self: *Locations, queue: anytype, site: constants.Site) !void {
         (try position(queue, site, true)).text.asked();
+        self.valued = true;
         try self.at(queue, site, true);
     }
 
     fn position(queue: anytype, site: constants.Site, called: bool) !input.Position {
-        const home = queue.q.db.crates.unkept[site.crate];
+        return in(queue.q.db.crates.unkept[site.crate], site, called);
+    }
+    /// The same for whoever has only the crate.
+    pub fn in(home: *const Crate, site: constants.Site, called: bool) !input.Position {
         return input.position(home, site.origin.place.buffer, try reported(home, site.origin, called));
     }
 
@@ -111,7 +133,10 @@ pub const Locations = struct {
             break :blk held;
         };
         const key: Key = .{ .file = name, .line = line, .column = column };
-        if (self.made.get(key)) |d| return d;
+        if (self.made.get(key)) |d| {
+            try queue.pool.touch(d);
+            return d;
+        }
         const offsets = self.offsets orelse try layout(queue);
         self.offsets = offsets;
         const word = queue.ts.word();

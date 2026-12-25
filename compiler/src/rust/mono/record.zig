@@ -278,6 +278,8 @@ pub const Keeper = struct {
     summaries: *Summaries,
     allocator: A,
     of: *anyopaque,
+    /// How many instances the last program had, so that a table gets its room at once.
+    expected: usize,
     /// Lanes of the check and earlier programs precede this program's.
     first_lane: usize,
     /// Whether the program embeds caller positions from its own sources.
@@ -289,8 +291,12 @@ pub const Keeper = struct {
     take: *const fn (*anyopaque, lane: usize, key: T) A.Error!?Found,
     /// The thread makes `key`, in the open frame.
     begin: *const fn (*anyopaque, lane: usize, key: T) void,
+    /// Whether the program is the last one but for the bodies of some functions. `queue` then has nothing more to do.
+    follow: *const fn (*anyopaque, queue: *Queue, workers: ?*work.WorkPool) anyerror!bool,
+    /// It is not, and `take` is asked for each instance.
+    walk: *const fn (*anyopaque) anyerror!void,
     /// The program links it. `numbers` are by the sites of its code.
-    use: *const fn (*anyopaque, key: T, made: *const Record, from: From, numbers: []const u32) A.Error!void,
+    use: *const fn (*anyopaque, function: u32, key: T, made: *const Record, from: From, numbers: []const u32) A.Error!void,
 
     pub const Found = struct { record: *const Record, from: From };
 };
@@ -322,7 +328,9 @@ pub const Ahead = struct {
         for (threads) |*to| for (to, queue.shared) |*own, shared| {
             own.* = if (shared) |s| .{ .variant = s.variant } else null;
         };
-        return .{ .pool = pool, .queue = queue, .threads = threads, .own = .{ .a = queue.a, .db = null, .options = .{ .panic = queue.panic, .target = queue.out.target, .code = true, .obligations = db.obligations } } };
+        var made: IdMap(T, Made) = .empty;
+        if (queue.out.kept) |k| try made.ensureTotalCapacity(queue.a, @intCast(k.expected));
+        return .{ .made = made, .pool = pool, .queue = queue, .threads = threads, .own = .{ .a = queue.a, .db = null, .options = .{ .panic = queue.panic, .target = queue.out.target, .code = true, .obligations = db.obligations } } };
     }
 
     pub fn close(h: *Ahead) void {
@@ -332,10 +340,7 @@ pub const Ahead = struct {
     /// Makes what the jobs from `first` on lack.
     pub fn make(h: *Ahead, first: usize) !void {
         const queue = h.queue;
-        const own = queue.ts.global.own;
-        for (h.threads, 0..) |*all, i| if (all[own] == null) {
-            all[own] = .{ .variant = &h.own, .reads = if (queue.out.kept) |k| k.lanes[i] else null };
-        };
+        h.open();
         var keys: std.ArrayList(T) = .empty;
         defer keys.deinit(queue.scratch);
         for (queue.jobs.items[first..]) |job| {
@@ -345,12 +350,28 @@ pub const Ahead = struct {
         }
         // One that the program makes itself is not kept.
         if (keys.items.len < if (queue.out.kept == null) least else @as(usize, 1)) return;
-        const found = try queue.scratch.alloc(?Made, keys.items.len);
+        return h.these(keys.items);
+    }
+
+    /// `own` lies where it stays by now.
+    fn open(h: *Ahead) void {
+        const own = h.queue.ts.global.own;
+        for (h.threads, 0..) |*all, i| if (all[own] == null) {
+            all[own] = .{ .variant = &h.own, .reads = if (h.queue.out.kept) |k| k.lanes[i] else null };
+        };
+    }
+
+    /// Makes `keys`, which are in no record of this program.
+    pub fn these(h: *Ahead, keys: []const T) !void {
+        const queue = h.queue;
+        h.open();
+        const found = try queue.scratch.alloc(?Made, keys.len);
         defer queue.scratch.free(found);
         @memset(found, null);
-        const wave: Wave = .{ .ahead = h, .keys = keys.items, .found = found };
-        h.pool.parallelForSteal(keys.items.len, &wave, Wave.one);
-        for (keys.items, found) |key, record| if (record) |r| try h.made.put(queue.a, key, r);
+        const wave: Wave = .{ .ahead = h, .keys = keys, .found = found };
+        h.pool.parallelForSteal(keys.len, &wave, Wave.one);
+        try h.made.ensureUnusedCapacity(queue.a, @intCast(keys.len));
+        for (keys, found) |key, record| if (record) |r| h.made.putAssumeCapacity(key, r);
     }
 
     const Wave = struct {
@@ -868,19 +889,27 @@ fn declared(queue: *Queue, key: T) !bool {
 pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
     var f = c.function;
     try mono.retain(a, &f);
-    number(&f, c.sites, numbers);
+    _ = number(&f, c.sites, numbers);
     return f;
 }
-pub fn number(f: *ssa.Function, sites: []const Site, numbers: []const u32) void {
-    const ops = f.insts.items(.op);
+/// Whether one was another.
+pub fn number(f: *ssa.Function, sites: []const Site, numbers: []const u32) bool {
+    var other = false;
     for (sites, numbers) |site, n| {
-        const to = switch (ops[site.at]) {
-            .call, .fn_ptr => &f.insts.items(.aux)[site.at],
-            else => &f.insts.items(.lhs)[site.at],
-        };
+        const to = numberAt(f, site.at);
         // A page of a file that nothing is written to stays the system's.
-        if (to.* != n) to.* = n;
+        if (to.* == n) continue;
+        to.* = n;
+        other = true;
     }
+    return other;
+}
+/// Where instruction `at` has the number of what it names.
+pub fn numberAt(f: *const ssa.Function, at: u32) *u32 {
+    return switch (f.insts.items(.op)[at]) {
+        .call, .fn_ptr => &f.insts.items(.aux)[at],
+        else => &f.insts.items(.lhs)[at],
+    };
 }
 
 /// Equal in content, whatever memory holds it.

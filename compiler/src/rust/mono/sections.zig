@@ -250,6 +250,7 @@ pub const Sections = struct {
         for (groups.keys(), groups.values()) |segment, *names| if (!isOwn(segment)) {
             for (names.values()) |group| try self.join(queue, group, coverage);
         };
+        queue.pool.log.first = .{ @intCast(queue.out.module.rodata.items.len), @intCast(queue.out.module.globals.items.len) };
         for (texts.items) |x| {
             queue.out.at = x.def;
             self.fill(queue, x) catch |err| try failed(queue, coverage, x.def, err);

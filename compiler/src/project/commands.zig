@@ -2092,12 +2092,12 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     if (target != .x86_64_windows) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
     const sought = linked.needed.items.len;
     if (dest) |d| d.linked = linked.digest();
-    const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
+    const place = if (shelf) |s| try s.open(a, general, db, root, &product, linked.digest(), .{ .pool = workers }) else null;
     const early = dest != null and place != null and policy == null and optimization.inventory == null and root.harness != Def.none;
     if (early) if (place.?.kept.proof) |proof| {
         const prepared = now();
         if (try dest.?.earlier(a, io, home, target, proof, linked, witness, .{ .pool = workers })) |tests| {
-            try instances.Shelf.close(place.?, a, false);
+            try instances.Shelf.close(place.?, a, null);
             if (timing()) std.debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{ (prepared - start) / 1000, dest.?.name });
             return .{ .tests = tests, .image = null, .product = product, .lower_ns = prepared - start, .native_ns = now() - prepared };
         }
@@ -2109,7 +2109,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     product.kept = null;
     if (early and refused == null) place.?.kept.watch(product.owners);
     // The program is made in any case, so this only costs the next build time.
-    if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
+    if (place) |p| instances.Shelf.close(p, a, if (refused == null) &product else null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
     if (refused) |err| {
         if (entry != null or optimization.function != null) {
             try w.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
@@ -2189,7 +2189,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     var image = if (optimization.explanation) |ex|
         try native.buildExplained(a, io, null, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, ex)
     else
-        native.measured(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.inventory) catch |err| {
+        native.measured(a, io, home, target, &input, &hits, .{ .origin = if (product.standing) |x| .{ .file = x.file, .rows = x.rows, .numbers = x.numbers } else null, .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.inventory) catch |err| {
             if (err != error.UnresolvedWasmExternal) return err;
             // The host has no names to give, so all code has to be in the module.
             try w.print("not built: `{s}` needs these functions, and {s} has no library that they could be from:\n", .{ root.options.name, target.triple() });

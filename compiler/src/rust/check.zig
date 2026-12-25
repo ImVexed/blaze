@@ -719,7 +719,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     return either(a, backing, db, roots, team, past, null, depth, pause);
 }
 
-/// The same report for a program that found nothing wrong before an edit of bodies. `past` gets the facts of the edited
+/// The same report for a program that found nothing wrong before an edit of bodies. `past` gets what is known of the edited
 /// program and what this read, for answers that are made from the check's.
 pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit, depth: Depth, past: ?*reuse.Past) !Report {
     return either(a, backing, db, roots, team, past, edit, depth, null);
@@ -939,16 +939,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     var kept: ?reuse.Reuse = if (keeping and edit == null and indexed and all_open) try .start(a, backing, db, past.?, team) else null;
     if (kept) |*k| {
         try k.verify(workers, team);
-        past.?.facts = k.facts;
+        past.?.known = try k.known(team);
         past.?.world = k.key;
     }
     const left: ?[3][]const Def = if (edit) |e| blk: {
         var k: reuse.Reuse = try .after(a, backing, db, e);
         var asked = try k.left(e, workers, team);
-        if (past) |p| {
-            k.facts.forget(e.gone);
-            p.facts = k.facts;
-        }
+        if (past) |p| p.known = try k.knownAfter(&e);
         for (&asked, [_]reads.Ask{ .answer, .rule, .body }) |*list, ask| {
             var some: std.ArrayList(Def) = .empty;
             for (list.*) |d| if (states[d.crate].open) try some.append(a, d);
@@ -1007,7 +1004,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
                 // Each question of the check was asked again.
                 kept.?.old.units = &.{};
                 try kept.?.verify(workers, team);
-                p.facts = kept.?.facts;
+                p.known = try kept.?.known(team);
                 p.world = kept.?.key;
             }
         }

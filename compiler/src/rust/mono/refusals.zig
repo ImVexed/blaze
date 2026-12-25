@@ -182,6 +182,7 @@ pub const Ours = error{
     NotCallable,
     NotLowered,
     OpaqueReturnDepth,
+    OutsideRecord,
     PointerTypeMismatch,
     RecordDiffers,
     RecordWithoutCode,

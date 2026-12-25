@@ -447,7 +447,18 @@ pub const Dispatch = struct {
         if (queue.asks) |asks| try asks.add(.{ .table = .{ .source = source, .interface = object } });
         const r = queue.q.reads;
         const table: @import("../code/virtual.zig").Key = .{ .interface = object, .source = source };
-        if (self.vtables.tables.contains(table)) return self.origins.tables.met(r, table);
+        const log = &queue.pool.log;
+        if (self.vtables.tables.get(table)) |known| {
+            try queue.pool.touchAt(known.span().offset, false);
+            return self.origins.tables.met(r, table);
+        }
+        if (queue.past) |p| if (try p.table(source, object)) |n| {
+            const info = try queue.layout.get(source);
+            const span = try self.vtables.there(queue.a, table, .{ .size = info.size, .alignment = info.alignment }, try self.interface(queue, object), p.pieces[n].at);
+            try queue.pool.pieces.put(queue.a, .{ .offset = span.offset, .global = 0 }, n);
+            return log.touch(.piece, n);
+        };
+        const mark = log.open();
         if (r) |x| x.open();
         defer self.origins.tables.close(r, table);
         const asks = queue.mute();
@@ -471,6 +482,7 @@ pub const Dispatch = struct {
         }
         const info = try queue.layout.get(source);
         try self.vtables.bind(queue.a, ts, &queue.out.module, queue.jobs.items.len, &queue.ids, &queue.records, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
+        return queue.pool.noteTable(mark, self.vtables.tables.get(table).?.span().offset);
     }
 };
 
@@ -534,11 +546,15 @@ pub fn boundsCheck(queue: anytype, depth: u32) !T {
     const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
     try queue.demand(item, depth + 2);
     const key = try boundsKey(queue);
-    if (queue.ids.contains(key)) return key;
+    if (queue.ids.get(key)) |known| {
+        try queue.pool.log.touch(.function, known.id);
+        return key;
+    }
     const target = queue.ids.get(item).?;
-    const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
+    const n = try queue.next(.bounds);
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .how = .located(target.location()) });
-    try queue.append(.{ .key = key, .depth = depth + 1, .made = try queue.ownOf(.{ .bounds = target.id }) });
+    try queue.append(n, .{ .key = key, .depth = depth + 1, .made = try queue.ownOf(.{ .bounds = target.id }) });
+    try queue.pool.log.touch(.function, n);
     return key;
 }
 

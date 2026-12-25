@@ -145,6 +145,13 @@ pub const Registry = struct {
         return (find(have.supers, trait, null) orelse return error.GapObjectUpcast).before;
     }
 
+    /// A table that the module has at `at`. Of its entries only the number is known.
+    pub fn there(self: *Registry, a: A, key: Key, info: Info, shape: Interface, at: u32) !Table.Bytes {
+        const it: Table = .{ .key = key, .offset = at + shape.before, .before = shape.before, .entries = shape.slots, .info = info };
+        try self.tables.put(a, key, it);
+        return it.span();
+    }
+
     pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, functions: usize, instances: *const calls.Instances, known: ?*const records.Table, concrete: ty.Ty, info: Info, interface: ty.Ty, shape: Interface, entries: []const ty.Ty) !void {
         const slots = shape.slots;
         if (ts.tag(interface) != .dynamic or entries.len == 0 or entries.len != slots.len or entries.len > std.math.maxInt(u29)) return error.InvalidVtable;

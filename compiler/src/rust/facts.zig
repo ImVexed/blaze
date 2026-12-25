@@ -13,6 +13,7 @@ const Attrs = @import("names/attrs.zig").Attrs;
 const Part = @import("types/reads.zig").Part;
 const Bucket = @import("types/reads.zig").Bucket;
 const Key = @import("items/index.zig").Key;
+const Index = @import("items/index.zig").Index;
 const symbol = @import("items/symbol.zig");
 const SelfKey = @import("types/query.zig").SelfKey;
 const Database = @import("session.zig").Database;
@@ -262,18 +263,61 @@ pub const Facts = struct {
     /// By `bucketName`, what each bucket that has something of the program's own holds.
     pub fn buckets(f: *const Facts, a: A) A.Error!IdMap(u128, u128) {
         var out: IdMap(u128, u128) = .empty;
-        const index = &f.db.index;
-        try out.ensureTotalCapacity(a, index.ranges.count() + 1);
         const all: Key = .providers;
-        out.putAssumeCapacity(f.bucketName(.{ all.owner, all.tag, all.payload, @backingInt(all.name) }), f.providers());
-        var it = index.ranges.iterator();
-        while (it.next()) |e| {
-            var sum: Sink = .{};
-            for (index.defs[e.value_ptr.start..][0..e.value_ptr.len]) |d| sum.wide(f.name(d));
-            const key: Bucket = .{ e.key_ptr.owner, e.key_ptr.tag, e.key_ptr.payload, @backingInt(e.key_ptr.name) };
-            out.putAssumeCapacity(f.bucketName(key), sum.end());
+        try out.put(a, f.bucketName(raw(all)), f.providers());
+        var tables: Tables = .of(f);
+        while (tables.next()) |index| {
+            try out.ensureUnusedCapacity(a, index.ranges.count());
+            var it = index.ranges.iterator();
+            while (it.next()) |e| {
+                // The table above has what this one says and more, or nothing where all is gone.
+                const slot = out.getOrPutAssumeCapacity(f.bucketName(raw(e.key_ptr.*)));
+                if (!slot.found_existing) slot.value_ptr.* = if (e.value_ptr.len == 0) 0 else f.held(index, e.value_ptr.*);
+            }
         }
+        var empty: std.ArrayList(u128) = .empty;
+        var each = out.iterator();
+        while (each.next()) |e| if (e.value_ptr.* == 0) try empty.append(a, e.key_ptr.*);
+        for (empty.items) |x| _ = out.remove(x);
         return out;
+    }
+    /// The tables of the index that are the program's own. An edit that brings an impl puts one on top.
+    const Tables = struct {
+        at: ?*const Index,
+        below: ?*const Index,
+
+        fn of(f: *const Facts) Tables {
+            return .{ .at = &f.db.index, .below = if (f.db.base) |x| &x.index else null };
+        }
+        fn next(t: *Tables) ?*const Index {
+            const index = t.at orelse return null;
+            if (index == t.below) return null;
+            t.at = index.base;
+            return index;
+        }
+    };
+    fn raw(key: Key) Bucket {
+        return .{ key.owner, key.tag, key.payload, @backingInt(key.name) };
+    }
+    fn held(f: *const Facts, index: *const Index, range: anytype) u128 {
+        var sum: Sink = .{};
+        for (index.defs[range.start..][0..range.len]) |d| sum.wide(f.name(d));
+        return sum.end();
+    }
+
+    /// Brings `list` up to date after an edit of bodies. The index says something else for `sought`.
+    pub fn refill(f: *const Facts, a: A, list: *IdMap(u128, u128), sought: []const Key, edited: []const Def) A.Error!void {
+        for (sought) |key| {
+            var tables: Tables = .of(f);
+            const now = while (tables.next()) |index| {
+                if (index.ranges.get(key)) |range| break if (range.len == 0) null else f.held(index, range);
+            } else null;
+            if (now) |digest| try list.put(a, f.bucketName(raw(key)), digest) else _ = list.remove(f.bucketName(raw(key)));
+        }
+        for (edited) |d| if (provides(f.db.crates.unkept[d.crate], d)) {
+            const all: Key = .providers;
+            return list.put(a, f.bucketName(raw(all)), f.providers());
+        };
     }
 };
 
@@ -288,7 +332,8 @@ pub fn provides(c: *const Crate, d: Def) bool {
     };
 }
 
-fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void {
+/// All that lies in `d`.
+pub fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void {
     for (c.children(d)) |x| {
         try out.append(a, x);
         try within(a, c, x, out);

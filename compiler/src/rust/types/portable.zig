@@ -105,9 +105,11 @@ pub const Writer = struct {
     rows: std.ArrayList(Row) = .empty,
     bodies: std.ArrayList(u8) = .empty,
     above: Key = @splat(0),
-    /// Names the definitions of the program's own crates. The caller writes `own_names` as a row.
+    /// Names the definitions of the program's own crates. The caller writes `own_names` as a row, and
+    /// `own_positions`, where they stand now, for whoever looks for them.
     own: ?Own = null,
     own_names: std.ArrayList(u128) = .empty,
+    own_positions: std.ArrayList(u32) = .empty,
     own_of: IdMap(u32, u32) = .empty,
     /// `squeeze` asks for numbers where nothing can fail.
     failed: ?error{ OutOfMemory, GapMadeItem, TooManyDefinitions } = null,
@@ -142,6 +144,7 @@ pub const Writer = struct {
                 if (!known.found_existing) {
                     known.value_ptr.* = @intCast(w.own_names.items.len);
                     try w.own_names.append(w.a, w.own.?.names[at]);
+                    try w.own_positions.append(w.a, @intCast(at));
                 }
                 return .init(@fromBackingInt(slot.value_ptr.*), std.math.cast(@FieldType(Def, "index"), known.value_ptr.*) orelse return error.TooManyDefinitions);
             }

@@ -1,7 +1,9 @@
 //! The crates of the program itself, as the last whole check without a fault read them, in one file that the next check
 //! or build maps. Edited bodies and new functions go into them (`names/splice.zig`), and nothing else of theirs is read again.
 //! After any other edit they are read from their sources as if this file was not there.
-//! It lies on the images of the library and of the dependencies and holds no terms, so only their files are in its key.
+//! It lies on the names of the library and of the dependencies, so only their files are in its key. It holds no terms and
+//! no answers. So the images of what builds found out about these can get other bytes, and it does not need them: a first
+//! build leaves one too.
 const std = @import("std");
 const dense = @import("../store/dense.zig");
 const heap_image = @import("../store/heap_image.zig");
@@ -18,6 +20,7 @@ const no = splice.no;
 const library_names = @import("library_names.zig");
 const library_image = @import("library_image.zig");
 const mono = @import("../rust/mono/mod.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const files = @import("files.zig");
 const Settled = @import("settled.zig").Settled;
 const Library = @import("library.zig").Library;
@@ -33,12 +36,20 @@ const File = struct { path: S, is: ?files.Witness.Identity };
 
 pub const Root = struct {
     symbols: heap_image.Grown(names.Symbols),
+    on: On,
     global: *Global,
     /// Nobody asked it anything. It knows where impls are.
     db: *session.Database,
     files: []const File,
     base: reuse.Base,
     written: splice.Written,
+};
+/// Symbols keep their numbers in a row of images of the library (`library_image.Root.row`), and there these have a place.
+const On = struct {
+    /// The image that they came from, or null where there was none.
+    above: ?u64,
+    /// Each image of the library with this number in its row has them.
+    in: u64,
 };
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 4);
 /// So many bodies that differ from an image of `bodies` cost more than a new one: each edit asks for all of them again,
@@ -57,7 +68,9 @@ pub const Program = struct {
     /// Why nobody knows it.
     against: Settled.Against = .{},
     witness: *files.Witness,
-    /// How many of the files of `witness` the crates are read from. A build looks for more after them.
+    /// How many of the files of `witness` are of what lies below, which has a key, and how many the crates are read from. A
+    /// build looks for more after them.
+    below: usize = 0,
     read: ?usize = null,
     /// Why the crates are read from their sources.
     whole: S = "",
@@ -92,17 +105,16 @@ pub const Program = struct {
         p.maps = .empty;
     }
 
-    /// Null where the libraries below change with this check.
+    /// Null where the names below are in no image.
     fn placeOf(p: *const Program, l: *const Library, lanes: usize) ?Place {
         var place = l.place orelse return null;
-        const lower = l.image orelse return null;
+        const lower = l.names orelse return null;
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update("program 1");
+        h.update("program 2");
         h.update(&sources.library);
         h.update(&p.key);
-        h.update(dense.one(&lower.identity()));
-        const above: [2]u64 = if (l.dependencies) |d| .{ (d.names orelse return null).identity(), (d.image orelse return null).identity() } else @splat(0);
-        h.update(dense.one(&above));
+        const under: [2]u64 = .{ lower.identity(), if (l.dependencies) |d| (d.names orelse return null).identity() else 0 };
+        h.update(dense.one(&under));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
         place.kind = .program;
@@ -110,9 +122,10 @@ pub const Program = struct {
     }
 
     /// Gives `plan` and `front` all crates that they still lack. False where those have to be read.
-    pub fn put(p: *Program, a: A, backing: A, l: *const Library, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !bool {
+    pub fn put(p: *Program, a: A, backing: A, l: *Library, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !bool {
+        p.below = p.witness.files.count();
         const compared = p.compared orelse return false;
-        p.whole = "the images of the library and the dependencies are not complete";
+        p.whole = "the names of the library or the dependencies have no image";
         const place = p.placeOf(l, lanes) orelse return false;
         p.whole = "its image is refused";
         const image = place.map(Image, a) catch |err| {
@@ -122,16 +135,26 @@ pub const Program = struct {
             p.whole = "it has no image on what lies below it now";
             return false;
         };
+        const row = l.row();
+        const known = std.mem.findScalar(u64, row, image.root.on.in) != null;
+        if (!known and (row.len == 0 or image.root.on.above != row[row.len - 1])) {
+            p.whole = "another program gave names to the library since its image was written";
+            image.close();
+            return false;
+        }
         const symbols = front.symbols;
         const before = symbols.*;
-        symbols.* = image.root.symbols.it.*;
+        if (!known) symbols.* = image.root.symbols.it.*;
         p.edit(compared, a, backing, image.root, plan, front, reader, lanes) catch |err| {
-            symbols.* = before;
+            // Those of the library can have more by now, and keep them.
+            if (!known) symbols.* = before;
             image.close();
             if (err != error.NotSpliced) return err;
             p.whole = splice.refusal;
             return false;
         };
+        if (!known) l.mounted = image.root.on.in;
+        p.whole = "";
         p.image = image;
         p.db = image.root.db;
         return true;
@@ -244,12 +267,11 @@ pub const Program = struct {
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
     fn wanted(p: *const Program, l: *const Library) bool {
-        if (p.image != null or l.image == null or l.db.?.memo.bodies.load(.monotonic) != 0) return false;
-        return if (l.dependencies) |d| !d.grown() else true;
+        return p.image == null and l.names != null and (l.dependencies == null or l.dependencies.?.names != null);
     }
 
     /// After a check that found and skipped nothing. `db` is what it asked.
-    pub fn keep(p: *const Program, a: A, backing: A, l: *const Library, front: *session.Session, db: *const session.Database, report: *const check.Report, lanes: usize) !void {
+    pub fn keep(p: *const Program, a: A, backing: A, l: *Library, front: *session.Session, db: *const session.Database, report: *const check.Report, lanes: usize) !void {
         if (!p.wanted(l) or p.witness.unsure) return;
         const place = p.placeOf(l, lanes) orelse return;
         const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
@@ -271,11 +293,13 @@ pub const Program = struct {
         // An edited closure stands elsewhere, and growing copies all.
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const read = p.read orelse p.witness.files.count();
-        const list = try a.alloc(File, read);
-        for (list, p.witness.files.keys()[0..read], p.witness.files.values()[0..read]) |*to, file, is| to.* = .{ .path = file, .is = is };
-        const root: Root = .{ .symbols = .{ .it = front.symbols }, .global = front.global.?, .db = fresh, .files = list, .base = base, .written = try .of(a, own) };
+        const list = try a.alloc(File, read - p.below);
+        for (list, p.witness.files.keys()[p.below..read], p.witness.files.values()[p.below..read]) |*to, file, is| to.* = .{ .path = file, .is = is };
+        const row = l.row();
+        const on: On = .{ .above = if (row.len == 0) null else row[row.len - 1], .in = l.upcoming(place.io) };
+        const root: Root = .{ .symbols = .{ .it = front.symbols }, .on = on, .global = front.global.?, .db = fresh, .files = list, .base = base, .written = try .of(a, own) };
         var strange: ?anyerror = null;
-        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{}, if (l.dependencies) |d| d.image.?.memory else &.{} };
+        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{} };
         _ = try place.save(Image, library_image.Above{ .bodies = true }, &strange, &below, backing, &root, 0);
     }
 };
@@ -321,7 +345,7 @@ const Rig = struct {
         \\#[lang="copy"] pub trait Copy {} impl Copy for i32 {} impl Copy for bool {} impl<T> Copy for &T {} #[lang="tuple_trait"] pub trait Tuple {}
         \\#[lang="fn_once"] #[rustc_paren_sugar] pub trait FnOnce<A:Tuple> { #[lang="fn_once_output"] type Output; extern "rust-call" fn call_once(self,a:A)->Self::Output; }
         \\#[lang="fn_mut"] #[rustc_paren_sugar] pub trait FnMut<A:Tuple>: FnOnce<A> { extern "rust-call" fn call_mut(&mut self,a:A)->Self::Output; }
-        \\#[lang="fn"] #[rustc_paren_sugar] pub trait Fn<A:Tuple>: FnMut<A> { extern "rust-call" fn call(&self,a:A)->Self::Output; } #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+        \\#[lang="fn"] #[rustc_paren_sugar] pub trait Fn<A:Tuple>: FnMut<A> { extern "rust-call" fn call(&self,a:A)->Self::Output; } #[lang="drop"] pub trait Drop { fn drop(&mut self); } pub fn same(x:i32)->i32 {x}
     ;
     const Maker = struct {
         dir: S,
@@ -340,6 +364,9 @@ const Rig = struct {
     root: S,
     pool: *WorkPool,
     lanes: u32,
+    app: S = "app",
+    /// By file and row, the body that `mono.Product.standing` said to be there, in lasting numbers.
+    stood: *std.AutoHashMapUnmanaged(struct { [32]u8, u32 }, u64),
 
     fn init(a: A, dir: std.Io.Dir, jobs: u16) !Rig {
         for ([_]S{ "core", "app/src", "src/dep-1.0.0/src", "home" }) |name| try dir.createDirPath(t.io, name);
@@ -348,11 +375,13 @@ const Rig = struct {
         try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
         // From an image of its own.
         try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/src/lib.rs", .data = "pub fn one()->i32 {1} pub fn two()->i32 {one()}" });
-        return .{ .root = try dir.realPathFileAlloc(t.io, ".", a), .pool = try WorkPool.init(t.allocator, t.io, jobs), .lanes = jobs };
+        const stood = try a.create(std.meta.Child(@FieldType(Rig, "stood")));
+        stood.* = .empty;
+        return .{ .stood = stood, .root = try dir.realPathFileAlloc(t.io, ".", a), .pool = try WorkPool.init(t.allocator, t.io, jobs), .lanes = jobs };
     }
 
     /// `edited` is null for a check that did not use the image, and `bodies` is how many it asked for.
-    const Said = struct { text: S, faults: bool = true, edited: ?usize = null, refused: ?anyerror = null, bodies: usize = 0, instructions: u64 = 0, whole: S = "", code: S = "", made: usize = 0, second: usize = 0, lost: u32 = 0 };
+    const Said = struct { text: S, faults: bool = true, edited: ?usize = null, refused: ?anyerror = null, bodies: usize = 0, instructions: u64 = 0, whole: S = "", code: S = "", data: S = "", stands: bool = false, made: usize = 0, second: usize = 0, lost: u32 = 0, walked: ?S = null, grown: bool = false, grew: bool = false };
 
     /// What is left for the next check, and what an earlier one left, only when `keeping`.
     fn check(rig: Rig, a: A, keeping: bool) !Said {
@@ -370,7 +399,7 @@ const Rig = struct {
         var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, rig.lanes);
         defer l.close();
         var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
-        const app = try std.fs.path.join(mem, &.{ rig.root, "app" });
+        const app = try std.fs.path.join(mem, &.{ rig.root, rig.app });
         var options: project.Options = .{ .dir = app, .goal = .targets, .backing = t.allocator, .pool = rig.pool, .kept = .{ .library = &l, .published = cache.src_dir } };
         const ready: project.Ready = try .of(mem, &cache, null, options);
         var witness: files.Witness = .{ .a = mem, .io = t.io };
@@ -408,33 +437,97 @@ const Rig = struct {
                 try record.keep(mem, l.uses, &witness, try p.made(mem), lines);
                 try program.keep(mem, t.allocator, &l, &front, db, &report, rig.lanes);
             }
-            _ = try l.keep(t.allocator);
+            said.grew = try l.keep(t.allocator) != null;
         }
         return said;
+    }
+
+    /// All that a program has beside the bodies of its functions.
+    fn dataOf(a: A, product: *const mono.Product) !S {
+        var out: std.Io.Writer.Allocating = .init(a);
+        const w = &out.writer;
+        inline for (comptime std.meta.fieldNames(@TypeOf(product.module))) |name| {
+            if (comptime for ([_]S{ "functions", "extern_sym_map", "traces" }) |x| {
+                if (std.mem.eql(u8, x, name)) break true;
+            } else false) continue;
+            const x = &@field(product.module, name);
+            const list = @typeInfo(@TypeOf(x.*)) == .@"struct" and @hasField(@TypeOf(x.*), "items");
+            try w.print("{s} {any}\n", .{ name, if (list) x.items else x.* });
+        }
+        try w.print("{any}\n{any}\n{any}\n{any}\n", .{ product.entry, product.begins, product.spans, product.threads });
+        for (product.module.functions.items) |*f| try w.print("{any} {any}\n", .{ f.attrs, f.system_heap });
+        return out.written();
+    }
+
+    /// What an edit brought up to date is what somebody finds who reads all.
+    fn expectKnown(a: A, k: *@import("../rust/kept.zig").Kept, team: @import("../fast/team.zig").Team) !void {
+        const f = &k.reuse.facts;
+        const whole = try f.buckets(a);
+        const known = try k.known();
+        try t.expectEqual(whole.count(), known.buckets.count());
+        var it = whole.iterator();
+        while (it.next()) |e| try t.expectEqual(e.value_ptr.*, known.buckets.get(e.key_ptr.*) orelse return error.TestUnexpectedResult);
+        try t.expectEqualSlices(@import("../rust/said.zig").Said, try @import("../rust/said.zig").each(a, f, team), known.said);
     }
 
     fn make(rig: Rig, a: A, mem: A, db: *session.Database, root: *const names.Crate, by: ?*Program, said: *Said) !void {
         var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }} };
         var shelf: ?@import("instances.zig").Shelf = if (by) |x| .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps } else null;
-        const place = if (shelf) |*s| (try s.open(mem, t.allocator, db, root, &product, .{ .pool = rig.pool })).? else null;
+        const place = if (shelf) |*s| (try s.open(mem, t.allocator, db, root, &product, @splat(0), .{ .pool = rig.pool })).? else null;
         const kept_ = if (place) |x| x.kept else try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{ .pool = rig.pool });
         defer if (place == null) kept_.close();
+        said.stands = kept_.proof != null;
+        try expectKnown(mem, kept_, .{ .pool = rig.pool });
         product.kept = try kept_.keeper();
         errdefer std.debug.print("fault {?s}\n", .{product.fault});
         try mono.fromDatabase(mem, db, root, rig.pool, &product, null);
         product.kept = null;
+        if (product.linked) |*l| if (l.notes == .none and kept_.followed == null) {
+            std.debug.print("notes: {s}\n", .{l.notes.none});
+            return error.TestUnexpectedResult;
+        };
+        said.data = try dataOf(a, &product);
         said.code = try a.dupe(u8, (try @import("../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items);
         if (place) |x| {
             // An instance finds what it read by name, so nothing that is gone has one.
             const called = &x.kept.reuse.facts;
             for (called.names, db.definitions[called.below..]) |name, d| try t.expect(d != @TypeOf(d).none or name == 0);
             said.lost = x.kept.lost;
+            said.walked = if (x.kept.followed == null) x.kept.walked else null;
+            said.grown = x.kept.next != null;
             for (x.kept.used.items) |i| switch (i.from) {
                 .made => said.made += 1,
                 .held => |at| said.second += at.file,
             };
-            try std.meta.Child(@TypeOf(shelf)).close(x, mem, true);
+            try std.meta.Child(@TypeOf(shelf)).close(x, mem, &product);
+            try rig.native(a, mem, &product);
         }
+    }
+
+    /// The native part makes only the functions that this build has in no row, and those that see them.
+    fn native(rig: Rig, a: A, mem: A, product: *const mono.Product) !void {
+        const build = @import("../codegen/native.zig");
+        const m = &product.module;
+        if (product.standing) |x| {
+            const own: ssa.Numbers = .{ .functions = &.{}, .symbols = &.{}, .threads = &.{}, .rodata = .{}, .globals = .{} };
+            const both: ssa.numbers.Both = try .init(mem, x.numbers orelse &own, m.functions.items.len, m.extern_syms.items.len, m.threads.offsets.len);
+            const back: @import("../rust/mono/renumber.zig").Map = .{ .numbers = both.lasting, .pieces = &.{}, .places = &.{}, .askers = &.{}, .ends = @splat(0), .first = @splat(0) };
+            for (x.rows, 0..) |row, i| if (row != std.math.maxInt(u32)) {
+                var body = try m.functions.items[if (x.numbers) |n| n.functions[i] else i].clone(mem);
+                if (x.numbers != null) try back.body(&body);
+                // These come later, from the definition of the function.
+                body.attrs = .{};
+                body.system_heap = .unknown;
+                const digest = ssa.digest.of(&body);
+                const slot = try rig.stood.getOrPutValue(a, .{ x.file, row }, digest);
+                try t.expectEqual(slot.value_ptr.*, digest);
+            };
+        }
+        var hits: usize = 0;
+        const target = @import("../codegen/executable.zig").Target.host orelse return;
+        const own = try build.build(mem, t.io, rig.root, target, m, &hits, .{ .name = "app", .origin = if (product.standing) |x| .{ .file = x.file, .rows = x.rows, .numbers = x.numbers } else null });
+        const fresh = try build.emit(mem, target, m, .build);
+        try t.expectEqualSlices(u8, try fresh.link(mem, 0, "app"), try own.link(mem, 0, "app"));
     }
 };
 
@@ -447,24 +540,24 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
     const main = "use app::Of; fn main() { let _x=app::some().of(); }";
     const Row = struct { lib: S = same, part: S = part, main: S = main, edited: ?usize };
     const rows = [_]Row{
-        // The image of the library is written, and then that of the program: a check that knows all crates leaves none.
+        // Nothing was edited, so nobody looks for an image.
         .{ .edited = null },
         .{ .edited = null },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .edited = null },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 4)}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "/* moved */ with(|x| x)}", .edited = 1 },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .edited = 0 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .edited = 1 },
         // Closures and constants more than the image has, and fewer.
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| x))}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { 1 })) ; let a=[1; 2]; with(|z| 1)}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { true })) ; let a=[1; 2]; with(|z| z.no)}", .edited = 1 },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "3}", .edited = 1 },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .part = "pub fn inner()->i32 { let f=|x:i32| x; f(crate::with(f))}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "3}", .edited = 0 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .part = "pub fn inner()->i32 { let f=|x:i32| x; f(crate::with(f))}", .edited = 2 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| y))}", .part = "pub fn inner()->i32 { 7}", .edited = 2 },
         // Faults, with where they are.
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y|\n  true))}", .edited = 1 },
         // A refusal that names a closure which comes before those of the image: it cannot say the number of a definition.
-        .{ .lib = head ++ "let _n: i32 = |z: i32| z; One(1)" ++ tail ++ "with(|x| 2)}", .edited = 1 },
+        .{ .lib = head ++ "let _n: i32 = |z: i32| z; One(1)" ++ tail ++ "with(|x| 2)}", .edited = 2 },
         // A name that is not there.
         .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .edited = 1 },
         // And a wrong type in a crate that uses this one, which nobody looks at then.
@@ -509,31 +602,32 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
     // `second` are those that the second file gave. An impl more is something that all have read who looked for one.
     const rows = [_]struct { lib: S = lib, part: S = part, main: S = main, edited: ?usize, made: usize, second: usize = 0 }{
         .{ .edited = null, .made = 12 },
-        .{ .lib = head ++ "x.or()" ++ tail ++ "part::inner()}", .edited = null, .made = 2 },
-        .{ .edited = 1, .made = 1 },
+        .{ .lib = head ++ "x.or()" ++ tail ++ "part::inner()}", .edited = 1, .made = 2 },
+        // The image has the first text.
+        .{ .edited = 0, .made = 1 },
         // The lines of what comes after it.
         .{ .lib = head ++ "\n\nx.of()" ++ tail ++ "part::inner()}", .edited = 1, .made = 0, .second = 1 },
         // An instance that was not there, and one that is not any more.
         .{ .lib = head ++ "spare(x)" ++ tail ++ "part::inner()}", .edited = 1, .made = 2 },
         .{ .lib = head ++ "spare(One(2))" ++ tail ++ "part::inner()}", .edited = 1, .made = 2 },
-        .{ .edited = 1, .made = 3 },
+        .{ .edited = 0, .made = 3 },
         // A static, a constant and a table.
         .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .edited = 1, .made = 1 },
         .{ .lib = head ++ "both(FAR, { let d:&dyn Of=&One(4); d.of() })" ++ tail ++ "part::inner()}", .edited = 1, .made = 1 },
         // Closures: another body, one before the old one, and none.
-        .{ .part = "use super::*; pub fn inner()->i32 {with(|_x| 8)}", .edited = 2, .made = 3 },
-        .{ .part = "use super::*; pub fn inner()->i32 {both(with(|_x| 9), with(|x| x))}", .edited = 2, .made = 6 },
-        .{ .part = "use super::*; pub fn inner()->i32 {9}", .edited = 2, .made = 1 },
-        .{ .edited = 1, .made = 3 },
+        .{ .part = "use super::*; pub fn inner()->i32 {with(|_x| 8)}", .edited = 1, .made = 3 },
+        .{ .part = "use super::*; pub fn inner()->i32 {both(with(|_x| 9), with(|x| x))}", .edited = 1, .made = 6 },
+        .{ .part = "use super::*; pub fn inner()->i32 {9}", .edited = 1, .made = 1 },
+        .{ .edited = 0, .made = 3 },
         // New functions, one of them generic, and gone again.
         .{ .part = part ++ " pub fn fresh<T:Of>(x:T)->i32 {both(1, x.of())}", .lib = head ++ "part::fresh(x)" ++ tail ++ "part::inner()}", .edited = 2, .made = 2 },
         .{ .part = part ++ " pub fn fresh<T:Of>(x:T)->i32 {both(2, x.of())}", .lib = head ++ "part::fresh(x)" ++ tail ++ "part::inner()}", .edited = 2, .made = 1 },
-        .{ .edited = 1, .made = 1 },
+        .{ .edited = 0, .made = 1 },
         // An item in a body.
-        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {6} } spare(In)}", .edited = 2, .made = 7 },
-        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {7} } spare(In)}", .edited = 2, .made = 1 },
+        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {6} } spare(In)}", .edited = 1, .made = 3, .second = 1 },
+        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {7} } spare(In)}", .edited = 1, .made = 1 },
         // One in the image, and one in its place that is called the same.
-        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {8} } spare(In)} pub struct New;", .edited = null, .made = 7 },
+        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {8} } spare(In)} pub struct New;", .edited = null, .made = 3 },
         .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {9} } spare(In)} pub struct New;", .edited = 1, .made = 1 },
         .{ .lib = head ++ "x.of()" ++ tail ++ "part::inner()} pub struct New;", .edited = 1, .made = 5 },
         // More than bodies: a type and its impl, a method of the impl, and neither.
@@ -564,11 +658,284 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
         try t.expect(!whole.faults and kept_.refused == null);
         try t.expectEqualStrings(whole.text, kept_.text);
         try t.expectEqualSlices(u8, whole.code, kept_.code);
+        try t.expectEqualStrings(whole.data, kept_.data);
         try t.expectEqual(row.edited, kept_.edited);
         try t.expectEqual(row.made, kept_.made);
         try t.expectEqual(row.second, kept_.second);
         try t.expectEqual(0, kept_.lost);
     }
+}
+
+test "rust.reuse an image stays when a build finds out more about the library, and not when another program gave it names" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    var second = rig;
+    second.app = "other";
+    try tmp.dir.createDirPath(t.io, "other/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other/Cargo.toml", .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other/src/main.rs", .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }" });
+    const taken = "another program gave names to the library since its image was written";
+    const Row = struct { lib: S, edited: ?usize, whole: S = "", grew: bool, by: enum { first, second } = .first };
+    for ([_]Row{
+        .{ .lib = "pub fn f(x:i32)->i32 {x}", .edited = null, .grew = true },
+        // Nobody read the names of the dependency before.
+        .{ .lib = "pub fn f(x:i32)->i32 {let one_more=dep::one(); one_more}", .edited = null, .grew = true },
+        // The next image has all names of this program, also those that this one does not.
+        .{ .lib = "pub fn f(x:i32)->i32 {let another=dep::two(); another}", .edited = 1, .grew = true },
+        .{ .lib = "pub fn f(x:i32)->i32 {let the_last=x; the_last}", .edited = 1, .grew = false },
+        // The image of these has names that the library lacks when the other program gives it more.
+        .{ .lib = "pub struct More; pub fn f(x:i32)->i32 {let the_last=x; the_last}", .edited = null, .grew = false },
+        .{ .lib = "pub fn f(strange:i32)->i32 {let names=|here:i32| here; core::same(names(strange))}", .edited = null, .grew = true, .by = .second },
+        .{ .lib = "pub struct More; pub fn f(x:i32)->i32 {let one_more=x; one_more}", .edited = null, .whole = taken, .grew = false },
+        .{ .lib = "pub struct More; pub fn f(x:i32)->i32 {let the_last=x; the_last}", .edited = 1, .grew = false },
+    }, 0..) |row, n| {
+        const by = if (row.by == .first) rig else second;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = if (row.by == .first) "app/src/lib.rs" else "other/src/lib.rs", .data = row.lib });
+        const whole = try by.run(a, false, true);
+        const said = try by.run(a, true, true);
+        errdefer std.debug.print("step {d}: {?d} edited, {s}, {any}\n{s}\n", .{ n, said.edited, said.whole, said.grew, said.text });
+        try t.expect(!said.faults and said.refused == null);
+        try t.expectEqualStrings(whole.text, said.text);
+        try t.expectEqualStrings(whole.code, said.code);
+        try t.expectEqual(row.edited, said.edited);
+        try t.expectEqual(row.grew, said.grew);
+        if (row.whole.len != 0) try t.expectEqualStrings(row.whole, said.whole);
+    }
+}
+
+test "rust.reuse a build follows the last program where only bodies were edited" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const items =
+        \\#![feature(lang_items,intrinsics,thread_local)] mod part; #[lang="panic_location"] pub struct Location<'a> {filename:&'a str,pub line:u32,pub col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;
+        \\#[lang="unsize"] pub trait Unsize<T:?Sized> {} #[lang="coerce_unsized"] pub trait CoerceUnsized<T> {} impl<'a,T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<&'a U> for &'a T {}
+        \\pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} } pub struct Two(pub i32); impl Of for Two { fn of(&self)->i32 {both(self.0, 2)} }
+        \\pub static STEP:i32=3; pub static FAR:[i32;2]=[4,5]; pub const N:i32=7;
+        \\#[track_caller] pub fn here()->i32 {both(caller_location().line as i32, caller_location().col as i32)}
+        \\macro_rules! pair { ()=>{both(here(), here())} }
+        \\pub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn both(_a:i32,b:i32)->i32 {b} pub fn any<T:Of>(x:T)->i32 {x.of()} pub fn dynamic(x:&dyn Of)->i32 {x.of()} pub fn object(f:&dyn Fn(i32)->i32)->i32 {f(1)}
+        \\#[cold] #[inline(never)] pub fn spare(x:i32)->i32 {both(x, 9)}
+        \\#[thread_local] pub static TICK:i32=11; #[thread_local] pub static TOCK:i32=12; pub struct Far(pub i32, pub &'static Far, pub fn(i32)->i32); pub static HELD:(One,Far)=(One(1),Far(1,&HELD.1,deep)); pub fn deep(x:i32)->i32 {both(x, 10)}
+        \\pub fn text(_s:&str)->i32 {1} pub fn kept(x:i32)->i32 {both(deep(x), here())}
+        \\// Enough that few of them change.
+        \\macro_rules! many { ($($n:ident)*)=>{$(pub fn $n(x:i32)->i32 {both(x, x)})* pub fn all()->i32 {$(both($n(1), 0);)* 1}} }
+        \\many!(m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m30 m31 m32 m33 m34 m35 m36 m37 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m58 m59 m60 m61 m62 m63 m64 m65 m66 m67 m68 m69 m70 m71);
+        \\
+    ;
+    const Lib = struct { a: S = "x", b: S = "both(0, here())", c: S = "both(0, with(|_y| 5))", d: S = "pair!()", rest: S = "" };
+    const line = "pub const W:i32=caller_location().line as i32; pub static V:i32=W; pub static P:&i32=&V;";
+    const unput = "#[cfg_attr(any(), allow(unused))] let _z = 1; ";
+    const late = "#[track_caller] pub fn late()->i32 {here()}";
+    const mac = @import("builtin").os.tag == .macos;
+    const bounds = "#[link_section=\"" ++ (if (mac) "__DATA," else "") ++ "mine\"] #[used] pub static M:i32=3; extern \"C\" { #[link_name=\"" ++ (if (mac) "\\x01section$start$__DATA$" else "__start_") ++ "mine\"] static START:i32; }";
+    const other = "more than the bodies of functions changed";
+    const gone = "a function of the last program names something that is gone";
+    const closed = "the program has a table or a shim of a closure that is another one now";
+    // Why the build did not follow the last program, or null. `grown`: an edited function asks for something else than it
+    // did. What differs from the usual text is in the row.
+    const rows = [_]struct { lib: Lib = .{}, part: S = "both(1, super::here())", other: [2]S = .{ "", "" }, walked: ?S = null, grown: bool = false, made: ?usize = null }{
+        .{ .walked = "nobody kept the last program" },
+        .{ .lib = .{ .a = "both(x, 1)" }, .grown = true },
+        .{ .lib = .{ .a = "both(x, 2)" } },
+        .{ .lib = .{ .a = "both(3, x)" } },
+        // One more function than the last edit changed, and none.
+        .{ .lib = .{ .a = "both(3, x)", .b = "both(1, here())" } },
+        .{ .lib = .{ .a = "both(3, x)", .b = "both(1, here())" } },
+        // Lines above others that report theirs, and in front of one in its own line.
+        .{ .lib = .{ .a = "\n\nboth(3, x)", .b = "both(1, here())" } },
+        .{ .lib = .{ .a = "\nboth(3, x)", .b = "\n    both(1, here())" } },
+        // Back to what the first file has.
+        .{ .lib = .{ .a = "both(3, x)" } },
+        .{ .lib = .{ .a = "both(x, 1)" } },
+        // A function that was not there moves the numbers of all behind it. Those that nobody edits are in the first file.
+        .{ .lib = .{ .a = "both(0, spare(x))" }, .grown = true },
+        // What the first file has of it asks for what it did then.
+        .{ .grown = true },
+        .{ .lib = .{ .a = "both(0, spare(x))" }, .grown = true },
+        .{ .lib = .{ .a = "both(1, spare(x))" } },
+        .{ .lib = .{ .a = "both(1, spare(x))", .b = "both(2, here())" } },
+        .{ .lib = .{ .a = "both(2, spare(x))", .b = "both(0, here())" } },
+        // A static, another one, a table and a constant.
+        // The file still has all that the builds before did not walk to.
+        .{ .lib = .{ .a = "both(x, STEP)" }, .grown = true, .made = 1 },
+        .{ .lib = .{ .a = "both(STEP, x)" } },
+        .{ .lib = .{ .a = "let [l, _] = FAR; both(l, x)" }, .grown = true },
+        .{ .lib = .{ .a = "let [_, r] = FAR; both(x, r)" } },
+        .{ .lib = .{ .a = "both(0, dynamic(&One(x)))" }, .grown = true },
+        .{ .lib = .{ .a = "both(1, dynamic(&One(x)))" } },
+        .{ .lib = .{ .a = "both(1, dynamic(&Two(x)))" }, .grown = true },
+        .{ .lib = .{ .a = "both(1, N)" }, .grown = true },
+        .{ .lib = .{ .a = "both(2, N)" } },
+        // More of them at once, and in the other order. What nobody asks for any more goes, and can come back.
+        .{ .lib = .{ .a = "both(text(\"one\"), text(\"two\"))", .b = "both(TICK, dynamic(&Two(1)))", .c = "both(STEP, with(|_y| 5))" }, .walked = "a thread-local is new" },
+        .{ .lib = .{ .a = "both(text(\"two\"), text(\"one\"))", .b = "both(dynamic(&One(1)), TICK)", .c = "both(STEP, with(|_y| 5))" }, .grown = true },
+        .{ .lib = .{ .a = "both(text(\"two\"), 1)", .b = "both(TOCK, dynamic(&Two(1)))", .c = "both(STEP, with(|_y| 5))" }, .walked = "a thread-local is new" },
+        .{ .lib = .{ .a = "both(text(\"three\"), spare(STEP))", .b = "both(TOCK, dynamic(&One(1)))", .c = "both(0, with(|_y| 5))" }, .grown = true },
+        .{ .lib = .{ .a = "let f: fn(i32)->i32 = spare; both(f(1), kept(x))", .b = "both(HELD.0.0, TOCK)", .c = "both(0, with(|_y| 5))" }, .grown = true },
+        .{ .lib = .{ .a = "let f: fn(i32)->i32 = m1; both(f(1), kept(x))", .b = "both(HELD.0.0, 2)", .c = "both(0, with(|_y| 5))" }, .grown = true },
+        .{ .lib = .{ .a = "both(2, N)", .b = "both(HELD.0.0, 1)" }, .grown = true },
+        .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
+        // Around a closure, and in it.
+        .{ .lib = .{ .a = "both(2, N)", .c = "both(1, with(|_y| 5))" } },
+        .{ .lib = .{ .a = "both(2, N)", .c = "both(1, with(|_y| 6))" } },
+        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 6), with(|_y| 5))" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))" } },
+        // A new closure is behind all others until a body that nobody can put in has the build read everything.
+        .{ .lib = .{ .a = "both(2, N)", .d = unput ++ "both(1, with(|_y| 1))" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))", .d = "both(1, with(|_y| 1))" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))", .d = unput ++ "both(1, with(|_y| 1))" } },
+        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        // A table of a closure has the size of what it captures.
+        .{ .lib = .{ .a = "both(2, N)", .c = "let k = 5; object(&|_y| k)" }, .grown = true },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; object(&|_y| k)" } },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; object(&move |_y| k)" }, .walked = closed },
+        // Also one that captures another closure.
+        .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = move |_y: i32| k; object(&move |y| g(y))" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = |_y: i32| k; object(&move |y| g(y))" }, .walked = closed },
+        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        // A pointer to a closure.
+        .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |y| y; f(3)" }, .walked = gone },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |_y| 4; f(3)" } },
+        .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
+        // A constant that the body has a pointer to, and one that it works out.
+        .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = &5; both(with(|_y| 5), *r)" }, .grown = true },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = &6; both(with(|_y| 5), *r)" }, .grown = true },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &7 }; both(with(|_y| 5), *r)" }, .walked = other },
+        .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &8 }; both(with(|_y| 5), *r)" }, .grown = true },
+        .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
+        // Two calls report the place of one macro, then each its own, and the other way round.
+        .{ .lib = .{ .a = "both(2, N)", .d = "both(here(), here())" }, .grown = true },
+        .{ .lib = .{ .a = "both(2, N)", .d = "both(here(),\nhere())" } },
+        .{ .lib = .{ .a = "both(2, N)", .d = "pair!()" }, .grown = true },
+        // Another module, and both.
+        .{ .part = "both(2, super::here())", .lib = .{ .a = "both(2, N)" } },
+        .{ .part = "\nboth(3, super::here())", .lib = .{ .a = "both(3, N)" } },
+        // A generic function, and one of an impl. A crate with features can have impls that constants use.
+        .{ .other = .{ "{f(1)}", "{both(1, f(1))}" }, .part = "both(3, super::here())", .lib = .{ .a = "both(3, N)" }, .grown = true },
+        .{ .other = .{ "{f(1)}", "{both(2, f(1))}" }, .part = "both(3, super::here())", .lib = .{ .a = "both(3, N)" } },
+        .{ .other = .{ "{f(1)}", "{f(1)}" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
+        .{ .other = .{ "both(self.0, 2)", "both(self.0, 3)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        // A static, a constant, a signature and an impl say more than their function.
+        .{ .other = .{ "STEP:i32=3", "STEP:i32=4" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .other = .{ "N:i32=7", "N:i32=8" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .other = .{ "spare(x:i32)", "spare(x:i32, _y:i32)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .other = .{ "impl Of for One {", "impl Of for i32 { fn of(&self)->i32 {1} } impl Of for One {" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        // Nobody keeps a function with a value that follows from a line, or the program with it, and an edit above that line can
+        // change a static.
+        .{ .lib = .{ .a = "both(3, N)", .b = "both(3, W)", .rest = line }, .walked = other },
+        .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, W)", .rest = line } },
+        .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, V)", .rest = line } },
+        .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, V)", .rest = line } },
+        .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, *P)", .rest = line } },
+        .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, *P)", .rest = line } },
+        // One that is in the program although nobody asks for it. The last program that is kept is an older one then.
+        .{ .lib = .{ .a = "\nboth(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = other },
+        .{ .lib = .{ .a = "both(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = other },
+        // The same definitions in another order.
+        .{ .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .other = .{ "pub static STEP:i32=3; pub static FAR:[i32;2]=[4,5];", "pub static FAR:[i32;2]=[4,5]; pub static STEP:i32=3;" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        // A pointer to a function that wants to know its caller gives the place where the function is declared.
+        .{ .lib = .{ .a = "both(3, N)", .b = "let f: fn()->i32 = late; f()", .rest = late }, .walked = other },
+        .{ .lib = .{ .a = "\nboth(4, N)", .b = "let f: fn()->i32 = late; f()", .rest = late } },
+        // A function that asks for the ends of a section is in no file.
+        .{ .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 2) })", .rest = bounds }, .walked = other },
+        .{ .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds }, .walked = "the program makes an edited function for itself" },
+        .{ .lib = .{ .a = "both(5, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds } },
+        // So many that the build writes the first file again, and then on from there.
+        .{ .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{ .other = .{ "{both(x, x)}", "{both(x, 1)}" }, .lib = .{ .a = "both(3, N)" }, .walked = "too many functions changed" },
+        .{ .other = .{ "{both(x, x)}", "{both(x, 1)}" }, .lib = .{ .a = "both(4, N)" } },
+        // More than a body.
+        .{ .lib = .{ .rest = "pub fn unused()->i32 {1}" }, .walked = other },
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::a(x), app::both(app::b(), app::both(app::c(), app::both(app::d(), app::both(app::all(), app::part()))))) }" });
+    var last: Rig.Said = .{ .text = "" };
+    for (rows, 0..) |row, n| {
+        const x = row.lib;
+        const own = if (row.other[0].len == 0) items else try std.mem.replaceOwned(u8, a, items, row.other[0], row.other[1]);
+        const lib = try std.fmt.allocPrint(a, "{s}pub fn a(x:i32)->i32 {{{s}}}\npub fn b()->i32 {{{s}}} pub fn c()->i32 {{{s}}}\npub fn d()->i32 {{{s}}} pub fn part()->i32 {{both(part::inner(), both(any(One(1)), any(Two(1))))}} {s}", .{ own, x.a, x.b, x.c, x.d, x.rest });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/part.rs", .data = try std.fmt.allocPrint(a, "use super::*; pub fn inner()->i32 {{{s}}}", .{row.part}) });
+        errdefer std.debug.print("step {d}\n", .{n});
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer std.debug.print("{?d} edited, {d} made, {d} lost, {s}\n{s}{s}\n", .{ again.edited, again.made, again.lost, again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqualStrings(row.walked orelse "followed", again.walked orelse "followed");
+        try t.expectEqual(row.grown, again.grown);
+        if (row.made) |made| try t.expectEqual(made, again.made);
+        if (again.stands) try t.expect(std.mem.eql(u8, last.code, again.code) and std.mem.eql(u8, last.data, again.data));
+        last = again;
+    }
+}
+
+test "rust.reuse a build follows the last program whatever the order of the edits" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const items =
+        \\#![feature(lang_items,intrinsics,thread_local)] #[lang="panic_location"] pub struct Location<'a> {filename:&'a str,pub line:u32,pub col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;
+        \\#[lang="unsize"] pub trait Unsize<T:?Sized> {} #[lang="coerce_unsized"] pub trait CoerceUnsized<T> {} impl<'a,T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<&'a U> for &'a T {}
+        \\pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} } pub struct Two(pub i32); impl Of for Two { fn of(&self)->i32 {both(self.0, 2)} }
+        \\pub static STEP:i32=3; pub static FAR:[i32;2]=[4,5]; pub static NEAR:&i32=&FAR[1]; pub const N:i32=7; #[thread_local] pub static TICK:i32=11; #[thread_local] pub static TOCK:&i32=&STEP;
+        \\pub struct Held(pub i32, pub &'static Held, pub fn(i32)->i32); pub static HELD:Held=Held(1,&HELD,deep); pub fn deep(x:i32)->i32 {both(x, 10)} pub fn deeper(x:i32)->i32 {both(deep(x), text("deep"))}
+        \\#[track_caller] pub fn here()->i32 {both(caller_location().line as i32, caller_location().col as i32)} macro_rules! pair { ()=>{both(here(), here())} }
+        \\pub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn both(_a:i32,b:i32)->i32 {b} pub fn any<T:Of>(x:T)->i32 {x.of()} pub fn dynamic(x:&dyn Of)->i32 {x.of()} pub fn text(_s:&str)->i32 {1} pub fn call(f:fn(i32)->i32)->i32 {f(1)} pub fn ticks()->i32 {both(TICK, *TOCK)}
+        \\// Enough that few of them change.
+        \\macro_rules! many { ($($n:ident)*)=>{$(pub fn $n(x:i32)->i32 {both(x, x)})* pub fn all()->i32 {$(both($n(1), 0);)* 1}} }
+        \\many!(m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m30 m31 m32 m33 m34 m35 m36 m37 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m58 m59 m60 m61 m62 m63 m64 m65 m66 m67 m68 m69 m70 m71);
+        \\
+    ;
+    // No definition is new in any of them, and all thread-locals are there from the start.
+    const values = [_]S{ "1", "2", "x", "STEP", "{ let [l, _] = FAR; l }", "*NEAR", "N", "TICK", "*TOCK", "HELD.0", "HELD.1.0", "deep(x)", "deeper(2)", "here()", "\nhere()", "pair!()", "m3(x)", "m70(4)", "call(m5)", "call(deep)", "call(deeper)", "any(One(x))", "any(Two(1))", "dynamic(&One(2))", "dynamic(&Two(x))", "text(\"one\")", "text(\"two\")", "text(\"deep\")", "{ let r: &'static i32 = &5; *r }", "{ let r: &'static i32 = &6; *r }", "{ let r: &'static (i32, i32) = &(4, 5); r.1 }" };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::f0(x), app::both(app::f1(x), app::both(app::f2(x), app::both(app::ticks(), app::both(app::all(), app::f3(x)))))) }" });
+    var random = std.Random.DefaultPrng.init(17);
+    const r = random.random();
+    var picked: [4][3]S = @splat(.{ "1", "x", "1" });
+    var grown: usize = 0;
+    for (0..60) |n| {
+        // Some builds have several edits, and some undo one.
+        const before = picked;
+        for (0..r.uintLessThan(usize, 4)) |_| picked[r.uintLessThan(usize, 4)][r.uintLessThan(usize, 3)] = values[r.uintLessThan(usize, values.len)];
+        var lib: std.Io.Writer.Allocating = .init(a);
+        try lib.writer.writeAll(items);
+        for (picked, 0..) |x, i| try lib.writer.print("pub fn f{d}(x:i32)->i32 {{both({s}, both({s}, {s}))}}\n", .{ i, x[0], x[1], x[2] });
+        if (r.boolean() and n != 0) picked[0] = before[0];
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.written() });
+        errdefer std.debug.print("step {d}\n{s}\n", .{ n, lib.written()[items.len..] });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer std.debug.print("{s}\n{s}{s}\n", .{ again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        if (n != 0) try t.expectEqualStrings("followed", again.walked orelse "followed");
+        grown += @intFromBool(again.grown);
+    }
+    try t.expect(grown > 20);
 }
 
 test "rust.reuse a check says the same when the names of the dependencies cannot be written" {
@@ -612,22 +979,22 @@ test "rust.reuse a check of new functions in the image of a program says the sam
     const part = "use super::*; pub fn inner()->i32 {last()}";
     const steps = [_]Step{
         .{ .lib = head ++ "1" ++ tail, .part = part, .edited = null },
-        .{ .lib = lib, .part = part, .edited = null },
+        .{ .lib = lib, .part = part, .edited = 1 },
         // At the end, at the start and between, with what a function can have.
-        .{ .lib = lib ++ " pub fn more(y:i32)->i32 {y}", .part = part, .edited = 1 },
-        .{ .lib = lib ++ "\n/// Said.\npub(crate) const fn more<'q,T:Of,const N:i32>(_y:&'q T)->i32 {N}", .part = part, .edited = 1 },
-        .{ .lib = "fn more(y:impl Of)->impl Of {let k=|z:i32| z; k(y.of())}" ++ lib, .part = part, .edited = 1 },
+        .{ .lib = lib ++ " pub fn more(y:i32)->i32 {y}", .part = part, .edited = 2 },
+        .{ .lib = lib ++ "\n/// Said.\npub(crate) const fn more<'q,T:Of,const N:i32>(_y:&'q T)->i32 {N}", .part = part, .edited = 2 },
+        .{ .lib = "fn more(y:impl Of)->impl Of {let k=|z:i32| z; k(y.of())}" ++ lib, .part = part, .edited = 2 },
         .{ .lib = head ++ "more(x)}\nfn more(y:i32)->i32 {late!()}\nfn fewer()->i32 {more(1)" ++ tail, .part = part, .edited = 3 },
         // Seen through `use super::*`, by a new function of another file.
-        .{ .lib = lib ++ "\nfn more()->i32 {part::again()}", .part = part ++ " pub fn again()->i32 {more()}", .edited = 2 },
-        .{ .lib = lib, .part = "use super::*; fn more()->i32 {last()} pub fn inner()->i32 {more()}", .edited = 2 },
+        .{ .lib = lib ++ "\nfn more()->i32 {part::again()}", .part = part ++ " pub fn again()->i32 {more()}", .edited = 3 },
+        .{ .lib = lib, .part = "use super::*; fn more()->i32 {last()} pub fn inner()->i32 {more()}", .edited = 3 },
         .{ .lib = "mod part; pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub struct One(pub i32);\nmacro_rules! late { ()=>{2} }\npub mod inside { pub fn deep()->i32 {4} fn more()->i32 {late!()} }\npub fn first(x:i32)->i32 {inside::more()" ++ tail, .part = part, .edited = 2 },
         // Faults: a type, a name, a trait that is not there, one that nobody can see, and a macro that comes later.
         .{ .lib = head ++ "true}\nfn more()->i32 {false" ++ tail, .part = "use super::*; pub fn inner()->i32 {One(1)}", .edited = 3 },
         .{ .lib = head ++ "more()}\nfn more()->Nowhere {nothing()" ++ tail, .part = part, .edited = 2 },
         .{ .lib = head ++ "more(One(1))}\nfn more<T:Of>(y:T)->i32 {y.of()" ++ tail, .part = part, .edited = 2 },
         .{ .lib = head ++ "part::more()" ++ tail, .part = part ++ " fn more()->i32 {1}", .edited = 2 },
-        .{ .lib = "fn more()->i32 {late!()} " ++ lib, .part = part, .edited = 1 },
+        .{ .lib = "fn more()->i32 {late!()} " ++ lib, .part = part, .edited = 2 },
         .{ .lib = lib ++ " fn more()->i32 {1} fn more()->i32 {2}", .part = part, .edited = null },
         // What is no function, or has more than one says of itself.
         .{ .lib = lib ++ " #[inline] fn more()->i32 {1}", .part = part, .edited = null },
@@ -646,12 +1013,12 @@ test "rust.reuse a check of new functions in the image of a program says the sam
     const rest = " } pub trait Of { fn of(&self)->i32; fn or(&self)->i32 {1} } impl<T> Of for One<T> { fn of(&self)->i32 {1} } macro_rules! late { ()=>{2} } pub struct Two; impl Two { fn two(self)->i32 {";
     try compareSteps(4, &.{
         .{ .lib = own ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
-        .{ .lib = own ++ rest ++ "One(1).get()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+        .{ .lib = own ++ rest ++ "One(1).get()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 1 },
         .{ .lib = own ++ " fn more(self)->T {self.0}" ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 2 },
         .{ .lib = own ++ " pub fn more<'q>(&'q self)->&'q T where T:Of {let k=|| &self.0; k()}" ++ rest ++ "Self::later()+*One(1).more()} fn later()->i32 {late!()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {One(One(3)).more().get()}", .edited = 4 },
-        .{ .lib = own ++ " fn more(&self)->Self {Self(self.0)}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.more().get()}", .edited = 3 },
+        .{ .lib = own ++ " fn more(&self)->Self {Self(self.0)}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.more().get()}", .edited = 2 },
         .{ .lib = own ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 1 },
-        .{ .lib = own ++ " fn more(&self)->i32 {2} fn more(&self)->i32 {2}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 3 },
+        .{ .lib = own ++ " fn more(&self)->i32 {2} fn more(&self)->i32 {2}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 2 },
         // A method of a trait has the name, and the new one hides it.
         .{ .lib = own ++ " pub fn or(&self)->i32 {2}" ++ rest ++ "One(1).or()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
     });
@@ -725,25 +1092,25 @@ test "rust.reuse a body with items of its own is edited in the image of a progra
     const same = head ++ own;
     try compareSteps(16, &.{
         .{ .lib = head, .part = part, .edited = null, .faults = false },
-        .{ .lib = same, .part = part, .edited = null, .faults = false },
+        .{ .lib = same, .part = part, .edited = 3, .faults = false },
         // Others in place of them, more, and none.
-        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2); let f=|x:i32| {static A:i32=3; x}; f(say!(1))}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {3}\npub fn after()->i32 {const N:i32=2; N}", .part = part, .edited = 2, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2); let f=|x:i32| {static A:i32=3; x}; f(say!(1))}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {3}\npub fn after()->i32 {const N:i32=2; N}", .part = part, .edited = 3, .faults = false },
         .{ .lib = head ++ "pub fn before()->i32 {use part::deep::*; 5.more()}\npub fn said()->i32 {use part::deep::seven; fn own()->i32 {use seven as eight; eight()} own()}\npub fn after()->i32 {macro_rules! two {()=>{2}} two!()}", .part = part, .edited = 3, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {{const N:i32=1; N}; {const N:i32=2; {const N:i32=3; N}; N}}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {{const N:i32=1; N}; {const N:i32=2; {const N:i32=3; N}; N}}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = false },
         // A line moves: the function says what it did, and its static does not.
-        .{ .lib = head ++ "\n" ++ own, .part = part, .edited = 1, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {\n4}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 2, .faults = true },
+        .{ .lib = head ++ "\n" ++ own, .part = part, .edited = 3, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {\n4}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
         // Faults in an item, about its type, in what it imports, and of a name that is there twice.
-        .{ .lib = head ++ "pub fn before()->i32 {static X:i32=true; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {static X:bool=true; X}\npub fn said()->i32 {say!(true)}\npub fn after()->i32 {2}", .part = part, .edited = 2, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {use part::nothing; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {5.more()}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {use part::deep::More; 1}", .part = part, .edited = 2, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {const N:i32=1; const N:i32=1; N}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {static X:i32=true; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {static X:bool=true; X}\npub fn said()->i32 {say!(true)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {use part::nothing; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {5.more()}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {use part::deep::More; 1}", .part = part, .edited = 3, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {const N:i32=1; const N:i32=1; N}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
         // A new function has them too.
-        .{ .lib = same ++ "\nfn extra()->i32 {static X:i32=1; before()}", .part = part, .edited = 1, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = same ++ "\nfn extra()->i32 {static X:i32=1; before()}", .part = part, .edited = 4, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
         .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {const N:i32=5; before(); true}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
         // Who defines a symbol counts for all that name one.
@@ -773,42 +1140,42 @@ test "rust.reuse types, traits and impls in an edited body count everywhere" {
     const base = at(of_out ++ "pick!(1)", "part::needs(Out)", "3");
     try compareSteps(24, &.{
         .{ .lib = head ++ body ++ "1}" ++ tail, .part = part, .edited = null, .faults = false },
-        .{ .lib = base, .part = part, .edited = null, .faults = false },
+        .{ .lib = base, .part = part, .edited = 2, .faults = false },
         // Those of a macro, also with others in it.
-        .{ .lib = at(of_out ++ "pick!(2)", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = false },
-        .{ .lib = at(of_out ++ "pick!(pick!(2))", "part::needs(Out)", "pick!(3)"), .part = part, .edited = 2, .faults = false },
+        .{ .lib = at(of_out ++ "pick!(2)", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = false },
+        .{ .lib = at(of_out ++ "pick!(pick!(2))", "part::needs(Out)", "pick!(3)"), .part = part, .edited = 3, .faults = false },
         // The impl is gone: a function that nobody edited is at fault. Then it is back elsewhere.
-        .{ .lib = at("pick!(1)", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
-        .{ .lib = at("pick!(1)", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 2, .faults = false },
+        .{ .lib = at("pick!(1)", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
+        .{ .lib = at("pick!(1)", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 3, .faults = false },
         // One more, of which the later is at fault, whichever is edited.
-        .{ .lib = at(of_out ++ "1", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 2, .faults = true },
-        .{ .lib = at(of_out ++ "pick!(1)", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 1, .faults = true },
-        .{ .lib = at(of_out ++ of_out ++ "1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ "1", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 3, .faults = true },
+        .{ .lib = at(of_out ++ "pick!(1)", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 3, .faults = true },
+        .{ .lib = at(of_out ++ of_out ++ "1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
         .{ .lib = at(of_out ++ of_two ++ "1", "part::needs(Two)", "3"), .part = part, .edited = 2, .faults = false },
         // For a type of the crate below and for all types, which overlaps with one outside.
         .{ .lib = at(of_out ++ "impl part::Of for i64 {fn of(&self)->i32 {1}} 1", "part::needs(1i64)", "3"), .part = part, .edited = 2, .faults = false },
-        .{ .lib = at(of_out ++ "impl<T> part::Of for T {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ "impl<T> part::Of for T {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
         // Members without a trait, of an outer type too, and twice.
         .{ .lib = at(of_out ++ "impl Out {pub fn own(&self)->i32 {1}} 1", "Out.own()", "Out.own()"), .part = part, .edited = 3, .faults = false },
         .{ .lib = at(of_out ++ "impl Out {pub fn own(&self)->i32 {1}} 1", "Out.own()", "impl Out {fn own(&self)->i32 {1}} 1"), .part = part, .edited = 3, .faults = true },
-        .{ .lib = at(of_out ++ "struct Own<T>(T); impl<T:part::Of> Own<T> {const N:i32=1; fn own(self)->i32 {self.0.of()+Self::N}} use part::Of; Own(1).own()", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = false },
+        .{ .lib = at(of_out ++ "struct Own<T>(T); impl<T:part::Of> Own<T> {const N:i32=1; fn own(self)->i32 {self.0.of()+Self::N}} use part::Of; Own(1).own()", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = false },
         // A trait whose member has the name of another's, and one that an outer type has only here.
-        .{ .lib = at(of_out ++ "trait More {type O; fn of(&self)->Self::O;} impl More for u8 {type O=i32; fn of(&self)->i32 {2}} 1u8.of()", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = false },
+        .{ .lib = at(of_out ++ "trait More {type O; fn of(&self)->Self::O;} impl More for u8 {type O=i32; fn of(&self)->i32 {2}} 1u8.of()", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = false },
         .{ .lib = at(of_out ++ "trait More {fn more(&self)->i32 {1}} impl More for u8 {} 1u8.more()", "1u8.more()", "3"), .part = part, .edited = 2, .faults = true },
         // Faults in them, about the attribute, the type, the header and what is missing.
-        .{ .lib = at(of_out ++ "#[repr(u8)] struct Own; 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
-        .{ .lib = at(of_out ++ "struct Own(Missing); 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
-        .{ .lib = at(of_out ++ "struct Own(Own); enum Of {A=1,B=1} 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
-        .{ .lib = at(of_out ++ "struct Own; impl part::Of for Own {} 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ "#[repr(u8)] struct Own; 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
+        .{ .lib = at(of_out ++ "struct Own(Missing); 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
+        .{ .lib = at(of_out ++ "struct Own(Own); enum Of {A=1,B=1} 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
+        .{ .lib = at(of_out ++ "struct Own; impl part::Of for Own {} 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
         .{ .lib = at(of_out ++ "impl part::Of for Missing {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"), .part = part, .edited = null, .faults = true },
         // The type behind another function, which nobody edited that asks for it.
         .{ .lib = comptime blk: {
             @setEvalBranchQuota(20_000);
             break :blk std.fmt.comptimePrint("{s}{s}1}}\npub fn asks()->i32 {{1}}\npub fn last()->i32 {{3}}\npub fn hides()->impl part::Of {{struct Own; impl part::Of for Own {{fn of(&self)->i32 {{1}}}} Own}}\npub fn user()->i32 {{part::All::all(&hides())}}", .{ head, body });
-        }, .part = part, .edited = 3, .faults = false },
+        }, .part = part, .edited = 2, .faults = false },
         // A method in one of them is edited by itself, and a new function has types but no impls.
         .{ .lib = at("struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1", "1", "3"), .part = part, .edited = 2, .faults = false },
-        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}", .part = part, .edited = 3, .faults = false },
+        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}", .part = part, .edited = 2, .faults = false },
         .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1}", .part = part, .edited = null, .faults = false },
     });
 }
@@ -844,7 +1211,7 @@ test "rust.reuse an edited body needs the features that it uses" {
     const old = " let box x = 1;";
     try compareSteps(4, &.{
         .{ .lib = head ++ "1}", .part = "", .edited = null, .faults = false },
-        .{ .lib = head ++ "2}", .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "2}", .part = "", .edited = 1, .faults = false },
         .{ .lib = head ++ "3} fn new() {" ++ old ++ "}", .part = "", .edited = 2, .faults = true },
         .{ .lib = head ++ old ++ "3}", .part = "", .edited = 1, .faults = true },
         .{ .lib = head ++ " super let y=1; #[cfg(any())] {" ++ old ++ "} 3}", .part = "", .edited = 1, .faults = true },
@@ -863,7 +1230,7 @@ test "rust.reuse an edit of a method that hides its type leaves the callers of i
     const head = "mod part; use part::{Op,Of}; pub struct One;\nimpl Op for One {fn op(&self)->impl Of {";
     try compareSteps(4, &.{
         .{ .lib = head ++ "1}}", .part = part, .edited = null, .faults = false },
-        .{ .lib = head ++ "2}}", .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "2}}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "let n=3; n}}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "let f=|x:i32| x; f(4)}}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "true}}", .part = part, .edited = 1, .faults = true },
@@ -958,13 +1325,12 @@ test "rust.reuse permanent: a fault is told while a file that is not plain sourc
         try tmp.dir.createDirPath(t.io, "app/src/part");
         for ([_][2]S{ .{ "app/src/main.rs", "fn main() {}" }, .{ "app/src/part.rs", "" }, .{ "app/src/said.txt", "said" } }) |x|
             try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = x[1] });
-        // The library's image, the program's, and one use of it.
         for ([_]S{ "1}", "2}", "3}" }, 0..) |body, i| {
             try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ lib, body }) });
             const said = try rig.check(a, true);
             errdefer std.debug.print("{s}\n", .{said.text});
             try t.expect(!said.faults);
-            try t.expectEqual(if (i < 2) null else @as(?usize, 1), said.edited);
+            try t.expectEqual(if (i == 0) null else @as(?usize, 1), said.edited);
         }
         if (change[1]) |text| try tmp.dir.writeFile(t.io, .{ .sub_path = change[0], .data = text }) else try tmp.dir.deleteFile(t.io, change[0]);
         for ([_]S{ "true}", "&1}" }) |body| {
@@ -1003,7 +1369,7 @@ test "rust.reuse permanent: 18 jobs wait for each other's answers in the image o
         const said = try rig.check(a, true);
         errdefer std.debug.print("check {d}: {?t}\n{s}\n", .{ i, said.refused, said.text });
         try t.expect(!said.faults);
-        try t.expectEqual(if (i < 2) null else @as(?usize, 24), said.edited);
+        try t.expectEqual(if (i == 0) null else @as(?usize, 24), said.edited);
     }
 }
 
@@ -1018,8 +1384,8 @@ test "rust.reuse an image serves until a quarter of its bodies are edited" {
     const rig: Rig = try .init(a, tmp.dir, 2);
     defer rig.pool.deinit();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
-    // The library's image, the program's, and then so many edited functions of 200. The new image has the last ones.
-    for ([_]usize{ 1, 0, 48, 60, 61, 20 }, [_]?usize{ null, null, 48, null, 1, 40 }) |edited, expected| {
+    // So many edited functions of 200. An image has those that were edited when it was written.
+    for ([_]usize{ 0, 48, 60, 61, 20 }, [_]?usize{ null, 48, null, 1, 40 }) |edited, expected| {
         var lib: std.ArrayList(u8) = .empty;
         for (0..200) |i| try lib.print(a, "pub fn f{d}()->i32 {{{d}}}\n", .{ i, @intFromBool(i < edited) });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.items });
@@ -1054,7 +1420,7 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
             try lib.print(a, "pub mod m{d};\n", .{m});
         }
         try lib.appendSlice(a, "pub fn edited()->i32 {");
-        // The library's image, the program's, and then the least of two edits of each kind.
+        // No functions, all of them, and then the least of two edits of each kind.
         for (0..6) |i| {
             const text = if (i == 0) "" else try std.fmt.allocPrint(a, "{s}{d}}}{s}", .{ lib.items, if (i < 4) i else 1, if (i < 4) "" else ([_]S{ " fn new()->i32 {1}", " fn newer()->i32 {1}" })[i - 4] });
             try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });

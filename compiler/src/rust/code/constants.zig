@@ -15,6 +15,10 @@ const eval = @import("eval.zig");
 const memory = @import("memory.zig");
 const dispatch = @import("dispatch.zig");
 const virtual = @import("virtual.zig");
+const Log = @import("requests.zig").Log;
+const Notes = @import("requests.zig").Notes;
+const Past = @import("past.zig").Past;
+pub const Noted = @import("requests.zig").Result;
 const A = std.mem.Allocator;
 const Literal = @FieldType(@FieldType(g.Constant, "value"), "bytes");
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
@@ -39,6 +43,8 @@ pub const Image = struct {
     unit: u8 = 8,
     /// It is a `static mut`, so what it alone points at can be written to as well.
     mutable: bool = false,
+    /// The last program has it, and nobody here knows what it points at.
+    elsewhere: bool = false,
     /// It is the text of a literal, or memory made global. Nothing may write to that, also where a static that can be written to points at it.
     literal: bool = false,
 
@@ -172,17 +178,25 @@ pub const Pool = struct {
     pure: IdMap(ImageId, void) = .empty,
     vtables: IdMap(u32, ImageId) = .empty,
     /// Functions that placed images point at and that need code. The instance queue empties it.
-    wanted: std.ArrayList(ty.Ty) = .empty,
+    wanted: std.ArrayList(Wanted) = .empty,
     /// Read-only images with a home, by content: two that are equal share one.
     merged: std.HashMapUnmanaged(ImageId, void, Content, 80) = .empty,
     /// Set where records are made: then these say what each address is, and which static an image is.
     traced: bool = false,
     homes: IdMap(Address, ImageId) = .empty,
     owners: IdMap(ImageId, ids.Def) = .empty,
+    /// What the program asks for, in order, and what `log` calls the pieces, by address, the statics, and the functions
+    /// whose addresses are in data.
+    log: Log = .{},
+    /// The program that this one goes on from.
+    past: ?*Past = null,
+    pieces: IdMap(Address, u32) = .empty,
+    numbered: IdMap(ImageId, u32) = .empty,
 
     /// A foreign static: its symbol in the module, and how many bytes its type has.
     pub const Foreign = struct { symbol: u32, extent: u64 };
     pub const Address = struct { offset: u32, global: u32 };
+    pub const Wanted = struct { function: ty.Ty, number: u32 };
 
     const Content = struct {
         pool: *const Pool,
@@ -243,6 +257,9 @@ pub const Pool = struct {
         pool.merged.deinit(pool.allocator);
         pool.homes.deinit(pool.allocator);
         pool.owners.deinit(pool.allocator);
+        pool.log.deinit();
+        pool.pieces.deinit(pool.allocator);
+        pool.numbered.deinit(pool.allocator);
     }
     pub fn image(pool: *const Pool, id: ImageId) Image {
         return pool.images.items[@backingInt(id)];
@@ -303,20 +320,68 @@ pub const Pool = struct {
         const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .static = true, .state = .{ .placed = home } });
         try pool.statics.put(pool.allocator, def, id);
     }
+    /// The static has its address if the last program has it.
+    pub fn found(pool: *Pool, p: *Past, def: ids.Def) !bool {
+        if (try p.thread(def)) |n| {
+            // Code needs only the number.
+            const nothing = try pool.add(.{ .bytes = &.{}, .alignment = 1, .state = .{ .missing = error.OutsideRecord } });
+            try pool.threads.put(pool.allocator, def, .{ .t = .unit, .initial = nothing, .number = n });
+            try pool.log.touch(.thread, n);
+            return true;
+        }
+        const n = try p.static(def) orelse return false;
+        const at = p.notes.homes[n];
+        if (at == Notes.none) return p.refuse("a static has no place");
+        const x = p.pieces[at];
+        // A constant that reads it has to be made with all of the program.
+        const id = try pool.add(.{ .bytes = p.bytesOf(at), .alignment = @as(u32, 1) << p.notes.pieces[at].alignment, .writable = x.writable, .static = true, .elsewhere = true, .state = .{ .placed = .{ .offset = x.at, .global = x.global } } });
+        try pool.statics.put(pool.allocator, def, id);
+        try pool.numbered.put(pool.allocator, id, n);
+        try pool.pieces.put(pool.allocator, .{ .offset = x.at, .global = @intFromBool(x.global) }, at);
+        try pool.log.touch(.static, n);
+        return true;
+    }
+    /// The piece of the last program that has the same content as `id`, whose pointers are placed.
+    fn equal(pool: *Pool, p: *Past, id: ImageId) !?u32 {
+        const it = pool.image(id);
+        const links = try pool.allocator.alloc(Past.Link, it.pointers.len);
+        defer pool.allocator.free(links);
+        for (it.pointers, links) |x, *to| {
+            const other = pool.image(x.target);
+            const word = try it.word(x.offset);
+            to.* = .{ .at = x.offset, .target = switch (other.is) {
+                .function => |key| p.names.wanted[try p.wanted(key) orelse return null].to,
+                .external => |n| .{ .external = .{ .sym = pool.foreign.items[n].symbol, .distance = std.math.cast(i32, @as(i64, @bitCast(word))) orelse return null } },
+                .data, .vtable => blk: {
+                    const home = other.state.placed;
+                    const at = std.math.cast(u32, home.offset +| word) orelse return null;
+                    break :blk if (home.global) .{ .global = at } else .{ .rodata = at };
+                },
+            } };
+        }
+        return p.data(it.bytes, it.alignment, links);
+    }
     /// Give an image, and all it points at, an address in the module.
     pub fn place(pool: *Pool, id: ImageId, write: bool) anyerror!void {
         const it = &pool.images.items[@backingInt(id)];
         const writable = write and !it.literal;
         if (it.function()) |function| {
-            if (it.state != .placed) try pool.wanted.append(pool.allocator, function);
+            if (it.state == .placed) return pool.touch(id);
+            const known = if (pool.past) |p| try p.wanted(function) else null;
+            const n = known orelse pool.log.wanted;
+            try pool.wanted.append(pool.allocator, .{ .function = function, .number = n });
             it.state = .{ .placed = .{ .offset = 0 } };
-            return;
+            if (!pool.log.on()) return;
+            if (known == null) pool.log.wanted += 1;
+            try pool.numbered.put(pool.allocator, id, n);
+            return pool.log.touch(.wanted, n);
         }
         switch (it.state) {
             .missing => |err| return err,
-            .placed => return if (writable and !it.writable and !it.static) error.GapSharedMutableImage,
+            .placed => return if (writable and !it.writable and !it.static) error.GapSharedMutableImage else pool.touch(id),
             .loose => {},
         }
+        const mark = pool.log.open();
         // The loader fills whole words.
         const alignment = it.placedAlignment();
         if (!ssa.Module.validGlobalAlignment(alignment)) return error.GapStaticAlignment;
@@ -325,13 +390,20 @@ pub const Pool = struct {
         if (!it.static) it.writable = writable;
         const shared = !it.static and !writable;
         if (shared) {
-            for (it.pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, false);
+            for (it.pointers) |p| try pool.follow(p.target, false);
             // A static that this points at can point back.
-            if (it.state == .placed) return;
-            const slot = try pool.merged.getOrPutContext(pool.allocator, id, .{ .pool = pool });
-            if (slot.found_existing) {
-                it.state = pool.image(slot.key_ptr.*).state;
-                return;
+            const slot = if (it.state != .placed) try pool.merged.getOrPutContext(pool.allocator, id, .{ .pool = pool }) else null;
+            if (slot) |x| if (x.found_existing) {
+                it.state = pool.image(x.key_ptr.*).state;
+            };
+            if (it.state != .placed) if (pool.past) |p| if (try pool.equal(p, id)) |n| {
+                const x = p.pieces[n];
+                it.state = .{ .placed = .{ .offset = x.at, .global = x.global } };
+                try pool.pieces.put(pool.allocator, .{ .offset = x.at, .global = @intFromBool(x.global) }, n);
+            };
+            if (it.state == .placed) {
+                pool.log.drop(mark);
+                return pool.touch(id);
             }
         }
         // Only a static has one.
@@ -343,9 +415,10 @@ pub const Pool = struct {
             @memcpy(list.items[room.offset..][0..it.bytes.len], it.bytes);
             it.state = .{ .placed = room };
             try pool.module.pieces.append(pool.allocator, .{ .at = room.offset, .len = @intCast(@max(1, it.bytes.len)), .alignment = alignment, .global = room.global, .kept = true, .writable = it.writable });
+            try pool.note(id);
             if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
-            for (it.pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, it.mutable);
-            return;
+            for (it.pointers) |p| try pool.follow(p.target, it.mutable);
+            return pool.close(id, mark);
         }
         const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
         if (start > std.math.maxInt(u32) or bytes.len > std.math.maxInt(u32) - start) return error.RodataTooLarge;
@@ -356,8 +429,49 @@ pub const Pool = struct {
         try pool.module.pieces.append(pool.allocator, .{ .at = home.offset, .len = @intCast(bytes.len), .alignment = alignment, .global = global, .writable = it.writable });
         if (global and !it.writable) try pool.module.fix(pool.allocator, home.offset, @intCast(bytes.len));
         if (pool.traced) try pool.homes.put(pool.allocator, .{ .offset = home.offset, .global = @intFromBool(global) }, id);
+        try pool.note(id);
         if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
-        if (!shared) for (it.pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, inner);
+        if (!shared) for (it.pointers) |p| try pool.follow(p.target, inner);
+        return pool.close(id, mark);
+    }
+    fn follow(pool: *Pool, id: ImageId, write: bool) anyerror!void {
+        return if (pool.image(id).state == .placed) pool.touch(id) else pool.place(id, write);
+    }
+
+    /// Notes that something asked for `id`, which has its place.
+    pub fn touch(pool: *Pool, id: ImageId) A.Error!void {
+        if (!pool.log.on()) return;
+        const it = pool.image(id);
+        if (it.is == .function) return pool.log.touch(.wanted, pool.numbered.get(id).?);
+        // One that the program did not place is an address in something else.
+        return pool.touchAt(it.state.placed.offset, it.state.placed.global);
+    }
+    pub fn touchAt(pool: *Pool, offset: u32, global: bool) A.Error!void {
+        if (pool.pieces.get(.{ .offset = offset, .global = @intFromBool(global) })) |n| try pool.log.touch(.piece, n);
+    }
+    /// Notes that the last piece is a table, which asked for all since `mark`.
+    pub fn noteTable(pool: *Pool, mark: usize, offset: u32) A.Error!void {
+        if (!pool.log.on()) return;
+        const n: u32 = @intCast(pool.module.pieces.items.len - 1);
+        try pool.log.piece(.{});
+        try pool.pieces.put(pool.allocator, .{ .offset = offset, .global = 0 }, n);
+        try pool.log.act(.self);
+        return pool.log.close(mark, .piece, n);
+    }
+    /// Notes that `id` got the last piece.
+    fn note(pool: *Pool, id: ImageId) A.Error!void {
+        if (!pool.log.on()) return;
+        const it = pool.image(id);
+        const n: u32 = @intCast(pool.module.pieces.items.len - 1);
+        try pool.log.piece(.{ .shared = !it.static and !it.writable, .empty = it.bytes.len == 0, .alignment = @intCast(@ctz(it.alignment)) });
+        try pool.pieces.put(pool.allocator, .{ .offset = it.state.placed.offset, .global = @intFromBool(it.state.placed.global) }, n);
+        if (it.static) if (pool.numbered.get(id)) |s| pool.log.home(s, n);
+        try pool.log.act(.self);
+    }
+    fn close(pool: *Pool, id: ImageId, mark: usize) A.Error!void {
+        if (!pool.log.on()) return;
+        const home = pool.image(id).state.placed;
+        return pool.log.close(mark, .piece, pool.pieces.get(.{ .offset = home.offset, .global = @intFromBool(home.global) }).?);
     }
     /// The static stays in the program, even if nothing names it.
     pub fn keep(pool: *Pool, def: ids.Def) !void {
@@ -365,11 +479,16 @@ pub const Pool = struct {
         if (it.state != .placed or it.is != .data) return;
         const home = it.state.placed;
         try pool.module.pieces.append(pool.allocator, .{ .at = home.offset, .len = @intCast(@max(1, it.bytes.len)), .alignment = it.placedAlignment(), .global = home.global, .kept = true, .writable = it.writable });
+        try pool.log.piece(.{});
+        try pool.log.touch(.piece, @intCast(pool.module.pieces.items.len - 1));
     }
     /// Hand the module the addresses that placed images hold. Everything has its home, and every function its id, by now.
     pub fn finish(pool: *Pool, instances: *const lower.calls.Instances) !void {
         if (pool.wanted.items.len != 0) return error.UnplacedConstant;
         try pool.placeThreads();
+        return pool.link(instances);
+    }
+    pub fn link(pool: *Pool, instances: *const lower.calls.Instances) !void {
         std.mem.sort(ImageId, pool.linked.items, pool.images.items, struct {
             fn less(images: []const Image, x: ImageId, y: ImageId) bool {
                 return images[@backingInt(x)].state.placed.offset < images[@backingInt(y)].state.placed.offset;
@@ -455,7 +574,7 @@ pub const Pool = struct {
         var out: std.ArrayList(Span) = .empty;
         for (pool.images.items, 0..) |x, i| {
             const id: ImageId = @fromBackingInt(@as(u32, @intCast(i)));
-            if (x.state != .placed or own.contains(id)) continue;
+            if (x.state != .placed or x.elsewhere or own.contains(id)) continue;
             const home = x.state.placed;
             switch (x.is) {
                 // The tables follow, also those that only code reads.
@@ -493,7 +612,7 @@ pub const Pool = struct {
         const value = try find(pool, k) orelse return;
         switch (ts.tag(k.ty)) {
             .adt, .closure, .coroutine, .coroutine_closure, .tuple, .array => try pool.place(value.image, false),
-            else => for (pool.image(value.image).pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, false),
+            else => for (pool.image(value.image).pointers) |p| try pool.follow(p.target, false),
         }
     }
     /// What the address of a static is an address of.
@@ -534,6 +653,9 @@ pub const Pool = struct {
         if (pool.traced) try pool.owners.put(pool.allocator, id, def);
         pool.waiting.appendAssumeCapacity(def);
         pool.pending += 1;
+        if (!pool.log.on()) return;
+        try pool.numbered.put(pool.allocator, id, try pool.log.static());
+        try pool.log.act(.self);
     }
     /// `value` is an image that nothing points at yet, or the fault that `begin` was followed by.
     pub fn end(pool: *Pool, def: ids.Def, value: anyerror!ImageId) !void {
@@ -560,6 +682,9 @@ pub const Pool = struct {
         it.state = .loose;
         from.* = .{ .bytes = &.{}, .alignment = 1 };
         if (pool.pending != 0) return;
+        // Whoever asked for one of them asked for its place.
+        const mark = pool.log.open();
+        defer pool.log.drop(mark);
         for (pool.waiting.items) |d| {
             const own = pool.statics.get(d).?;
             // Its fault stopped only what asked for it.
@@ -570,11 +695,13 @@ pub const Pool = struct {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
         if (!ssa.Module.validGlobalAlignment(pool.image(id).alignment)) return error.GapStaticAlignment;
         const number = std.math.cast(u32, pool.thread_images.items.len) orelse return error.TooManyConstantImages;
+        pool.log.threads = number + 1;
         try pool.thread_images.append(pool.allocator, id);
         try pool.threads.put(pool.allocator, def, .{ .t = t, .initial = id, .number = number });
         pool.images.items[@backingInt(id)].writable = writes != .none;
         // All copies start with the same addresses, so what they point at is shared, as for a static.
-        for (pool.image(id).pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, writes == .all);
+        try pool.log.act(.self);
+        for (pool.image(id).pointers) |p| try pool.follow(p.target, writes == .all);
     }
     pub fn literal(pool: *Pool, key: Literal, bytes: []const u8) !ImageId {
         if (pool.literals.contains(key)) return error.DuplicateLiteral;
@@ -742,7 +869,7 @@ pub const Loaded = struct {
         }
         try frame.charge(it.bytes.len);
         const foreign = state.pool.?.abroad(it);
-        const why: ?memory.Error = if (it.state == .missing) error.ConstantCycle else if (foreign != null) error.ForeignStaticInConstant else if (it.static and it.writable and state.stage == .constant) error.MutableStaticInConstant else null;
+        const why: ?memory.Error = if (it.state == .missing) error.ConstantCycle else if (foreign != null or it.elsewhere) error.ForeignStaticInConstant else if (it.static and it.writable and state.stage == .constant) error.MutableStaticInConstant else null;
         if (why) |err| {
             const p = try frame.mem.closed(frame.a, if (foreign) |f| f.extent else it.bytes.len, it.alignment, err);
             try state.images.put(frame.a, id, p);

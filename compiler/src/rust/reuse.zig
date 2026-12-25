@@ -13,9 +13,11 @@ const ty = @import("types/ty.zig");
 const digest = @import("types/digest.zig");
 const facts_mod = @import("facts.zig");
 const Facts = facts_mod.Facts;
+const Said = @import("said.zig").Said;
 const Reads = reads.Reads;
 const Database = @import("session.zig").Database;
 const Team = @import("../fast/team.zig").Team;
+const blocks = @import("../fast/blocks.zig");
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
 const A = std.mem.Allocator;
@@ -23,7 +25,7 @@ const List = std.ArrayList;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 5;
+const version = 6;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.
@@ -46,12 +48,11 @@ const Node = extern struct { start: u32, len: u32 };
 const Piece = extern struct { name: u128, from: Vertex, start: u32, len: u32, pad: u32 = 0 };
 
 const Head = extern struct {
-    /// Of all that follows. By Wyhash, as for images: XxHash3 of the standard library takes twenty times as long.
+    /// Of all that follows.
     sum: u64 = undefined,
     pad: u64 = 0,
     key: Key,
-    counts: [11]u32,
-    last: [1]u32 = @splat(0),
+    counts: [12]u32,
 };
 pub const Key = [32]u8;
 
@@ -68,6 +69,8 @@ const Graph = struct {
     /// By `Reuse.flat`, where the readers of each vertex start: see `Turned`. Empty where nobody stored them.
     offsets: []const u32 = &.{},
     readers: []const Vertex = &.{},
+    /// By name, the position of its definition in the program that left the file, or `Finder.gone` for the name of an answer.
+    positions: []const u32 = &.{},
     text: []const u8 = &.{},
 
     const columns = std.meta.fieldNames(Graph);
@@ -87,16 +90,16 @@ const Graph = struct {
             at += from.len;
         }
         @memcpy(out[0..@sizeOf(Head)], std.mem.asBytes(&head));
-        const sum = std.hash.Wyhash.hash(0, out[16..]);
+        const sum = blocks.sum(.{}, out[16..]);
         @memcpy(out[0..8], std.mem.asBytes(&sum));
         return out;
     }
 
     /// Null for another key, and for a file that was not written to its end.
-    fn read(from: []align(16) const u8, key: Key) ?Graph {
+    fn read(from: []align(16) const u8, key: Key, team: Team) ?Graph {
         if (from.len < @sizeOf(Head)) return null;
         const head: *const Head = @ptrCast(from.ptr);
-        if (!std.mem.eql(u8, &head.key, &key) or head.sum != std.hash.Wyhash.hash(0, from[16..])) return null;
+        if (!std.mem.eql(u8, &head.key, &key) or head.sum != blocks.sum(team, from[16..])) return null;
         var g: Graph = .{};
         var at: usize = @sizeOf(Head);
         inline for (columns, head.counts) |name, n| {
@@ -107,6 +110,25 @@ const Graph = struct {
             at += len;
         }
         return if (at == from.len) g else null;
+    }
+};
+
+/// What two runs can compare of a program's own crates.
+pub const Known = struct {
+    facts: Facts,
+    /// By name, what each bucket of the impl index holds.
+    buckets: IdMap(u128, u128),
+    /// By position: see `said.zig`.
+    said: []Said,
+
+    /// The same after `edit`. `facts` has the digests of it, and the names that are gone as well. The memory of the base is used.
+    fn after(a: A, facts: Facts, edit: *const Edit) A.Error!Known {
+        var out: Known = .{ .facts = facts, .buckets = edit.base.buckets, .said = edit.base.said };
+        // A bucket goes by the name of what it is about, which can be gone.
+        try facts.refill(a, &out.buckets, edit.sought, edit.edited);
+        facts.forget(edit.gone);
+        try @import("said.zig").renew(a, &facts, out.said, &.{ edit.edited, edit.added }, edit.around, edit.gone);
+        return out;
     }
 };
 
@@ -122,7 +144,7 @@ pub const Past = struct {
     /// The bodies that were checked.
     bodies: []const Def = &.{},
     /// Of the program that was checked, and the key of what is left. Null when nothing was compared or kept.
-    facts: ?Facts = null,
+    known: ?Known = null,
     world: Key = undefined,
     also: ?Also = null,
     /// What the check's lanes read, for answers that a build makes from theirs.
@@ -139,6 +161,8 @@ pub const Keeping = struct { reuse: *Reuse, reads: *Reads };
 pub const Base = struct {
     names: []u128,
     digests: []u128,
+    buckets: IdMap(u128, u128),
+    said: []Said,
     graph: Graph,
     places: []const u32,
     /// By `Reuse.flat`, where its readers start.
@@ -154,9 +178,10 @@ pub const Base = struct {
 
     /// Null when the check left no graph.
     pub fn of(a: A, backing: A, past: *const Past) A.Error!?Base {
-        const facts = past.facts orelse return null;
+        const known = past.known orelse return null;
+        const facts = known.facts;
         const from = past.left orelse past.bytes;
-        const g = Graph.read(from, past.world) orelse return null;
+        const g = Graph.read(from, past.world, .{}) orelse return null;
         if (g.units.len == 0) return null;
         const places = try Reuse.placesOf(a, backing, &facts, &g);
         const fact_at = try a.alloc(u32, facts.names.len * 4);
@@ -166,7 +191,7 @@ pub const Base = struct {
             fact_at[places[f.what / 4] * 4 + f.what % 4] = @intCast(i);
         }
         const turned: Reuse.Turned = try .of(a, &g);
-        return .{ .names = @constCast(facts.names), .digests = @constCast(facts.digests), .graph = g, .places = places, .offsets = turned.offsets, .readers = turned.readers, .fact_at = fact_at };
+        return .{ .names = @constCast(facts.names), .digests = @constCast(facts.digests), .buckets = known.buckets, .said = known.said, .graph = g, .places = places, .offsets = turned.offsets, .readers = turned.readers, .fact_at = fact_at };
     }
 
     /// Marks the questions that the graph has, by position times four plus `reads.Ask`.
@@ -185,6 +210,8 @@ test "rust.reuse a kept question about a definition that is gone counts for none
     const base: Base = .{
         .names = &.{},
         .digests = &.{},
+        .buckets = .empty,
+        .said = &.{},
         .graph = .{ .units = &.{ .{ .what = 0 * 4 + 2, .from = nothing }, .{ .what = 1 * 4 + 1, .from = nothing }, .{ .what = 2 * 4, .from = nothing } } },
         .places = &.{ 1, Reuse.gone, 0 },
         .offsets = &.{},
@@ -213,6 +240,28 @@ pub const Edit = struct {
 /// By `reads.Ask`, the questions that were asked, and the answers that were only compared.
 pub const Counts = struct { asked: [3]usize = @splat(0), compared: usize = 0 };
 
+/// Where a name is among the program's own definitions. Most are where they were.
+pub const Finder = struct {
+    a: A,
+    names: []const u128,
+    /// Of all. Empty until one is elsewhere.
+    at: IdMap(u128, u32) = .empty,
+
+    pub const gone = std.math.maxInt(u32);
+
+    pub fn deinit(f: *Finder) void {
+        f.at.deinit(f.a);
+    }
+    pub fn of(f: *Finder, name: u128, then: u32) A.Error!u32 {
+        if (then < f.names.len and f.names[then] == name) return then;
+        if (f.at.count() == 0) {
+            try f.at.ensureTotalCapacity(f.a, @intCast(f.names.len));
+            for (f.names, 0..) |x, i| f.at.putAssumeCapacity(x, @intCast(i));
+        }
+        return f.at.get(name) orelse gone;
+    }
+};
+
 pub const Reuse = struct {
     a: A,
     backing: A,
@@ -240,7 +289,7 @@ pub const Reuse = struct {
         const facts: Facts = try .read(a, backing, db, team);
         var r: Reuse = .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = try facts.buckets(a), .key = undefined, .holds = try .initEmpty(a, facts.names.len * 4) };
         r.key = try r.world(past.key);
-        r.old = Graph.read(past.bytes, r.key) orelse .{};
+        r.old = Graph.read(past.bytes, r.key, team) orelse .{};
         try r.piece_at.ensureTotalCapacity(a, @intCast(r.old.pieces.len));
         for (r.old.pieces, 0..) |p, i| r.piece_at.putAssumeCapacity(p.name, @intCast(i));
         return r;
@@ -276,6 +325,15 @@ pub const Reuse = struct {
     pub fn keepPiece(r: *Reuse, name: u128, from: reads.Ref, text: []const u8) A.Error!void {
         r.drop(name);
         try r.made.append(r.a, .{ .name = name, .from = from, .text = try r.a.dupe(u8, text) });
+    }
+
+    /// Of the program that is asked, for whoever compares it with an earlier one.
+    pub fn known(r: *const Reuse, team: Team) A.Error!Known {
+        return .{ .facts = r.facts, .buckets = r.buckets, .said = try @import("said.zig").each(r.a, &r.facts, team) };
+    }
+    /// The same where `r` is `after` an edit.
+    pub fn knownAfter(r: *const Reuse, edit: *const Edit) A.Error!Known {
+        return .after(r.a, r.facts, edit);
     }
 
     /// Null for a place without a definition, or none.
@@ -373,26 +431,33 @@ pub const Reuse = struct {
     }
 
     /// For other answers about the same program, which have a file of their own: `old` is what it has of them, and `red`
-    /// what of it does not hold. `known` are the facts of a check that ran before. Each of the old answers is a unit,
+    /// what of it does not hold. `before` is what a check knew that ran before. Each of the old answers is a unit,
     /// whose name is that of the answer.
-    pub fn beside(a: A, backing: A, db: *Database, known: ?Facts, key: Key, bytes: []align(16) const u8, workers: []const *Database.Worker, team: Team) !Reuse {
-        const facts = known orelse try Facts.read(a, backing, db, team);
-        var r: Reuse = .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = try facts.buckets(a), .key = undefined, .holds = .{} };
+    pub fn beside(a: A, backing: A, db: *Database, before: ?Known, key: Key, bytes: []align(16) const u8, workers: []const *Database.Worker, team: Team) !Reuse {
+        const facts = if (before) |x| x.facts else try Facts.read(a, backing, db, team);
+        const buckets = if (before) |x| x.buckets else try facts.buckets(a);
+        var r: Reuse = .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = buckets, .key = undefined, .holds = .{} };
         r.key = try r.world(key);
-        r.old = Graph.read(bytes, r.key) orelse .{};
+        r.old = Graph.read(bytes, r.key, team) orelse .{};
         try r.redden(workers, team);
         return r;
     }
     /// The same for another file of such answers.
     pub fn with(r: *const Reuse, bytes: []align(16) const u8, workers: []const *Database.Worker, team: Team) !Reuse {
         var out: Reuse = .{ .a = r.a, .backing = r.backing, .db = r.db, .facts = r.facts, .buckets = r.buckets, .key = r.key, .holds = .{} };
-        out.old = Graph.read(bytes, r.key) orelse .{};
+        out.old = Graph.read(bytes, r.key, team) orelse .{};
         try out.redden(workers, team);
         return out;
     }
+    pub fn nameBeside(r: *const Reuse, i: usize) u128 {
+        return r.old.names[r.old.units[i].what / 4];
+    }
+    pub fn holdsBeside(r: *const Reuse, i: usize) bool {
+        return !r.red.isSet(flat(&r.old, .{ .kind = .unit, .index = @intCast(i) }));
+    }
     /// The name of old answer `i`, or null where it does not hold.
     pub fn heldBeside(r: *const Reuse, i: usize) ?u128 {
-        return if (r.red.isSet(flat(&r.old, .{ .kind = .unit, .index = @intCast(i) }))) null else r.old.names[r.old.units[i].what / 4];
+        return if (r.holdsBeside(i)) r.nameBeside(i) else null;
     }
 
     pub fn stands(r: *const Reuse, d: Def, question: reads.Ask) bool {
@@ -435,26 +500,40 @@ pub const Reuse = struct {
         const a = arena.allocator();
         r.places = try placesOf(r.a, r.backing, &r.facts, g);
         r.red = try .initEmpty(r.a, total(g));
+        const first: First = .{ .r = r, .count = g.facts.len + g.buckets.len };
+        team.few(std.math.divCeil(usize, first.count, First.block) catch unreachable, &first, First.some);
         var queue: List(u32) = .empty;
-        for (g.facts, 0..) |f, i| if (i == 0 or r.factOf(f.what) != f.digest) {
-            r.red.set(i);
-            try queue.append(a, @intCast(i));
-        };
-        for (g.buckets, g.facts.len..) |b, i| if ((r.buckets.get(b.name) orelse 0) != b.digest) {
-            r.red.set(i);
-            try queue.append(a, @intCast(i));
-        };
+        var it = r.red.iterator(.{});
+        while (it.next()) |i| try queue.append(a, @intCast(i));
         _ = try r.spread(a, &queue, if (g.offsets.len != 0) .{ .offsets = g.offsets, .readers = g.readers } else try .of(a, g), workers, team);
     }
-    const gone = std.math.maxInt(u32);
+    const gone = Finder.gone;
+
+    /// Compares the facts and the buckets, which come first of all.
+    const First = struct {
+        r: *Reuse,
+        count: usize,
+
+        /// Each thread writes to words of its own.
+        const block = 256 * @bitSizeOf(usize);
+
+        fn some(f: *const First, _: usize, i: usize) void {
+            for (i * block..@min(f.count, (i + 1) * block)) |at| if (f.differs(at)) f.r.red.set(at);
+        }
+        fn differs(f: *const First, at: usize) bool {
+            const g = &f.r.old;
+            if (at < g.facts.len) return at == 0 or f.r.factOf(g.facts[at].what) != g.facts[at].digest;
+            const b = g.buckets[at - g.facts.len];
+            return (f.r.buckets.get(b.name) orelse 0) != b.digest;
+        }
+    };
 
     fn placesOf(a: A, backing: A, facts: *const Facts, g: *const Graph) A.Error![]const u32 {
-        var at: IdMap(u128, u32) = .empty;
-        defer at.deinit(backing);
-        try at.ensureTotalCapacity(backing, @intCast(facts.names.len));
-        for (facts.names, 0..) |name, i| at.putAssumeCapacity(name, @intCast(i));
+        std.debug.assert(g.positions.len == g.names.len);
+        var find: Finder = .{ .a = backing, .names = facts.names };
+        defer find.deinit();
         const places = try a.alloc(u32, g.names.len);
-        for (places, g.names) |*to, name| to.* = at.get(name) orelse gone;
+        for (places, g.names, g.positions) |*to, name, then| to.* = if (then == gone) gone else try find.of(name, then);
         return places;
     }
 
@@ -611,9 +690,10 @@ pub const Reuse = struct {
             };
             try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
             try k.names.append(k.a, x.name);
+            try k.positions.append(k.a, gone);
         };
         try k.drain();
-        const g: Graph = .{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items };
+        const g = k.graph();
         var by: Turned = try .of(k.a, &g);
         var bad: std.DynamicBitSetUnmanaged = try .initEmpty(k.a, by.offsets.len);
         var queue: List(u32) = .empty;
@@ -636,7 +716,7 @@ pub const Reuse = struct {
         };
         if (n != i) {
             k.units.shrinkRetainingCapacity(n);
-            by = try .of(k.a, &.{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items });
+            by = try .of(k.a, &k.graph());
         }
         return try r.written(a, &k, by, workers, team);
     }
@@ -648,7 +728,9 @@ pub const Reuse = struct {
         var digesting: Digesting = .{ .r = r, .k = k, .walks = walks };
         team.each(k.fresh.items.len, &digesting, Digesting.one);
         if (digesting.failed.load(.monotonic)) return error.OutOfMemory;
-        const out: Graph = .{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .pieces = k.pieces.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items, .offsets = by.offsets, .readers = by.readers, .text = k.text.items };
+        var out = k.graph();
+        out.offsets = by.offsets;
+        out.readers = by.readers;
         r.old = .{};
         return try out.bytes(a, r.key);
     }
@@ -723,6 +805,7 @@ const Keep = struct {
     r: *const Reuse,
     lanes: []const *const Reads,
     names: List(u128) = .empty,
+    positions: List(u32) = .empty,
     facts: List(Fact) = .empty,
     buckets: List(Bucket) = .empty,
     steps: List(Step) = .empty,
@@ -793,6 +876,7 @@ const Keep = struct {
         // Most edits leave a graph of about the old size.
         const old = &r.old;
         try k.names.ensureTotalCapacity(a, old.names.len + old.names.len / 8);
+        try k.positions.ensureTotalCapacity(a, old.names.len + old.names.len / 8);
         try k.facts.ensureTotalCapacity(a, old.facts.len + old.facts.len / 8);
         try k.buckets.ensureTotalCapacity(a, old.buckets.len + old.buckets.len / 8);
         try k.steps.ensureTotalCapacity(a, old.steps.len + old.steps.len / 8);
@@ -803,11 +887,20 @@ const Keep = struct {
         try k.facts.append(a, .{ .digest = 0, .what = none });
         return k;
     }
+    /// Without who reads what.
+    fn graph(k: *const Keep) Graph {
+        var out: Graph = .{};
+        inline for (comptime std.meta.fieldNames(Graph)) |column| if (@hasField(Keep, column)) {
+            @field(out, column) = @field(k, column).items;
+        };
+        return out;
+    }
     fn name(k: *Keep, position: usize) A.Error!u32 {
         const at = &k.name_at[position];
         if (at.* == none) {
             at.* = @intCast(k.names.items.len);
             try k.names.append(k.a, k.r.facts.names[position]);
+            try k.positions.append(k.a, @intCast(position));
         }
         return at.*;
     }

@@ -266,14 +266,20 @@ pub const Globals = struct {
     pub fn demand(self: *Globals, queue: anytype, name: []const u8, depth: u32) anyerror!?ssa.FnId {
         self.read(queue.q);
         const home = self.names.get(name) orelse return null;
-        if (self.made.get(home)) |id| return id;
+        const log = &queue.pool.log;
+        if (self.made.get(home)) |id| {
+            try log.touch(.function, id);
+            return id;
+        }
+        const mark = log.open();
         const b = &self.blocks.items[home.block].block;
         const part = b.o.parts.items[home.part];
         const sig: ty.FnShape = .{ .term = try queue.ts.list(&.{.of(.ty, .unit)}) };
         const m = try queue.a.create(ssa.Machine);
         m.* = .{ .code = b.o.bytes.items[part.start..part.end], .alignment = part.alignment, .refs = &.{}, .frame = 0 };
-        const key = try register(queue, m, sig, depth);
+        const key = try register(queue, m, sig, depth, .{ .part = .{ .of = self.blocks.items[home.block].def, .n = home.part } });
         const id = queue.ids.get(key).?.id;
+        try log.act(.self);
         // Its functions can name each other.
         try self.made.put(queue.a, home, id);
         var list: std.ArrayList(asmr.Ref) = .empty;
@@ -281,6 +287,7 @@ pub const Globals = struct {
             try list.append(queue.a, .{ .at = ref.at - part.start, .symbol = ref.symbol, .kind = ref.kind });
         };
         m.refs = try b.refs(queue, list.items, depth + 1);
+        try log.close(mark, .function, id);
         return id;
     }
 };
@@ -348,6 +355,7 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u3
     if (machine.refs.len == 0) {
         name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.touches), dense.one(&machine.text), &.{@intFromBool(machine.one != null)}, machine.code });
         if (queue.assembled.get(name.?)) |known| {
+            try queue.pool.log.touch(.function, queue.ids.get(known).?.id);
             if (queue.asks) |asks| try asks.add(.{ .machine = known });
             return known;
         }
@@ -355,24 +363,25 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u3
     const m = try queue.a.create(ssa.Machine);
     m.* = machine;
     m.code = try queue.a.dupe(u8, machine.code);
-    const key = try register(queue, m, sig, depth);
+    const key = try register(queue, m, sig, depth, if (name == null) .nameless else .{ .text = .{ .machine = m, .signature = sig.term } });
+    try queue.pool.log.touch(.function, queue.ids.get(key).?.id);
     if (name) |s| try queue.assembled.put(queue.a, s, key);
     if (queue.asks) |asks| try asks.add(.{ .machine = key });
     return key;
 }
 
-pub fn register(queue: anytype, m: *const ssa.Machine, sig: ty.FnShape, depth: u32) !T {
-    return registerMade(queue, .{ .machine = m }, sig, depth);
+pub fn register(queue: anytype, m: *const ssa.Machine, sig: ty.FnShape, depth: u32, is: @import("../code/past.zig").Is) !T {
+    return registerMade(queue, .{ .machine = m }, sig, depth, is);
 }
 
 /// A new job for code that no item stands for.
-pub fn registerMade(queue: anytype, made: @import("mod.zig").Job.Made, sig: ty.FnShape, depth: u32) !T {
-    const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
+pub fn registerMade(queue: anytype, made: @import("mod.zig").Job.Made, sig: ty.FnShape, depth: u32, is: @import("../code/past.zig").Is) !T {
+    const n = try queue.next(is);
     // Item 0 is the bounds check. The number of a job is unique too.
     const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.append(.{ .key = key, .depth = depth + 1, .made = try queue.ownOf(made) });
+    try queue.append(n, .{ .key = key, .depth = depth + 1, .made = try queue.ownOf(made) });
     return key;
 }
 

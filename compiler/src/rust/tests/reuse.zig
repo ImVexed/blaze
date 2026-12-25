@@ -898,7 +898,7 @@ test "rust.reuse method lookup reads loaded crates and inherited stability" {
         const again = try twoCrates(a, case[2], case[3], &next);
         try t.expect(again.faults.len != 0);
         for (next.bodies) |d| {
-            const c = next.facts.?.db.crates.unkept[d.crate];
+            const c = next.known.?.facts.db.crates.unkept[d.crate];
             if (d.crate == 1 and std.mem.eql(u8, c.text(c.column(d, .name)), "g")) break;
         } else return error.TestExpectedEqual;
     }
