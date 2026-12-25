@@ -418,12 +418,24 @@ fn sum(bytes: []const u8) u64 {
 
 /// Adding up the whole file takes longer than a small build. So the file `NAME.seal` holds the sum of the image that
 /// was found right, with the size, the inode and the times of its file. No program can change a file and keep its `ctime`.
+/// Nobody waits until the disk has the image, so after a power cut the file can lack bytes, and the seal holds only
+/// until the machine starts again.
 const Seal = extern struct {
     sum: u64,
     size: u64,
     inode: u64,
     mtime: i64,
     ctime: i64,
+    start: u64,
+
+    /// A name for the time from one start of the machine to the next, or zero where the system has none: an image
+    /// reaches the disk there before its name does.
+    fn now(io: Io) u64 {
+        if (builtin.os.tag != .linux) return 0;
+        var buf: [64]u8 = undefined;
+        const id = Io.Dir.cwd().readFile(io, "/proc/sys/kernel/random/boot_id", &buf) catch return 0;
+        return if (id.len == 0) 0 else @max(1, std.hash.Wyhash.hash(0, id));
+    }
 
     fn of(io: Io, file: Io.File, right: u64) !Seal {
         const stat = try file.stat(io);
@@ -433,6 +445,7 @@ const Seal = extern struct {
             .inode = @intCast(stat.inode),
             .mtime = @truncate(stat.mtime.nanoseconds),
             .ctime = @truncate(stat.ctime.nanoseconds),
+            .start = now(io),
         };
     }
 };
@@ -647,8 +660,7 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
                 strange.* = w.strange;
                 return err;
             };
-            // A power cut cannot leave the name without the bytes, so the seal below stays true.
-            try w.file.publish();
+            try w.file.publish(if (Seal.now(io) == 0) .file else .none);
             const file = try dir.openFile(io, name, .{});
             defer file.close(io);
             // Another build may have replaced it since. That image is checked by whoever opens it.
@@ -753,6 +765,23 @@ test "store.heap_image a mapped copy equals the original and can grow" {
         }
         (try It.open(t.io, tmp.dir, "i", key, a)).?.close();
         try t.expectEqual(@sizeOf(Seal), (try tmp.dir.statFile(t.io, "i.seal", .{})).size);
+    }
+    // A seal from before the machine started again says nothing.
+    {
+        const whole = try tmp.dir.readFileAlloc(t.io, "i", a, .unlimited);
+        const right: *const Header = @ptrCast(@alignCast(whole.ptr));
+        whole[page] ^= 1;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "i", .data = whole });
+        var file = try tmp.dir.openFile(t.io, "i", .{});
+        defer file.close(t.io);
+        var it: Seal = try .of(t.io, file, right.sum);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "i.seal", .data = dense.one(&it) });
+        (try It.open(t.io, tmp.dir, "i", key, a)).?.close();
+        it.start ^= 1;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "i.seal", .data = dense.one(&it) });
+        try t.expectError(error.TornImage, It.open(t.io, tmp.dir, "i", key, a));
+        whole[page] ^= 1;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "i", .data = whole });
     }
     // What a disk or another program can do to it.
     const whole = try tmp.dir.readFileAlloc(t.io, "i", a, .unlimited);

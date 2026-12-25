@@ -13,8 +13,10 @@ const digest = @import("types/digest.zig");
 const reads = @import("types/reads.zig");
 const reuse = @import("reuse.zig");
 const Rows = @import("rows.zig").Rows;
+const codes = @import("codes.zig");
 const said_mod = @import("said.zig");
 const record = @import("mono/record.zig");
+const mono = @import("mono/mod.zig");
 const defs = @import("names/defs.zig");
 const Facts = @import("facts.zig").Facts;
 const DB = @import("items/mod.zig").CrateDatabase;
@@ -24,12 +26,14 @@ const Timer = @import("../accel/platform.zig").Timer;
 const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
 const Record = record.Record;
+const Beside = reuse.Reuse.Beside;
 const Need = record.Need;
 const T = ty.Term;
 const A = std.mem.Allocator;
 const S = []const u8;
 const heap = std.heap;
 const mem = std.mem;
+const ArrayList = std.ArrayList;
 
 /// `Need`, where a place in the program's own crates is a node of its item, by `Facts.nodes`.
 pub const Wanted = union(enum) {
@@ -47,7 +51,7 @@ pub const Wanted = union(enum) {
     site: struct { site: @import("code/constants.zig").Site, called: bool },
     own_site: struct { item: Def, node: u32, called: bool },
 };
-/// The front of the row is the function, by `columns`. At its sites it has the numbers of the program that left the
+/// The code is elsewhere in the file: see `codes.zig`. At its sites it has the numbers of the program that left the
 /// file.
 pub const Written = struct {
     /// It is a value of its own, since it can be there still where the others name what is gone.
@@ -83,7 +87,7 @@ pub const Kept = struct {
     at_once: usize = @import("rows.zig").at_once,
     /// Of the first file.
     reuse: reuse.Reuse,
-    /// Of the second. Null where there is none, or where it has so much that the first is to be written again.
+    /// Of the second. Null where there is none.
     since: ?reuse.Reuse = null,
     /// What the lanes of the check read, then `sides`, then `main`.
     checked: []const *const reads.Reads,
@@ -92,6 +96,7 @@ pub const Kept = struct {
     main: reads.Reads,
     lanes: ?[]const *const reads.Reads = null,
     files: [2]?*portable.Record = @splat(null),
+    codes: [2]codes.Codes = @splat(.{}),
     /// By name, old answers that hold: all of them once the program is walked, and before that those that somebody put
     /// here.
     rows: IdMap(u128, From.Held) = .empty,
@@ -101,8 +106,9 @@ pub const Kept = struct {
     said: ?[]said_mod.Said = null,
     /// By file, how many instances it has.
     counts: [2]usize = @splat(0),
-    /// What the first file is.
+    /// What the first file is, and its `Head.rows`.
     id: reuse.Key = @splat(0),
+    rows_id: reuse.Key = @splat(0),
     /// By file, which `Parts` it has.
     parts_of: [2]u16 = @splat(Parts.nothing),
     /// By file, its `id` and `numbers`.
@@ -121,7 +127,17 @@ pub const Kept = struct {
     numbers: reuse.Key = @splat(0),
     root: reuse.Key = @splat(0),
     /// Those that this build used.
-    used: std.ArrayList(Used) = .empty,
+    used: ArrayList(Used) = .empty,
+    /// How many of them it made, and how many are not in the first file.
+    made: usize = 0,
+    apart: usize = 0,
+    /// Set by whoever has a file for `save` before the program is made.
+    early: ?codes.Early = null,
+    /// How many of `used` the walk has put into that file, and how long their code is there.
+    settled: usize = 0,
+    wrote: u64 = 0,
+    /// Instances that this build made since then and that are not in `used`, because no file can name them.
+    nameless: ArrayList(*const Record) = .empty,
     summaries: record.Summaries = .empty,
     /// Instances that could not be kept when the last file was written, and the sum of their names.
     lost: u32 = 0,
@@ -159,13 +175,20 @@ pub const Kept = struct {
         from: From,
         numbers: []const u32,
         function: u32,
+        /// Where its code is in the new file, if the walk put it there.
+        place: ?codes.Extent = null,
+        /// Its row of the first file says all this too, so it stays the same row of a new one.
+        stays: bool = false,
     };
     pub const Files = [2][]align(16) u8;
     /// `used`: the bytes of a set of those rows of the first file that the program has, in the second.
     const Head = extern struct {
-        magic: u64 = 0x36736e69_6f625a42,
+        magic: u64 = 0x37736e69_6f625a42,
+        code: u64 = 0,
         graph: u64,
         used: u64 = 0,
+        /// Rows with code.
+        places: u64 = 0,
         lost: u32,
         program: u16 = 0,
         /// `Parts`. Their unit is the last one.
@@ -178,6 +201,8 @@ pub const Kept = struct {
         beside: reuse.Key = @splat(0),
         /// Whose numbers the functions have: `last.Program.id`, or zeros.
         numbers: reuse.Key = @splat(0),
+        /// Two first files with the same one have the same code in each row that is in both.
+        rows: reuse.Key = @splat(0),
     };
     /// What a file says of the parts that the program made for itself.
     const Parts = struct {
@@ -190,8 +215,10 @@ pub const Kept = struct {
     /// The parts of one file.
     pub const Part = struct {
         head: Head,
+        code: []align(16) const u8 = &.{},
         graph: []align(16) const u8 = &.{},
         used: S = &.{},
+        places: []const codes.Extent = &.{},
         rows: []align(8) const u8 = &.{},
 
         /// How many instances it has. The unit of the program and that of its own parts follow them.
@@ -210,18 +237,38 @@ pub const Kept = struct {
             const none: Part = .{ .head = .{ .graph = 0, .lost = 0 } };
             if (bytes.len < start) return none;
             const head = mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
-            const rest = bytes[start..];
-            if (head.magic != none.head.magic or head.graph > rest.len or head.used > rest.len) return none;
-            const to = mem.alignForward(usize, @intCast(head.graph), 16);
-            if (to > rest.len or mem.alignForward(usize, @intCast(head.used), 16) > rest.len - to) return none;
+            if (head.magic != none.head.magic) return none;
+            var it: Cut = .{ .rest = bytes[start..] };
+            const code = it.next(head.code) orelse return none;
+            const graph = it.next(head.graph) orelse return none;
+            const used = it.next(head.used) orelse return none;
+            const places = it.next(head.places *| @sizeOf(codes.Extent)) orelse return none;
             return .{
                 .head = head,
-                .graph = rest[0..@intCast(head.graph)],
-                .used = rest[to..][0..@intCast(head.used)],
-                .rows = @alignCast(rest[to + mem.alignForward(usize, @intCast(head.used), 16) ..]),
+                .code = code,
+                .graph = graph,
+                .used = used,
+                .places = @ptrCast(places),
+                .rows = it.rest,
             };
         }
+
+        /// Each piece of a file starts at a multiple of 16.
+        const Cut = struct {
+            rest: []align(16) const u8,
+
+            fn next(c: *Cut, len: u64) ?[]align(16) const u8 {
+                if (len > c.rest.len) return null;
+                const out = c.rest[0..@intCast(len)];
+                c.rest = @alignCast(c.rest[@min(c.rest.len, after(len))..]);
+                return out;
+            }
+        };
     };
+
+    fn after(len: u64) usize {
+        return @intCast(mem.alignForward(u64, len, 16));
+    }
 
     /// What one thread needs. Its worker asks what `reuse.zig` compares, and its reads are those of the thread's lane
     /// too.
@@ -258,10 +305,12 @@ pub const Kept = struct {
         }
     };
 
-    /// `bytes` become the memory of the functions that the program takes. `a` can be used by many threads. `past` is
+    /// `bytes` become the memory of the functions that the program takes. What the database learns is in `keep`, and
+    /// what only this, the next program and `reuse.Past` need is in `a`. Many threads can use both. `past` is
     /// what a check of the same database left, and `key` names all that decides about an instance and is not in the
     /// program's own crates, but for the passes that are left out.
     pub fn open(
+        keep: A,
         a: A,
         backing: A,
         db: *DB,
@@ -277,7 +326,7 @@ pub const Kept = struct {
         k.main = fresh(a, db);
         // A check that found every verdict in its file asked nothing, not even for the index.
         if (!db.indexed) {
-            var q = db.worker(a, 0);
+            var q = db.worker(keep, 0);
             q.reads = &k.main;
             try q.buildIndex();
         }
@@ -286,7 +335,7 @@ pub const Kept = struct {
         for (sides, workers, 0..) |*s, *w, i| {
             s.* = .{
                 .reads = fresh(a, db),
-                .worker = db.worker(a, @intCast(i)),
+                .worker = db.worker(keep, @intCast(i)),
                 .walk = undefined,
                 .nodes = .{ .arena = .init(backing) },
             };
@@ -320,17 +369,16 @@ pub const Kept = struct {
         }
         k.counts[0] = first.count(&k.reuse);
         k.id = first.head.id;
+        k.rows_id = first.head.rows;
         timer.lap("kept what holds");
         try k.read(0, first, &k.reuse);
         timer.lap("kept rows");
         if (k.files[0] != null and second.graph.len != 0) {
             const r = try k.reuse.with(second.graph, workers, team);
             k.counts[1] = second.count(&r);
-            if (k.counts[1] <= k.counts[0] / 8 + few) {
-                k.since = r;
-                try k.read(1, second, &k.since.?);
-                if (k.files[1] == null) k.since = null;
-            }
+            k.since = r;
+            try k.read(1, second, &k.since.?);
+            if (k.files[1] == null) k.since = null;
         }
         timer.lap("kept since");
         k.heads = .{ .{ first.head.id, first.head.numbers }, .{ second.head.id, second.head.numbers } };
@@ -344,7 +392,7 @@ pub const Kept = struct {
     }
 
     const start = mem.alignForward(usize, @sizeOf(Head), 16);
-    /// So many instances cost less to make again than to look at both files' sizes.
+    /// So many instances cost less to write again in each build than the first file does.
     const few = 64;
 
     /// The name of the program that left the files, if this one is the same.
@@ -409,6 +457,7 @@ pub const Kept = struct {
             .walk = walk,
             .begin = begin,
             .use = use,
+            .settle = settle,
             .follow = follow,
             .parts = &k.parts,
             .summaries = &k.summaries,
@@ -458,6 +507,8 @@ pub const Kept = struct {
             d.* = if (at == reuse.Finder.gone) .none else k.db.definitions[k.reuse.facts.below + at];
         }
         file.own = own;
+        // The program writes into the bytes that `open` got.
+        k.codes[n] = .{ .bytes = @constCast(part.code), .list = part.places };
         for (0..k.counts[n]) |i| k.held += @intFromBool(r.holdsBeside(i));
         k.files[n] = file;
     }
@@ -485,7 +536,7 @@ pub const Kept = struct {
 
     fn follow(
         of: *anyopaque,
-        queue: *@import("mono/mod.zig").Queue,
+        queue: *mono.Queue,
         workers: ?*@import("../fast/work_pool.zig").WorkPool,
     ) anyerror!bool {
         const k: *Kept = @ptrCast(@alignCast(of));
@@ -542,9 +593,7 @@ pub const Kept = struct {
             ),
             inline .bounds, .personality, .@"resume" => |_, tag| @unionInit(Need, @tagName(tag), {}),
         };
-        if (!mem.isAligned(@intFromPtr(row.front.ptr), columns.alignment)) return null;
-        // It is in the bytes that `open` got, and nobody else takes this row.
-        var f = columns.over(@alignCast(@constCast(row.front))) orelse return null;
+        var f = k.function(at) orelse return null;
         f.name = x.name;
         const out = try k.a.create(Record);
         out.* = .{
@@ -569,8 +618,51 @@ pub const Kept = struct {
 
     /// The function in a row of a file, without its name.
     pub fn function(k: *const Kept, at: From.Held) ?ssa.Function {
-        const row = (k.files[at.file] orelse return null).find(at.row, .instance) orelse return null;
-        return columns.over(@alignCast(@constCast(row.front)));
+        return k.codes[at.file].function(at.row);
+    }
+
+    /// Whether this build made the code of `x`, and in a form that a file can have.
+    pub fn owns(k: *const Kept, x: *const Used) bool {
+        return x.from == .made and
+            x.from.made.lane >= k.checked.len and
+            x.record.result.code.?.function.machine == null;
+    }
+
+    /// The queue is between two waves, and what it took has its numbers. Whether the memory can go in which this build
+    /// made code: it is in the file then, or in `stays` where no file has it. `last_wave`: there is no other.
+    fn settle(of: *anyopaque, stays: A, scratch: A, last_wave: bool) anyerror!bool {
+        const k: *Kept = @ptrCast(@alignCast(of));
+        const list = k.used.items[k.settled..];
+        if (k.settled == 0) {
+            if (k.early == null or k.made < k.at_once or !k.many()) return false;
+        } else if (list.len < k.at_once and !last_wave) return false;
+        if (k.early) |*early| {
+            const end = try codes.Wave.write(k, scratch, list, early, start, k.wrote);
+            if (end) |n| k.wrote = n else k.early = null;
+        }
+        for (list) |*x| {
+            if (x.from != .made or x.from.made.lane < k.checked.len or k.early != null and k.owns(x)) continue;
+            try k.nameless.append(k.a, x.record);
+        }
+        for (k.nameless.items) |r| try mono.retain(stays, &@constCast(r).result.code.?.function);
+        k.nameless.clearRetainingCapacity();
+        k.settled = k.used.items.len;
+        return true;
+    }
+
+    /// Whether the first file is written: this build made many instances, or the second one would have many.
+    pub fn many(k: *const Kept) bool {
+        return k.files[0] == null or
+            k.made > k.lost + k.held / 8 or
+            k.apart > k.lost + k.counts[0] / 8 + few;
+    }
+
+    /// The program is made in another way after all.
+    pub fn restart(k: *Kept) void {
+        k.used.clearRetainingCapacity();
+        k.nameless.clearRetainingCapacity();
+        k.summaries.clearRetainingCapacity();
+        k.made, k.apart = .{ 0, 0 };
     }
 
     /// Of all that instance `key` asks the program for and says to its callers, which is the record but for the body
@@ -727,7 +819,10 @@ pub const Kept = struct {
         // `take` found a kept one by its name.
         const name = switch (from) {
             .held => |at| k.graphOf(at.file).nameBeside(at.row),
-            .made => try k.sides[0].name(key) orelse return,
+            .made => |m| try k.sides[0].name(key) orelse {
+                if (m.lane >= k.checked.len) try k.nameless.append(k.a, r);
+                return;
+            },
         };
         try k.used.append(k.a, .{
             .name = name,
@@ -737,6 +832,8 @@ pub const Kept = struct {
             .numbers = numbers,
             .function = function_,
         });
+        k.made += @intFromBool(from == .made);
+        k.apart += @intFromBool(from == .made or from.held.file != 0);
     }
 
     // Facts deliberately ignore numbering and places. A linked program cannot:
@@ -824,7 +921,8 @@ pub const Kept = struct {
                 names +%= x.name;
             }
         }
-        const n: u1 = @intFromBool(k.files[0] != null and made <= k.lost + k.held / 8);
+        std.debug.assert(made == k.made);
+        const n: u1 = @intFromBool(!k.many());
         if (n == 0 or made != k.lost or names != k.losing) return n;
         if (k.program != null and k.proof == null) return n;
         // Those that no file can have are made again by each build, and can ask for other parts.
@@ -833,26 +931,44 @@ pub const Kept = struct {
     }
 
     /// What file `n` is to say of the program's own parts.
-    fn ofParts(k: *const Kept, n: u1) struct { u16, @FieldType(reuse.Reuse.Beside, "from") } {
+    fn ofParts(k: *const Kept, a: A, n: u1) !struct { u16, @FieldType(Beside, "from") } {
         const none: reads.Ref = .none;
-        const made: @FieldType(reuse.Reuse.Beside, "from") = .{ .made = .{
-            .lane = k.lanes.?.len - 1,
-            .ref = k.parts orelse none,
-        } };
-        if (k.followed == null) return .{ if (k.parts == null) Parts.nothing else Parts.all, made };
+        const made: Beside.Made = .{ .lane = k.lanes.?.len - 1, .ref = k.parts orelse none };
+        if (k.followed == null) return .{ if (k.parts == null) Parts.nothing else Parts.all, .{ .made = made } };
+        if (!k.parts_hold) return .{ Parts.nothing, .{ .made = made } };
         // This build made few of them, or none.
-        if (n == 0 or !k.parts_hold) return .{ Parts.nothing, made };
-        const since = if (k.since) |*s| s else return .{ Parts.more, made };
-        const unit: u32 = @intCast(since.old.units.len - 1);
-        return .{ k.parts_of[1], if (k.parts == null)
-            .{ .held = .{ .of = 0, .unit = unit } }
-        else
-            .{ .both = .{ .lane = made.made.lane, .ref = made.made.ref, .unit = unit } } };
+        var held: ArrayList(Beside.Old) = .empty;
+        if (k.since) |*s| try held.append(a, .{ .of = n ^ 1, .unit = @intCast(s.old.units.len - 1) });
+        const all = k.since != null and k.parts_of[1] == Parts.all;
+        if (n == 0 and !all) try held.append(a, .{ .of = 0, .unit = @intCast(k.reuse.old.units.len - 1) });
+        return .{
+            if (n == 0 or all) Parts.all else Parts.more,
+            .{ .both = .{ .made = made, .held = held.items } },
+        };
     }
 
     /// The `id` of `file`. If it is the first, the second has nothing that it lacks, and `rows` says by `used` where
-    /// each instance is in it, or `no_row`.
-    pub const Left = struct { file: u1, id: reuse.Key, rows: ?[]const u32 };
+    /// each instance is in it, or `no_row`, and `about` is its `Head.rows`.
+    pub const Left = struct { file: u1, id: reuse.Key, rows: ?[]const u32, about: reuse.Key };
+
+    /// By `list`, its unit in the new file, and how many units that takes. Those that stay leave the ones empty that
+    /// nobody uses, unless these are the most.
+    fn unitsOf(k: *const Kept, a: A, list: []const *const Used) !struct { []const u32, usize } {
+        const out = try a.alloc(u32, list.len);
+        var stay: usize = 0;
+        for (list) |x| stay += @intFromBool(x.stays);
+        const first = if (stay < k.counts[0] / 2) 0 else k.counts[0];
+        var next = first;
+        for (list, out) |x, *to| {
+            if (x.stays and first != 0) {
+                to.* = x.from.held.row;
+            } else {
+                to.* = @intCast(next);
+                next += 1;
+            }
+        }
+        return .{ out, next };
+    }
 
     /// What this build took and made.
     pub fn tell(k: *const Kept) void {
@@ -878,8 +994,6 @@ pub const Kept = struct {
     /// Writes file `n`, which `choice` gave after `finish`, into `to`. Null for one that nobody may use. Many threads
     /// use `a`.
     pub fn save(k: *Kept, a: A, n: u1, to: Sink) !?Left {
-        // Who follows the last program makes few.
-        std.debug.assert(n == 1 or k.followed == null);
         k.proof = null;
         var arena: heap.ArenaAllocator = .init(k.backing);
         defer arena.deinit();
@@ -889,56 +1003,77 @@ pub const Kept = struct {
     /// The first file with all instances of this program, or the second with those that the first lacks.
     fn leave(k: *Kept, a: A, scratch: A, n: u1, to: Sink) !?Left {
         const lanes = k.lanes.?;
-        var chosen: std.ArrayList(*const Used) = .empty;
+        var chosen: ArrayList(*const Used) = .empty;
         const used = try scratch.alloc(u8, if (n == 1) setSize(k.counts[0]) else 0);
-        if (k.followed) |x| @memcpy(used, x) else @memset(used, 0);
+        @memset(used, 0);
+        if (n == 1) if (k.followed) |x| @memcpy(used, x);
         for (k.used.items) |*x| if (n == 1 and x.from == .held and x.from.held.file == 0) {
             const at = x.from.held.row;
             used[at / 8] |= @as(u8, 1) << @intCast(at % 8);
         } else try chosen.append(scratch, x);
-        const count = chosen.items.len;
+        const units, const count = try k.unitsOf(scratch, chosen.items);
         const program = k.program != null;
-        const parts, const parts_from = k.ofParts(n);
+        const parts, const parts_from = try k.ofParts(scratch, n);
         const keep = try scratch.alloc(bool, count + @intFromBool(program) + @intFromBool(parts != Parts.nothing));
-        const list = try scratch.alloc(reuse.Reuse.Beside, keep.len);
+        const list = try scratch.alloc(Beside, keep.len);
+        @memset(keep, true);
+        @memset(list, .empty);
         var timer = Timer.start();
-        var rows: Rows = try .init(k, scratch, chosen.items, keep[0..count]);
+        const can = try scratch.alloc(bool, chosen.items.len);
+        var rows: Rows = try .init(k, scratch, chosen.items, can);
         timer.lap("save names");
-        for (chosen.items, list[0..count]) |x, *is| is.* = .{ .name = x.name, .from = switch (x.from) {
-            .held => |at| .{ .held = .{ .of = if (n == 1) 0 else at.file, .unit = at.row } },
-            .made => |m| .{ .made = .{ .lane = m.lane, .ref = m.ref } },
-        } };
+        for (chosen.items, units, can) |x, unit, yes| {
+            keep[unit] = yes;
+            list[unit] = .{ .name = x.name, .from = switch (x.from) {
+                .held => |at| .{ .held = .{ .of = if (n == 1) 0 else at.file, .unit = at.row } },
+                .made => |m| .{ .made = .{ .lane = m.lane, .ref = m.ref } },
+            } };
+        }
         if (program) {
-            keep[count] = true;
             list[count] = .{
                 .name = k.layoutKey(k.positions),
                 .from = .{ .made = .{ .lane = lanes.len - 1, .ref = k.program.? } },
             };
         }
-        if (parts != Parts.nothing) {
-            keep[keep.len - 1] = true;
-            list[keep.len - 1] = .{ .name = 0, .from = parts_from };
-        }
+        if (parts != Parts.nothing) list[keep.len - 1] = .{ .name = 0, .from = parts_from };
         // The second file has the reads of its own instances only.
         var since = k.since orelse try k.reuse.with(&.{}, k.workers, k.team);
         const olds: []const *const reuse.Reuse = if (n == 1) &.{&since} else &.{ &k.reuse, &since };
         const r = if (n == 1) &since else &k.reuse;
-        const graph = try r.saveBeside(olds, list, keep, lanes, k.workers, k.team, to, start) orelse return null;
+        const graph_at = start + after(rows.code);
+        const graph = try r.saveBeside(olds, list, keep, lanes, k.workers, k.team, to, graph_at) orelse return null;
         timer.lap("save graph");
-        // A row goes by the number of its unit.
-        const placed = try a.alloc(u32, count);
+        // A row goes by the number of its unit, and the graph can lack some.
+        const now = try scratch.alloc(u32, count);
         var there: u32 = 0;
-        for (keep[0..count], placed) |yes, *at| {
+        for (keep[0..count], now) |yes, *at| {
             at.* = if (yes) there else last.no_row;
             there += @intFromBool(yes);
         }
-        const used_at = mem.alignForward(u64, start + graph.len, 16);
+        const placed = try a.alloc(u32, units.len);
+        var written: usize = 0;
+        var same = n == 0 and count > units.len;
+        for (chosen.items, units, placed) |x, unit, *at| {
+            at.* = now[unit];
+            written += @intFromBool(at.* != last.no_row);
+            if (x.stays and at.* != x.from.held.row) same = false;
+        }
+        const used_at = graph_at + after(graph.len);
         to.write(used_at, used);
         const w = &rows.all;
         // The row after those of the instances is that of the names.
-        const tables_at = mem.alignForward(u64, used_at + used.len, 16);
-        const bodies_at = tables_at + try w.room(there + 1);
-        try rows.write(placed, to, bodies_at);
+        const places_at = used_at + after(used.len);
+        const tables_at = places_at + after(there * @sizeOf(codes.Extent));
+        const bodies_at = tables_at + try w.room(written + 1);
+        try rows.write(placed, to, start, bodies_at);
+        const places = try scratch.alloc(codes.Extent, there);
+        @memset(places, .{ .at = 0, .len = 0 });
+        for (placed, rows.extents) |row, x| {
+            if (row != last.no_row) {
+                places[row] = x;
+            }
+        }
+        to.write(places_at, mem.sliceAsBytes(places));
         try w.row(0, .names, &.{ mem.sliceAsBytes(w.own_names.items), mem.sliceAsBytes(w.own_positions.items) });
         to.write(bodies_at + w.apart, w.bodies.items);
         const tables = try w.start(k.reuse.key, try k.crates(), k.team);
@@ -946,8 +1081,10 @@ pub const Kept = struct {
         to.write(tables_at, tables);
         timer.lap("save rows");
         var head: Head = .{
+            .code = rows.code,
             .graph = graph.len,
             .used = used.len,
+            .places = there,
             .lost = 0,
             .program = @intFromBool(program and keep[count]),
             .parts = if (parts != Parts.nothing and keep[keep.len - 1]) parts else Parts.nothing,
@@ -963,9 +1100,14 @@ pub const Kept = struct {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         for ([_]S{ &head.beside, used, &graph.id }) |part| h.update(part);
         h.final(&head.id);
+        head.rows = if (same) k.rows_id else about: {
+            h = .init(.{});
+            for ([_]S{ &head.id, &head.numbers }) |part| h.update(part);
+            break :about h.finalResult();
+        };
         if (head.program == 1 and head.lost == 0) k.proof = head.id;
         to.write(0, mem.asBytes(&head));
-        return .{ .file = n, .id = head.id, .rows = if (n == 0) placed else null };
+        return .{ .file = n, .id = head.id, .rows = if (n == 0) placed else null, .about = head.rows };
     }
 
     pub fn close(k: *Kept) void {

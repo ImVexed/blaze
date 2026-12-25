@@ -51,8 +51,7 @@ pub fn of(f: *Follow, ahead: *record.Ahead) !Result {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         main.q.forget(mark);
         if (main.q.reads) |r| r.abandon(depth);
-        k.used.clearRetainingCapacity();
-        k.summaries.clearRetainingCapacity();
+        k.restart();
         return .{ .refused = g.why orelse g.past.why orelse @errorName(err) };
     };
     return .{ .program = made };
@@ -264,7 +263,6 @@ const Grown = struct {
     /// What only a walk of the whole program can give a place to.
     fn check(g: *Grown, map: *const Map) !void {
         const l = g.l;
-        if (g.f.k.choice() == 0) return g.refuse("too many functions changed");
         const module = &g.q.out.module;
         const old = l.module.extern_syms.items.len;
         for (module.extern_syms.items[old..]) |name| {

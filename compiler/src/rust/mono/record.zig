@@ -22,6 +22,7 @@ const cache = @import("../items/mod.zig").cache;
 const DB = @import("../items/mod.zig").CrateDatabase;
 const Lock = @import("../../fast/sync.zig").Lock;
 const Budget = @import("../../fast/budget.zig").Budget;
+const Room = @import("../../fast/arena.zig");
 const choice = @import("effects/chosen.zig");
 const work = @import("../../fast/work_pool.zig");
 const Row = @import("../effect.zig").Row;
@@ -256,7 +257,13 @@ pub const Source = struct {
         if (s.lane) |lane| return lane;
         const lane = if (s.variant.db != null) try s.variant.borrow() else lane: {
             const lane = try queue.a.create(Lane);
-            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.stays, s.reads);
+            try lane.init(
+                s.variant,
+                queue.q.db,
+                queue.q.query_scratch orelse queue.q.db.scratch,
+                queue.instances,
+                s.reads,
+            );
             break :lane lane;
         };
         lane.queue.forms = queue.forms;
@@ -314,6 +321,9 @@ pub const Keeper = struct {
         from: From,
         numbers: []const u32,
     ) A.Error!void,
+    /// The program has numbers for all that `use` got. True if nobody needs the memory any more that the code of these
+    /// was made in. `last` after the last of them.
+    settle: *const fn (*anyopaque, stays: A, scratch: A, last: bool) anyerror!bool,
 
     pub const Found = struct { record: *const Record, from: From };
 };
@@ -326,6 +336,8 @@ pub const Ahead = struct {
     queue: *Queue,
     /// The records of the program's own layer, which end with it.
     own: Variant,
+    /// The code of those since the keeper took some for the first time. See `settle`.
+    code: ?Room = null,
     /// By thread.
     threads: []Source.All,
     made: IdMap(T, Made) = .empty,
@@ -335,6 +347,8 @@ pub const Ahead = struct {
 
     /// Fewer are made sooner than lanes are opened.
     const least = 8;
+    /// Bytes that the next wave finds.
+    const kept_code = 64 << 20;
 
     /// Null where each reader of a graph is counted and may be the last. One thread does the same as many, because the
     /// records decide the order of the functions in the program.
@@ -356,7 +370,8 @@ pub const Ahead = struct {
             .queue = queue,
             .threads = threads,
             .own = .{
-                .a = queue.stays,
+                .a = queue.instances,
+                .code = queue.stays,
                 .db = null,
                 .options = .{
                     .panic = queue.panic,
@@ -369,6 +384,8 @@ pub const Ahead = struct {
     }
 
     pub fn close(h: *Ahead) void {
+        if (h.code) |*room| room.deinit();
+        h.code = null;
         for (h.threads) |*all| for (all) |*s| if (s.*) |*source| source.close();
     }
 
@@ -386,6 +403,16 @@ pub const Ahead = struct {
         // One that the program makes itself is not kept.
         if (keys.items.len < if (queue.out.kept == null) least else @as(usize, 1)) return;
         return h.these(keys.items);
+    }
+
+    /// The program has all that was made so far. What the keeper has in its file need not be in memory. `last`: this
+    /// makes no more.
+    pub fn settle(h: *Ahead, last: bool) !void {
+        const k = h.queue.out.kept orelse return;
+        if (!try k.settle(k.of, h.queue.stays, h.queue.scratch, last)) return;
+        if (h.code) |*room| return room.reset(kept_code);
+        h.code = .init(k.backing);
+        h.own.code = h.code.?.allocator();
     }
 
     /// `own` lies where it stays by now.
@@ -499,9 +526,11 @@ pub const Store = struct {
 };
 
 pub const Variant = struct {
-    pub const unsaved = .{ "common", "lock", "idle", "fresh" };
+    pub const unsaved = .{ "code", "common", "lock", "idle", "fresh" };
     /// Holds the records. Every thread allocates here.
     a: A,
+    /// Holds their code, where that does not end with them.
+    code: ?A = null,
     /// The database whose records these are, or null for those of `common` or of one program: see `Ahead`.
     db: ?*DB,
     common: ?*Common = null,
@@ -536,7 +565,7 @@ pub const Variant = struct {
             const kept = if (v.common) |c| c.budget.used() < c.room else true;
             const a = if (kept) v.a else own_a;
             const own = try a.create(Record);
-            own.* = try copy(a, record.*);
+            own.* = if (v.code) |room| try copyApart(a, room, record.*) else try copy(a, record.*);
             if (!kept) return own;
             const s = v.shard(key);
             s.lock.lock();
@@ -632,6 +661,7 @@ pub const Lane = struct {
             .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker },
             .a = a,
             .stays = a,
+            .instances = a,
             .scratch = l.scratch.allocator(),
             .q = &l.worker,
             .out = &l.out,
@@ -662,7 +692,7 @@ pub const Lane = struct {
     pub fn make(l: *Lane, key: T) anyerror!*const Record {
         const queue = &l.queue;
         const q = &l.worker;
-        _ = l.scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+        _ = l.scratch.reset(.{ .retain_with_limit = Room.scratch_kept });
         if (l.resting or l.arena.queryCapacity() > if (l.variant.common) |c| @min(c.room, most) else most) {
             const forms = l.queue.forms;
             _ = l.arena.reset(.free_all);
@@ -1026,10 +1056,17 @@ fn declared(queue: *Queue, key: T) !bool {
     return queue.q.node(d).item_fn.body == .none or adapters.linkage(queue.q, d) != .external;
 }
 
+/// Gives `f` what is no code of its own in memory of `a`.
+pub fn part(a: A, f: *ssa.Function) !void {
+    f.name = try a.dupe(u8, f.name);
+    f.machine = try copy(a, f.machine);
+}
+
 /// The code with the numbers of a program, one for each site.
 pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
     var f = c.function;
     try mono.retain(a, &f);
+    try part(a, &f);
     _ = number(&f, c.sites, numbers);
     return f;
 }
@@ -1121,14 +1158,24 @@ fn flat(comptime V: type) bool {
     };
 }
 
+/// `r` in memory of `a`, but for its code, which is in `room`.
+fn copyApart(a: A, room: A, r: Record) A.Error!Record {
+    if (r.result != .code or r.result.code == null) return copy(a, r);
+    const f = &r.result.code.?.function;
+    var bare = r;
+    inline for (mono.lists) |name| @field(bare.result.code.?.function, name) = .empty;
+    var out = try copy(a, bare);
+    inline for (mono.lists) |name| @field(out.result.code.?.function, name) = try @field(f, name).clone(room);
+    return out;
+}
+
 /// `x` with all that it points at in memory of `a`.
 pub fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
     const V = @TypeOf(x);
     if (V == ssa.Function) {
         var f = x;
         try mono.retain(a, &f);
-        f.name = try a.dupe(u8, f.name);
-        f.machine = try copy(a, f.machine);
+        try part(a, &f);
         return f;
     }
     switch (@typeInfo(V)) {

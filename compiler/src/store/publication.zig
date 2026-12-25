@@ -10,7 +10,7 @@ const posix = std.posix;
 const windows = os == .windows;
 /// `file`: a power cut cannot leave the name with missing bytes. Use it when
 /// nothing checks the content on reading. It may still lose the whole write.
-const Sync = enum { none, file };
+pub const Sync = enum { none, file };
 const Options = struct {
     mode: enum { replace, immutable } = .replace,
     kind: union(enum) { data, private, executable, preserve: Io.File.Permissions } = .data,
@@ -64,6 +64,22 @@ pub fn map(io: Io, dir: Io.Dir, path: []const u8) Io.Cancelable!?Mapping {
     const size = std.math.cast(usize, stat.size) orelse return null;
     if (stat.kind != .file or size == 0) return null;
     return posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch null;
+}
+
+/// The same for `len` bytes of an open file from `at` on. What it gives starts there, and `unmap` gets the first.
+pub fn mapPart(file: Io.File, at: u64, len: usize) ?struct { Mapping, []u8 } {
+    if (windows) return null;
+    const from = std.mem.alignBackward(u64, at, heap.pageSize());
+    const before: usize = @intCast(at - from);
+    const memory = posix.mmap(
+        null,
+        before + len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE },
+        file.handle,
+        from,
+    ) catch return null;
+    return .{ memory, memory[before..] };
 }
 
 pub fn unmap(memory: Mapping) void {

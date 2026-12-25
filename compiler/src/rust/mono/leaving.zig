@@ -9,11 +9,11 @@ const A = std.mem.Allocator;
 /// Fields of the product that somebody gives before the walk, or that are for programs that keep the queue's memory,
 /// and numbers.
 const given = .{
-    "function", "order",    "cell",          "roots",      "compare",    "kept",
-    "target",   "cfg",      "cfg_flags",     "archives",   "loads",      "entry",
-    "library",  "owners",   "inspect_roots", "arguments",  "test_child", "explain",
-    "begins",   "standing", "chain",         "audit_caps", "audit_rows", "flow_site",
-    "step",     "at",       "constant",      "bytes",
+    "function",  "order",  "cell",          "roots",     "compare",    "kept",
+    "target",    "cfg",    "cfg_flags",     "archives",  "loads",      "entry",
+    "library",   "owners", "inspect_roots", "arguments", "test_child", "explain",
+    "apart",     "begins", "standing",      "chain",     "audit_caps", "audit_rows",
+    "flow_site", "step",   "at",            "constant",  "bytes",
 };
 const taken = .{ "spans", "threads", "linked", "capabilities", "effects" };
 const words = .{ "fault", "member" };
@@ -48,17 +48,13 @@ pub fn leave(queue: *mono.Queue) A.Error!void {
     try said(a, out);
     const m = &out.module;
     std.debug.assert(m.traces == null and m.entries == null and m.exports.len == 0);
-    for (m.functions.items, 0..) |*f, i| {
-        // The name of a record's code is the record's.
-        if (i < queue.jobs.items.len and queue.workOf(i).linked != null) continue;
-        f.name = try a.dupe(u8, f.name);
-        f.machine = try record.copy(a, f.machine);
-    }
+    for (m.functions.items) |*f| try record.part(a, f);
     inline for (Module.lists) |name| @field(m, name) = .fromOwnedSlice(try record.copy(a, @field(m, name).items));
     m.threads = try record.copy(a, m.threads);
     m.extern_sym_map = .empty;
     try m.extern_sym_map.ensureTotalCapacity(a, @intCast(m.extern_syms.items.len));
     for (m.extern_syms.items, 0..) |name, i| m.extern_sym_map.putAssumeCapacity(name, @intCast(i));
+    out.apart = true;
 }
 
 /// The same for what a refused program says.

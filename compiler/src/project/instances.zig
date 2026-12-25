@@ -13,6 +13,10 @@ const last = @import("../rust/last.zig");
 const Program = last.Program;
 const Kept = @import("../rust/kept.zig").Kept;
 const Team = @import("../fast/team.zig").Team;
+const Sink = @import("../fast/sink.zig").Sink;
+const codes = @import("../rust/codes.zig");
+const Arena = @import("../fast/arena.zig");
+const general = @import("../fast/general.zig").general;
 const verdicts = @import("verdicts.zig");
 const sources = @import("sources");
 const Io = std.Io;
@@ -30,10 +34,26 @@ pub const Shelf = struct {
     shared: Kept.Shared = .{},
     /// Gets the files whose memory the programs use, for whoever knows when nobody asks these any more.
     maps: *std.ArrayList(publication.Mapping),
+    /// What the programs know of each other. It goes when the last of them is made, which is before its machine code.
+    room: Arena = .init(general),
+    last: bool = false,
 
     const slots = 1 << 8;
 
-    pub const Place = struct { shelf: *Shelf, path: []const u8, kept: *Kept, key: verdicts.Key, last: ?Image = null };
+    pub fn deinit(s: *Shelf) void {
+        s.room.deinit();
+    }
+
+    pub const Place = struct {
+        shelf: *Shelf,
+        path: []const u8,
+        kept: *Kept,
+        key: verdicts.Key,
+        last: ?Image = null,
+        early: *Early,
+        /// `kept.proof` after `close`.
+        proof: ?reuse.Key = null,
+    };
     /// The program that was linked last.
     const Image = heap_image.Image(Program, error{}, 5);
 
@@ -79,7 +99,10 @@ pub const Shelf = struct {
             }
         }
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
-        const kept = try Kept.open(a, backing, db, &s.past.?, key, files, team);
+        const kept = try Kept.open(a, s.room.allocator(), backing, db, &s.past.?, key, files, team);
+        const early = try s.room.allocator().create(Early);
+        early.* = .{ .a = a, .io = s.io, .path = path, .maps = s.maps };
+        kept.early = early.interface();
         s.shared.join(kept, .{
             .target = product.target,
             .panic = try root.options.panics(),
@@ -102,7 +125,7 @@ pub const Shelf = struct {
             h.update(x.name);
             h.update("\x00");
         }
-        var p: Place = .{ .shelf = s, .path = path, .kept = kept, .key = undefined };
+        var p: Place = .{ .shelf = s, .path = path, .kept = kept, .key = undefined, .early = early };
         h.final(&p.key);
         var timer = @import("../accel/platform.zig").Timer.start();
         // Only a hint: whoever cannot use it makes the program from its instances.
@@ -124,13 +147,25 @@ pub const Shelf = struct {
     }
 
     /// After the program is linked, or was refused. Null for `product` if it was.
-    pub fn close(p: Place, a: A, product: ?*mono.Product) !void {
+    pub fn close(p: *Place, a: A, product: ?*mono.Product) !void {
         const s = p.shelf;
+        defer if (s.last) {
+            if (product) |x| {
+                if (x.apart) {
+                    s.past, s.shared = .{ null, .{} };
+                    s.room.reset(0);
+                }
+            }
+        };
+        defer p.proof = p.kept.proof;
         defer p.kept.close();
+        // One that the walk began and nobody finished goes.
+        defer if (p.early.file) |*f| f.tmp.deinit(s.io);
         defer if (p.last) |x| x.close();
         if (product == null) p.kept.shared = null;
         s.past.?.known = try p.kept.known();
-        s.past.?.lanes = try p.kept.finish(a);
+        const room = s.room.allocator();
+        s.past.?.lanes = try p.kept.finish(room);
         const made = product orelse return;
         p.kept.tell();
         const n = p.kept.choice();
@@ -139,7 +174,9 @@ pub const Shelf = struct {
         var program = if (builtin.os.tag == .windows)
             null
         else if (p.kept.followed == null)
-            try last.capture(p.kept, a, made, rewritten)
+            try last.capture(p.kept, room, made, rewritten)
+        else if (n == 0)
+            p.kept.next orelse p.kept.last.?.*
         else
             p.kept.next;
         if (program) |*x| {
@@ -148,11 +185,15 @@ pub const Shelf = struct {
             for (&x.files, p.kept.heads, rewritten) |*to, head, new| to.* = if (new) @splat(0) else head[0];
         }
         timer.lap("last capture");
-        const written = if (n) |x| try leave(p, a, x) else null;
-        made.standing = try last.standingIn(p.kept, a, made, written);
+        const written = if (n) |x| try leave(p, room, x) else null;
+        // The files are as they were, and so is the program beside them.
+        if (n == 0 and written == null and p.kept.followed != null) program = null;
         if (program) |*x| {
-            if (p.kept.followed == null) try last.locateRows(p.kept, a, x, if (written) |left| left.rows else null);
+            if (p.kept.followed == null or n == 0) {
+                try last.locateRows(p.kept, room, x, if (written) |left| left.rows else null);
+            }
         }
+        made.standing = try last.standingIn(p.kept, a, made, written, if (program) |*x| x else null);
         timer.lap("kept save");
         var strange: ?anyerror = null;
         if (program) |*x| {
@@ -173,17 +214,12 @@ pub const Shelf = struct {
     }
 
     /// The file is never in memory as a whole.
-    fn leave(p: Place, a: A, n: u1) !?Kept.Left {
+    fn leave(p: *Place, a: A, n: u1) !?Kept.Left {
         const io = p.shelf.io;
-        var file: File = .{
-            .io = io,
-            .tmp = try publication.stage(io, Io.Dir.cwd(), try fileOf(a, p.path, n), &.{}, .{
-                .kind = .private,
-                .make_path = true,
-            }),
-        };
-        defer file.tmp.deinit(io);
-        const left = try p.kept.save(a, n, .{ .of = &file, .put = File.put }) orelse return null;
+        // The walk can have begun the first one.
+        if (p.early.file == null) p.early.file = try .open(io, try fileOf(a, p.path, n));
+        const file = &p.early.file.?;
+        const left = try p.kept.save(a, n, file.sink()) orelse return null;
         const failed = file.failed.load(.monotonic);
         if (failed != 0) return @as(Io.File.WritePositionalError, @errorCast(@errorFromInt(failed)));
         try publication.replace(io, &file.tmp, false);
@@ -198,9 +234,52 @@ pub const Shelf = struct {
         tmp: Io.File.Atomic,
         failed: std.atomic.Value(u16) = .init(0),
 
+        /// `path` outlives it.
+        fn open(io: Io, path: []const u8) !File {
+            return .{
+                .io = io,
+                .tmp = try publication.stage(io, Io.Dir.cwd(), path, &.{}, .{ .kind = .private, .make_path = true }),
+            };
+        }
+
+        fn sink(f: *File) Sink {
+            return .{ .of = f, .put = put };
+        }
+
         fn put(context: *anyopaque, at: u64, bytes: []const u8) void {
             const f: *File = @ptrCast(@alignCast(context));
             f.tmp.file.writePositionalAll(f.io, bytes, at) catch |err| f.failed.store(@intFromError(err), .monotonic);
+        }
+    };
+
+    /// The new first file while the program is walked. See `codes.zig`.
+    const Early = struct {
+        a: A,
+        io: Io,
+        path: []const u8,
+        maps: *std.ArrayList(publication.Mapping),
+        file: ?File = null,
+
+        /// None where a file that is open cannot be memory as well.
+        fn interface(e: *Early) ?codes.Early {
+            return if (builtin.os.tag == .windows) null else .{ .of = e, .open = open_, .map = map };
+        }
+
+        fn open_(of: *anyopaque) ?Sink {
+            const e: *Early = @ptrCast(@alignCast(of));
+            // Whoever saves the program tries again, and says why it cannot be done.
+            if (e.file == null) e.file = File.open(e.io, e.path) catch return null;
+            return e.file.?.sink();
+        }
+
+        fn map(of: *anyopaque, at: u64, len: usize) ?codes.Bytes {
+            const e: *Early = @ptrCast(@alignCast(of));
+            const f = &e.file.?;
+            if (f.failed.load(.monotonic) != 0) return null;
+            e.maps.ensureUnusedCapacity(e.a, 1) catch return null;
+            const memory, const bytes = publication.mapPart(f.tmp.file, at, len) orelse return null;
+            e.maps.appendAssumeCapacity(memory);
+            return @alignCast(bytes);
         }
     };
 };

@@ -37,6 +37,7 @@ const fmt = std.fmt;
 const fs = std.fs;
 const heap = std.heap;
 const meta = std.meta;
+const kept = @import("../rust/kept.zig");
 
 /// A file that the check read, or did not find.
 const File = struct { path: S, is: ?files.Witness.Identity };
@@ -376,11 +377,14 @@ pub const Program = struct {
     ) !void {
         if (!p.wanted(l) or p.witness.unsure) return;
         const place = p.placeOf(l, lanes) orelse return;
+        var timer = @import("../accel/platform.zig").Timer.start();
         const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
+        timer.lap("names base");
         const own = db.crates.unkept[front.base.?.crates.unkept.len..];
         var raw: std.StringHashMapUnmanaged(void) = .empty;
         for (own) |c| for (c.raw.items) |file| try raw.put(a, file, {});
         for (own) |c| try splice.prepare(backing, @constCast(c), &raw);
+        timer.lap("names ready");
         // One that has no answers and no terms.
         front.global = null;
         const fresh = try a.create(session.Database);
@@ -410,9 +414,11 @@ pub const Program = struct {
             .base = base,
             .written = try .of(a, own),
         };
+        timer.lap("names queries");
         var strange: ?anyerror = null;
         const below = [_]S{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{} };
         _ = try place.save(Image, library_image.Above{ .bodies = true }, &strange, &below, backing, &root, 0);
+        timer.lap("names save");
     }
 };
 
@@ -545,6 +551,11 @@ const Rig = struct {
         walked: ?S = null,
         grown: bool = false,
         grew: bool = false,
+        /// The first file of instances is written again.
+        renewed: bool = false,
+        /// `mono.Standing.file`, and how many functions are as a row there.
+        about: [32]u8 = @splat(0),
+        standing: usize = 0,
     };
 
     /// What is left for the next check, and what an earlier one left, only when `keeping`.
@@ -666,7 +677,7 @@ const Rig = struct {
     }
 
     /// What an edit brought up to date is what somebody finds who reads all.
-    fn expectKnown(a: A, k: *@import("../rust/kept.zig").Kept, team: @import("../fast/team.zig").Team) !void {
+    fn expectKnown(a: A, k: *kept.Kept, team: @import("../fast/team.zig").Team) !void {
         const f = &k.reuse.facts;
         const whole = try f.buckets(a);
         const known = try k.known();
@@ -691,14 +702,16 @@ const Rig = struct {
             .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps }
         else
             null;
-        const place = if (shelf) |*s|
+        defer if (shelf) |*s| s.deinit();
+        if (shelf) |*s| s.last = true;
+        var place = if (shelf) |*s|
             (try s.open(mem, t.allocator, db, root, &product, @splat(0), .{ .pool = rig.pool })).?
         else
             null;
         const kept_ = if (place) |x|
             x.kept
         else
-            try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{
+            try kept.Kept.open(mem, mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{
                 .pool = rig.pool,
             });
         defer if (place == null) kept_.close();
@@ -720,7 +733,7 @@ const Rig = struct {
             u8,
             (try @import("../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items,
         );
-        if (place) |x| {
+        if (place) |*x| {
             // An instance finds what it read by name, so nothing that is gone has one.
             const called = &x.kept.reuse.facts;
             for (called.names, db.definitions[called.below..]) |name, d| {
@@ -729,13 +742,43 @@ const Rig = struct {
             said.lost = x.kept.lost;
             said.walked = if (x.kept.followed == null) x.kept.walked else null;
             said.grown = x.kept.next != null;
+            said.renewed = x.kept.many();
             for (x.kept.used.items) |i| switch (i.from) {
                 .made => said.made += 1,
                 .held => |at| said.second += at.file,
             };
             try meta.Child(@TypeOf(shelf)).close(x, mem, &product);
+            // What comes next needs nothing of what the walk left.
+            try t.expectEqual(0, shelf.?.room.capacity());
             try rig.native(a, mem, &product);
+            if (product.standing) |s| {
+                said.about = s.file;
+                for (s.rows) |row| said.standing += @intFromBool(row != std.math.maxInt(u32));
+            }
         }
+    }
+
+    /// Changes a byte of each body in the first file of instances.
+    fn damage(rig: Rig, a: A) !void {
+        const store = try fs.path.join(a, &.{ rig.root, ".blaze", "store" });
+        var dir = try Io.Dir.cwd().openDir(t.io, store, .{ .iterate = true });
+        defer dir.close(t.io);
+        var walker = try dir.walk(a);
+        defer walker.deinit();
+        var found: usize = 0;
+        while (try walker.next(t.io)) |e| {
+            if (!std.mem.startsWith(u8, e.path, "instances") or e.kind != .file) continue;
+            const name = e.basename;
+            if (std.mem.endsWith(u8, name, "-since") or std.mem.find(u8, name, "-program") != null) continue;
+            const bytes = try dir.readFileAlloc(t.io, e.path, a, .limited(1 << 30));
+            const aligned = try a.alignedAlloc(u8, .@"16", bytes.len);
+            @memcpy(aligned, bytes);
+            const part: kept.Kept.Part = .of(aligned);
+            for (part.places) |x| @constCast(part.code)[@intCast(x.at + x.len - 1)] ^= 1;
+            try dir.writeFile(t.io, .{ .sub_path = e.path, .data = aligned });
+            found += part.places.len;
+        }
+        try t.expect(found > 1);
     }
 
     /// The native part makes only the functions that this build has in no row, and those that see them.
@@ -1433,6 +1476,100 @@ test "rust.reuse a build follows the last program" {
             try t.expect(std.mem.eql(u8, last.code, again.code) and std.mem.eql(u8, last.data, again.data));
         }
         last = again;
+    }
+}
+
+test "rust.reuse a build that follows the last program can write all instances again, each in the row that it had" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::all(x) }",
+    });
+    var values: [40]usize = @splat(0);
+    var first: Rig.Said = .{ .text = "" };
+    // How many functions are edited, and what one of them calls.
+    for ([_]struct { usize, S, bool }{
+        .{ 0, "x", true },
+        .{ 1, "x", false },
+        .{ 12, "x", true },
+        .{ 1, "x", false },
+        .{ 12, "spare(x)", true },
+        .{ 2, "spare(x)", false },
+        .{ 12, "x", true },
+        .{ 1, "far(x)", false },
+        .{ 12, "spare(x)", true },
+        .{ 1, "spare(x)", false },
+    }, 0..) |step, n| {
+        errdefer debug.print("step {d}\n", .{n});
+        const edits, const called, const renewed = step;
+        for (values[0..edits]) |*x| x.* = n;
+        var lib: Io.Writer.Allocating = .init(a);
+        const w = &lib.writer;
+        for (values, 0..) |x, i| try w.print("fn f{d}(x:i32)->i32 {{x+{d}}}\n", .{ i, x });
+        try w.print(
+            "fn spare(x:i32)->i32 {{far(x)}} fn far(x:i32)->i32 {{x*3}}\npub fn all(x:i32)->i32 {{{s}",
+            .{called},
+        );
+        for (0..values.len) |i| try w.print("+f{d}(x)", .{i});
+        try w.writeAll("}\n");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.written() });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqual(renewed, again.renewed);
+        if (n == 0) {
+            first = again;
+            continue;
+        }
+        try t.expectEqualStrings("followed", again.walked orelse "followed");
+        try t.expectEqualSlices(u8, &first.about, &again.about);
+        if (renewed) try t.expect(again.standing >= first.standing);
+    }
+}
+
+test "rust.reuse a build makes the functions again whose code in the file is damaged" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::a(x) + app::b() }",
+    });
+    for ([_]S{ "1", "2", "3", "4" }, 0..) |body, n| {
+        errdefer debug.print("step {d}\n", .{n});
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "pub fn a(x:i32)->i32 {{x+77}} pub fn b()->i32 {{{s}}}", .{body}),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqualStrings(
+            ([_]S{
+                "nobody kept the last program",
+                "followed",
+                "the code of a function in the file is damaged",
+                "followed",
+            })[n],
+            again.walked orelse "followed",
+        );
+        if (n == 1) try rig.damage(a);
     }
 }
 

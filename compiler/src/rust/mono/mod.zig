@@ -222,6 +222,8 @@ pub const Product = struct {
     /// By function, its row in a file of instances where it has the numbers that this row has, or the largest number.
     /// The same name of a file means the same rows.
     standing: ?Standing = null,
+    /// Nothing here is in the memory of `kept`, but for code that lies in its files.
+    apart: bool = false,
     chain: u32 = 0,
     audit_caps: bool = false,
     /// Refuses a generic function with an effect that is neither its own nor of what it was given. For tests.
@@ -506,11 +508,11 @@ pub const Queue = struct {
         .unkept = &.{ "assembled", "foreign", "jobs", "locations", "mades", "sections", "type_ids", "unwinding" },
         // `known` decodes what is in `called`.
         .nothing = &.{
-            "a",       "ahead",  "arena",      "asks",    "bounds",  "c",      "compare",
-            "digests", "edges",  "evaluating", "forms",   "known",   "valued", "nested",
-            "open",    "opened", "origins",    "out",     "outside", "own",    "pages",
-            "panic",   "past",   "preparing",  "program", "q",       "root",   "scratch",
-            "shared",  "stays",  "ts",         "tupled",  "works",
+            "a",         "ahead",  "arena",      "asks",    "bounds",  "c",      "compare",
+            "digests",   "edges",  "evaluating", "forms",   "known",   "valued", "nested",
+            "open",      "opened", "origins",    "out",     "outside", "own",    "pages",
+            "panic",     "past",   "preparing",  "program", "q",       "root",   "scratch",
+            "instances", "shared", "stays",      "ts",      "tupled",  "works",
         },
     };
     comptime {
@@ -520,6 +522,8 @@ pub const Queue = struct {
     /// For what the program keeps when this queue ends: the code of its functions, and what `kept` hears of. `a` can
     /// end with the queue.
     stays: A,
+    /// For the instances that this program makes. Where `kept` has them, nobody needs these after it is done.
+    instances: A,
     ts: tys.Types,
     q: *DB.Worker,
     scratch: A,
@@ -653,6 +657,7 @@ pub const Queue = struct {
             .layout = .{ .arena = a, .types = q.types, .items = q },
             .a = a,
             .stays = a,
+            .instances = a,
             .scratch = arena.allocator(),
             .arena = arena,
             .q = q,
@@ -2487,7 +2492,7 @@ pub const Queue = struct {
             self.pool.images.items[@backingInt(image.*)].undef = d.undef;
             try self.pool.place(image.*, false);
         }
-        const out = try self.stays.alloc(u32, c.sites.len);
+        const out = try self.instances.alloc(u32, c.sites.len);
         for (c.sites, out) |site, *to| to.* = switch (site.to) {
             .need => |n| numbers[n].number,
             .datum => |n| (try self.pool.image(images[n]).placement()).offset,
@@ -2830,6 +2835,7 @@ pub const Queue = struct {
         while (i < self.jobs.items.len) {
             if (ahead) |*h| try h.make(i);
             try self.turn(&i, self.jobs.items.len);
+            if (ahead) |*h| try h.settle(i == self.jobs.items.len);
         }
         // The program makes the few that are left itself.
         if (ahead) |*h| h.close();
@@ -3019,6 +3025,7 @@ pub const Queue = struct {
             .layout = .{ .arena = a, .types = self.layout.types, .items = self.q },
             .a = a,
             .stays = self.stays,
+            .instances = self.instances,
             .scratch = self.scratch,
             .q = self.q,
             .out = out,
@@ -3047,8 +3054,11 @@ pub const Queue = struct {
     }
 };
 
+/// The code of a function.
+pub const lists = .{ "insts", "blocks", "block_preds", "phi_incomings", "call_args" };
+
 pub fn retain(a: A, f: *ssa.Function) !void {
-    inline for (.{ "insts", "blocks", "block_preds", "phi_incomings", "call_args" }) |name| {
+    inline for (lists) |name| {
         @field(f, name) = try @field(f, name).clone(a);
     }
 }
@@ -3227,6 +3237,7 @@ pub fn fromDatabase(
         .layout = .{ .arena = a, .types = q.types, .items = &q },
         .a = a,
         .stays = a,
+        .instances = a,
         .scratch = a,
         .q = &q,
         .out = out,
@@ -3324,6 +3335,7 @@ pub fn fromDatabase(
         }
         if (usual) {
             if (out.kept) |k| {
+                queue.instances = k.allocator;
                 if (try k.follow(k.of, &queue, workers)) return;
                 queue.walkIn(walk.allocator());
             }
@@ -3336,6 +3348,7 @@ pub fn fromDatabase(
     if (out.library) return exports.make(&queue, root, workers, measurement);
     if (usual) {
         if (out.kept) |k| {
+            queue.instances = k.allocator;
             if (try k.follow(k.of, &queue, workers)) return;
             queue.walkIn(walk.allocator());
         }

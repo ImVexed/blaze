@@ -2587,6 +2587,7 @@ pub fn make(
         .own = loaded_package.judged,
         .maps = if (loaded_package.program) |x| &x.maps else &maps,
     };
+    defer shelf.deinit();
     for (bins.items, 0..) |unit_index, bin_index| {
         if (build_options.each and !clean[unit_index]) continue;
         const own = loaded_package.package.plan.units[unit_index].target;
@@ -2631,6 +2632,7 @@ pub fn make(
             build_options.output == null;
         if (collect) settings.map = &dest.sampler_map;
         settings.opportunistic = collect;
+        shelf.last = bin_index + 1 == bins.items.len and entries.len == 0;
         const checked_program = try checkedProgram(
             a,
             io,
@@ -3037,7 +3039,7 @@ fn checkedProgram(
     }
     const sought = linked.needed.items.len;
     if (dest) |d| d.linked = linked.digest();
-    const place = if (shelf) |s|
+    var place = if (shelf) |s|
         try s.open(a, general, db, root, &product, linked.digest(), .{ .pool = workers })
     else
         null;
@@ -3050,7 +3052,7 @@ fn checkedProgram(
         if (place.?.kept.proof) |proof| {
             const prepared = now();
             if (try dest.?.earlier(a, io, home, target, proof, linked, witness, .{ .pool = workers })) |tests| {
-                try instances.Shelf.close(place.?, a, null);
+                try instances.Shelf.close(&place.?, a, null);
                 if (timing()) {
                     debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{
                         (prepared - start) / 1000,
@@ -3074,7 +3076,7 @@ fn checkedProgram(
     product.kept = null;
     if (early and refused == null) place.?.kept.watch(product.owners);
     // The program is made in any case, so this only costs the next build time.
-    if (place) |p| {
+    if (place) |*p| {
         instances.Shelf.close(p, a, if (refused == null) &product else null) catch |err|
             try diagnostics.print(
                 "the next build makes the functions of `{s}` again, because their file is not written: {t}\n",
@@ -3148,7 +3150,7 @@ fn checkedProgram(
     else
         try sampleProgram(a, &queries, &product, target);
     const symbols = measured.symbols;
-    if (if (early) place.?.kept.proof else null) |proof| {
+    if (if (early) place.?.proof else null) |proof| {
         try dest.?.remember(a, io, home, target, proof, tests, &product.module, linked.needed.items[sought..]);
     } else if (dest) |d| {
         if (optimization.inventory == null and
