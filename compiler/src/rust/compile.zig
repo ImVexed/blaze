@@ -5,6 +5,7 @@ const names = @import("names/crate.zig");
 const work = @import("../fast/work_pool.zig");
 const Session = @import("session.zig").Session;
 const Edition = @import("ids.zig").Edition;
+const Team = @import("../fast/team.zig").Team;
 const Product = mono.Product;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -47,23 +48,27 @@ pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
     return singleEdition(a, src, workers, out, .rust2024);
 }
 
-/// The same question as a test harness starting this program. The caller
-/// supplies an arena for the entire compilation and the footprint walk.
-pub fn child(a: A, src: S, out: *Product) !mono.footprint.Test {
+/// What a test harness asks about a program that a test starts. The caller supplies an arena for all of it.
+pub fn graph(a: A, src: S, out: *Product, team: Team) !mono.footprint.Graph {
     var s = try Session.init(a, &.{});
     out.test_child = true;
     const root = try add(&s, src, out, .rust2024, &.{});
-    var db = try s.queries(1);
+    var db = try s.queries(team.size());
     try mono.fromDatabase(a, &db, root, null, out, null);
     var q = db.worker(a, 0);
-    const tests = try mono.footprint.of(a, &q, root, .{
+    return mono.footprint.graph(a, &q, root, .{
         .module = &out.module,
         .owners = out.owners,
         .spans = out.spans,
         .threads = out.threads,
         .begins = out.begins,
-    });
-    return tests[0];
+    }, team);
+}
+
+/// The same for the program as a whole.
+pub fn child(a: A, src: S, out: *Product) !mono.footprint.Test {
+    const g = try graph(a, src, out, .{});
+    return (try g.describe(a, a, .{}, null))[0];
 }
 
 pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edition: Edition) !void {

@@ -617,6 +617,43 @@ test "rust.ext_effects a test footprint requires one known fact and a reason" {
     }
 }
 
+test "rust.ext_effects the footprints of a program are the same on any number of threads" {
+    const pool = try @import("../../fast/work_pool.zig").WorkPool.init(testing.allocator, testing.io, 4);
+    defer pool.deinit();
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The functions of `clocks` say what their module says, but for each third one.
+    const count = 300;
+    var src: std.Io.Writer.Allocating = .init(a);
+    const w = &src.writer;
+    try w.writeAll(header ++ "mod clocks { #![blaze::footprint(clock, trusted = \"timer\")] pub mod inner {");
+    for (0..count) |i| {
+        if (i % 3 == 0) try w.writeAll("#[blaze::footprint(random, trusted = \"draws\")]");
+        try w.print("#[inline(never)] pub fn f{d}() -> i32 {{ {d} }}\n", .{ i, i });
+    }
+    try w.writeAll("}} static PLACE: i32 = 5; fn plain() -> i32 { PLACE } " ++ entry ++ "{ plain()");
+    for (0..count) |i| try w.print(" + clocks::inner::f{d}()", .{i});
+    try w.writeAll("}");
+
+    var first: mono.Product = .{};
+    const g = try rust.compile.graph(a, src.written(), &first, .{});
+    var second: mono.Product = .{};
+    try testing.expectEqualDeep(g, try rust.compile.graph(a, src.written(), &second, .{ .pool = pool }));
+
+    var clocks: usize = 0;
+    var draws: usize = 0;
+    for (g.outside) |x| {
+        const number = mem.cutPrefix(u8, g.say(g.names[g.owners[x.node]]), "entry::clocks::inner::f").?;
+        const i = try std.fmt.parseInt(usize, number, 10);
+        const why = if (i % 3 == 0) "it uses random numbers" else "it reads the clock";
+        try testing.expectEqualStrings(why, g.say(x.text));
+        if (i % 3 == 0) draws += 1 else clocks += 1;
+    }
+    try testing.expectEqual(count / 3, draws);
+    try testing.expectEqual(count - count / 3, clocks);
+}
+
 test "rust.ext_effects a module limits private functions and may only lifts inherited bits" {
     const prefix = "#![blaze::limit(alloc, block)]\n" ++ header ++ "unsafe extern \"C\" { fn leaf()->i32; } ";
     for ([_]struct { []const u8, ?[]const u8 }{

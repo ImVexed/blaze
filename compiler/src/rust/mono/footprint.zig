@@ -16,6 +16,7 @@ const show = @import("../types/show.zig");
 const walk = @import("footprint/walk.zig");
 const Team = @import("../../fast/team.zig").Team;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
+const Timer = @import("../../accel/platform.zig").Timer;
 const Blake3 = std.crypto.hash.Blake3;
 const Def = ids.Def;
 const A = std.mem.Allocator;
@@ -90,8 +91,8 @@ const Module = struct {
     names: []const S,
     /// By place. Those of threads are not here but in `threads`.
     spans: []const Span,
-    /// By span, whether it is a static that only stands for its address.
-    sentinels: []const bool,
+    /// By span, what its static promises.
+    statics: []const Role,
     threads: []const Span,
     tables: []const ssa.VtableEntry,
     schedules: bool = false,
@@ -519,7 +520,7 @@ const Lane = struct {
                 continue;
             };
             // An address comparison alone does not share the sentinel's contents.
-            if (op == .global_addr and role == .compares and g.sentinels[e.to - g.functions()]) continue;
+            if (op == .global_addr and role == .compares and g.statics[e.to - g.functions()] == .sentinel) continue;
             try l.edge(e);
         }
         digest.add(&h, l.edges.items.len - start);
@@ -593,18 +594,39 @@ const Texts = struct {
     }
 };
 
-/// What the items of a module's functions and statics say. Only one thread asks the database.
+/// What the items of a module's functions and statics say. Each thread asks for its own, and what it is told lies here.
 const Items = struct {
-    a: A,
-    q: *Worker,
-    roles: std.AutoHashMapUnmanaged(Def, Role) = .empty,
+    arena: std.heap.ArenaAllocator,
+    q: Worker,
+    /// Modules that items inherit from.
+    modules: std.AutoHashMapUnmanaged(Def, Role) = .empty,
+
+    const Said = struct { role: Role = .ordinary, path: S = "", fault: ?Fault = null };
+    const Fault = error{ OutOfMemory, GapEffectArguments };
+    const All = struct {
+        lanes: []Items,
+        defs: []const Def,
+        said: []Said,
+        /// The functions belong to the first so many, and only those need a path.
+        named: usize,
+
+        fn one(x: All, lane: usize, i: usize) void {
+            x.said[i] = x.lanes[lane].say(x.defs[i], i < x.named) catch |err| .{ .fault = err };
+        }
+    };
+
+    fn say(x: *Items, d: Def, named: bool) Fault!Said {
+        x.q.a = x.arena.allocator();
+        return .{ .role = try x.role(d), .path = if (named) try x.path(d) else "" };
+    }
 
     // Only modules supply defaults. A nested function does not inherit a
     // promise made about its enclosing function.
-    fn role(x: *Items, d: Def) error{ OutOfMemory, GapEffectArguments }!Role {
+    fn role(x: *Items, d: Def) Fault!Role {
         if (d == Def.none or d.isMade()) return .ordinary;
-        if (x.roles.get(d)) |r| return r;
-        const result = try effects.footprint(x.q, d) orelse inherited: {
+        const module = x.q.kind(d) == .module;
+        if (module) if (x.modules.get(d)) |r| return r;
+        const result = try effects.footprint(&x.q, d) orelse inherited: {
             var parent = x.q.parent(d);
             while (parent) |p| : (parent = x.q.parent(p)) {
                 if (x.q.kind(p) != .module) continue;
@@ -612,20 +634,16 @@ const Items = struct {
             }
             break :inherited .ordinary;
         };
-        try x.roles.put(x.a, d, result);
+        if (module) try x.modules.put(x.arena.allocator(), d, result);
         return result;
     }
 
     /// The path of an item, or nothing for one without a name.
-    fn path(x: *Items, d: Def) !S {
+    fn path(x: *Items, d: Def) Fault!S {
         if (d == Def.none or d.isMade() or x.q.text(x.q.name(d)).len == 0) return "";
-        var out: std.Io.Writer.Allocating = .init(x.a);
-        show.path(&out.writer, x.q, d) catch return error.OutOfMemory;
+        var out: std.Io.Writer.Allocating = .init(x.arena.allocator());
+        show.path(&out.writer, &x.q, d) catch return error.OutOfMemory;
         return out.written();
-    }
-
-    fn static(x: *Items, d: Def) S {
-        return if (d == Def.none) "memory" else x.q.text(x.q.name(d));
     }
 };
 
@@ -642,16 +660,20 @@ pub const Program = struct {
 /// The graph of a program whose crate is `root`: a harness, or a program that a test starts. `a` has it, and it stands
 /// for itself once `p` is gone.
 pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team) !Graph {
-    var timer = @import("../../accel/platform.zig").Timer.start();
+    var timer: Timer = .start();
     std.debug.assert(root.tests.len == root.cases.len);
     std.debug.assert(p.owners.len <= p.module.functions.items.len);
     const backing = @import("../../fast/general.zig").general;
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const work = arena.allocator();
-    var items: Items = .{ .a = work, .q = q };
+    const items = try work.alloc(Items, team.size());
+    for (items, 0..) |*x, lane| {
+        x.* = .{ .arena = .init(backing), .q = q.db.worker(undefined, @intCast(lane)) };
+    }
+    defer for (items) |*x| x.arena.deinit();
     var texts: Texts = .{ .a = work };
-    const g = try indexed(a, work, &items, root, p);
+    const g = try indexed(a, work, items, root, p, team, &timer);
     timer.lap("footprint index");
     const n = g.count();
     if (n >= walk.far) return error.TooManyFootprints;
@@ -673,11 +695,11 @@ pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team)
     if (failed) |x| return x.err;
     timer.lap("footprint nodes");
     var shared: ArrayList(walk.Named) = .empty;
-    for (g.spans, g.functions()..) |s, node| {
-        if (s.kind == .shared and try items.role(s.def) != .settled) {
-            parts.is[node].shared = true;
-            try shared.append(a, .{ .node = @intCast(node), .text = try texts.add(items.static(s.def)) });
-        }
+    for (g.spans, g.statics, g.functions()..) |s, role, node| {
+        if (s.kind != .shared or role == .settled) continue;
+        parts.is[node].shared = true;
+        const name = if (s.def == Def.none) "memory" else q.text(q.name(s.def));
+        try shared.append(a, .{ .node = @intCast(node), .text = try texts.add(name) });
     }
     const cases, const roots = try entries(a, &texts, q, root, p);
     const first, const edges = try joined(a, parts, team);
@@ -703,7 +725,15 @@ pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team)
     };
 }
 
-fn indexed(a: A, work: A, items: *Items, root: *const names.Crate, p: Program) !Module {
+fn indexed(
+    a: A,
+    work: A,
+    lanes: []Items,
+    root: *const names.Crate,
+    p: Program,
+    team: Team,
+    timer: *Timer,
+) !Module {
     const m = p.module;
     const spans = try work.dupe(Span, p.spans);
     mem.sortUnstable(Span, spans, {}, Span.less);
@@ -713,30 +743,43 @@ fn indexed(a: A, work: A, items: *Items, root: *const names.Crate, p: Program) !
             return x.rodata_offset < y.rodata_offset;
         }
     }.less);
-    const roles = try work.alloc(Role, p.owners.len);
+    // Many functions belong to one item, which is asked once.
+    var defs: std.AutoArrayHashMapUnmanaged(Def, void) = .empty;
     const owners = try a.alloc(u32, p.owners.len);
+    for (p.owners, owners) |d, *owner| owner.* = @intCast((try defs.getOrPut(work, d)).index);
+    const named = defs.count();
+    const places = try work.alloc(u32, spans.len);
+    for (spans, places) |s, *at| at.* = @intCast((try defs.getOrPut(work, s.def)).index);
+    const said = try work.alloc(Items.Said, defs.count());
+    timer.lap("footprint owners");
+    team.each(
+        said.len,
+        Items.All{ .lanes = lanes, .defs = defs.keys(), .said = said, .named = named },
+        Items.All.one,
+    );
+    for (said) |x| if (x.fault) |err| return err;
+    timer.lap("footprint items");
     var paths: ArrayList(S) = .empty;
     try paths.append(work, "");
-    var known: std.AutoHashMapUnmanaged(Def, u32) = .empty;
-    for (p.owners, roles, owners) |d, *role, *owner| {
-        role.* = try items.role(d);
-        const slot = try known.getOrPut(work, d);
-        if (!slot.found_existing) {
-            const path = try items.path(d);
-            slot.value_ptr.* = if (path.len == 0) 0 else @intCast(paths.items.len);
-            if (path.len != 0) try paths.append(work, path);
-        }
-        owner.* = slot.value_ptr.*;
+    const numbers = try work.alloc(u32, named);
+    for (numbers, said[0..named]) |*n, x| {
+        n.* = if (x.path.len == 0) 0 else @intCast(paths.items.len);
+        if (x.path.len != 0) try paths.append(work, x.path);
     }
-    const sentinels = try work.alloc(bool, spans.len);
-    for (sentinels, spans) |*to, s| to.* = try items.role(s.def) == .sentinel;
+    const roles = try work.alloc(Role, p.owners.len);
+    for (roles, owners) |*role, *owner| {
+        role.* = said[owner.*].role;
+        owner.* = numbers[owner.*];
+    }
+    const statics = try work.alloc(Role, spans.len);
+    for (statics, places) |*to, at| to.* = said[at].role;
     var g: Module = .{
         .m = m,
         .roles = roles,
         .owners = owners,
         .names = paths.items,
         .spans = spans,
-        .sentinels = sentinels,
+        .statics = statics,
         .threads = p.threads,
         .tables = tables,
         .child = root.harness == Def.none,
@@ -807,13 +850,4 @@ fn reasons(a: A, lanes: []const Lane, texts: *Texts) ![]const walk.Named {
         }
     }.less);
     return all.items;
-}
-
-/// All tests of a program, or its `main`, for one that nobody asks about again.
-pub fn of(a: A, q: *Worker, root: *const names.Crate, p: Program) ![]const Test {
-    const backing = @import("../../fast/general.zig").general;
-    var arena = std.heap.ArenaAllocator.init(backing);
-    defer arena.deinit();
-    const g = try graph(arena.allocator(), q, root, p, .{});
-    return g.describe(a, backing, .{}, null);
 }
