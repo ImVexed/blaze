@@ -65,6 +65,7 @@ const words = blk: {
         "no_std",
         "non_exhaustive",
         "panic_handler",
+        "panic_impl",
         "path",
         "prelude_import",
         "proc_macro",

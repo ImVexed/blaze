@@ -423,9 +423,9 @@ const Pages = struct {
 
 pub const Queue = struct {
     const keeps: reads.Keeps = .{
-        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "type_names", "validity" },
-        // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
-        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "unwinding" },
+        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "globals", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "routines", "solve_cache", "type_names", "validity" },
+        // Who asks what type an identity is of, or where a line is, touches `faulty`.
+        .unkept = &.{ "assembled", "foreign", "jobs", "locations", "mades", "sections", "type_ids", "unwinding" },
         // `known` decodes what is in `called`.
         .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "forms", "known", "nested", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
@@ -1533,7 +1533,7 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.{ .routine = routine });
         const asks = self.mute();
         defer self.asks = asks;
-        if (self.routines.contains(routine)) return;
+        if (self.routines.contains(routine)) return self.globals.read(self.q);
         const name = @tagName(routine);
         errdefer self.outside = true;
         if (try self.dispatch.routine(self, name)) |def| {

@@ -15,7 +15,8 @@ const intrinsics = @import("intrinsics.zig");
 const Interface = @import("../code/virtual.zig").Interface;
 const callable = @import("callable.zig");
 const linked = @import("linked.zig");
-const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
+const symbols = @import("../items/symbol.zig");
+const Symbol = symbols.Symbol;
 
 /// `def` is none when the program defines the symbol twice.
 const Provider = struct { def: Def, weak: bool };
@@ -38,15 +39,13 @@ pub fn linkage(q: *Worker, d: Def) Linkage {
 }
 
 /// The symbol that a function with a body defines for declarations elsewhere.
-fn defined(q: *Worker, d: Def) !?Symbol {
-    if (has(q, d, .panic_handler)) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
-    if (has(q, d, .rustc_std_internal_symbol)) return .{ .name = q.name(d), .kind = .internal };
-    return if (exported(q, d)) |name| .{ .name = name, .kind = .exported } else null;
+fn defined(q: *Worker, d: Def) ?Symbol {
+    return symbols.of(q.fact(d, .shell), d);
 }
 
 /// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
 pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
-    return q.fact(d, .shell).metadata.items[d.index].export_name orelse if (has(q, d, .no_mangle)) q.name(d) else null;
+    return symbols.exported(q.fact(d, .shell), d);
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
@@ -144,10 +143,13 @@ pub const Dispatch = struct {
     }
 
     fn index(self: *Dispatch, queue: anytype) !void {
-        // Any item of any crate could be a provider.
-        if (queue.q.reads) |r| r.touch(.faulty);
-        if (self.indexed) return;
         const q = queue.q;
+        queue.globals.read(q);
+        if (self.indexed) return;
+        // Those who ask have read all of it by one name.
+        const r = q.reads;
+        q.reads = null;
+        defer q.reads = r;
         // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
         var n = q.db.offsets.len;
         while (n != 0) {
@@ -167,7 +169,7 @@ pub const Dispatch = struct {
                     .item_static => |x| if (x.value == .none) continue,
                     else => continue,
                 }
-                const found = try defined(q, d) orelse continue;
+                const found = defined(q, d) orelse continue;
                 if (runtime == .other) continue;
                 const weak = linkage(q, d) == .weak;
                 const slot = try self.providers.getOrPut(queue.a, found);
@@ -218,7 +220,7 @@ pub const Dispatch = struct {
         if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn) return key;
         const replaceable: ?Symbol = if (q.node(f.def).item_fn.body == .none) null else blk: {
             if ((try self.marksOf(queue, f.def)).linkage != .weak) return key;
-            break :blk try defined(q, f.def) orelse return key;
+            break :blk defined(q, f.def) orelse return key;
         };
         if (replaceable == null) {
             const owner = q.parent(f.def) orelse return key;

@@ -230,6 +230,54 @@ test "rust.kept an instance with the identity or the name of a type is kept unti
     }
 }
 
+test "rust.kept an instance that names a symbol is kept until who defines the symbol changes" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[rustc_builtin_macro] macro_rules! global_asm { () => {} }
+        \\extern "C" { fn near(x: i32) -> i32; fn far(x: i32) -> i32; }
+        \\mod gives { #[unsafe(no_mangle)] extern "C" fn near(x: i32) -> i32 { x } }
+        \\fn asks(x: i32) -> i32 { unsafe { near(x) } }
+        \\fn leaves(x: i32) -> i32 { unsafe { far(x) } }
+        \\fn apart(x: i32) -> i32 { x + 1 }
+        \\fn start(x: i32) -> i32 { asks(x) + leaves(x) + apart(x) }
+        \\const N: i32 = 3;
+        \\
+    ;
+    const text_only = source ++ "global_asm!(\".globl far\", \"far:\", \"ret\");";
+    const with_item = source ++ "global_asm!(\".globl far\", \"far:\", \"mov eax, {}\", \"ret\", const N);";
+    for ([_]struct { S, S, S, S, u32 }{
+        .{ source, "fn apart", "/// Said.\nfn apart", "", 0 },
+        .{ source, "{ x + 1 }", "{ x + 2 }", "apart", 0 },
+        // No record is of a function with the convention of C.
+        .{ source, "-> i32 { x }", "-> i32 { x + 5 }", "", 0 },
+        .{ source, "fn apart", "mod also { #[unsafe(no_mangle)] extern \"C\" fn far(x: i32) -> i32 { x + 3 } } fn apart", "asks leaves", 0 },
+        .{ source, "#[unsafe(no_mangle)] extern", "extern", "asks leaves", 0 },
+        .{ source, "fn apart", "fn other() {} fn apart", "", 0 },
+        .{ source, source, text_only, "asks leaves", 0 },
+        .{ text_only, "{ x + 1 }", "{ x + 2 }", "apart", 0 },
+        .{ text_only, "\"ret\"", "\"nop\", \"ret\"", "asks leaves", 0 },
+        .{ with_item, "N: i32 = 3", "N: i32 = 4", "asks leaves", 2 },
+    }) |case| {
+        const before, const from, const to, const made, const lost = case;
+        errdefer std.debug.print("{s} -> {s}\n", .{ from, to });
+        try t.expectEqual(1, std.mem.count(u8, before, from));
+        const edited = try std.mem.replaceOwned(u8, a, before, from, to);
+        const first: Built = try .of(a, lease.pool, before, .{}, .asked);
+        const whole: Built = try .of(a, lease.pool, edited, .{}, .asked);
+        const again: Built = try .of(a, lease.pool, edited, first.left, .asked);
+        try t.expectEqual(lost, again.lost);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(made, again.made);
+        const back: Built = try .of(a, lease.pool, before, again.left, .asked);
+        try t.expectEqualSlices(u8, first.code, back.code);
+    }
+}
+
 test "rust.mono native program reads reject a reached edit and expose a missing owner" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();

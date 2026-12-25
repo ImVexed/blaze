@@ -9,6 +9,7 @@ const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const check = @import("../rust/check.zig");
 const reuse = @import("../rust/reuse.zig");
+const facts = @import("../rust/facts.zig");
 const verdicts = @import("verdicts.zig");
 const splice = @import("../rust/names/splice.zig");
 const library_names = @import("library_names.zig");
@@ -189,6 +190,8 @@ pub const Program = struct {
 
     /// What the index says else now, for impls and traits in bodies. An impl whose header has a fault says so in a new crate.
     fn renewed(a: A, backing: A, db: *session.Database, gone: []const session.Def, added: []const session.Def) ![]const @import("../rust/items/index.zig").Key {
+        // The key of the index for these is of all of them at once.
+        for ([_][]const session.Def{ gone, added }) |list| for (list) |d| if (facts.provides(db.crates.unkept[d.crate], d)) return no(191);
         var q = db.worker(a, 0);
         q.query_scratch = backing;
         defer @import("../rust/body/mod.zig").stored.release(&q);
@@ -579,6 +582,9 @@ test "rust.reuse a body with items of its own is edited in the image of a progra
         .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {const N:i32=5; before(); true}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
+        // Who defines a symbol counts for all that name one.
+        .{ .lib = head ++ "pub fn before()->i32 {#[unsafe(no_mangle)] extern \"C\" fn given()->i32 {3} 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
+        .{ .lib = same, .part = part, .edited = null, .faults = false },
         // An item that is left out only has to parse.
         .{ .lib = same ++ "\n#[cfg(any())] mod off { use super::*; fn one()->i32 {1} }", .part = part, .edited = null, .faults = false },
         .{ .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {true} fn two() {} }", .part = part, .edited = 0, .faults = false },

@@ -12,6 +12,8 @@ const Crate = @import("names/crate.zig").Crate;
 const Attrs = @import("names/attrs.zig").Attrs;
 const Part = @import("types/reads.zig").Part;
 const Bucket = @import("types/reads.zig").Bucket;
+const Key = @import("items/index.zig").Key;
+const symbol = @import("items/symbol.zig");
 const SelfKey = @import("types/query.zig").SelfKey;
 const Database = @import("session.zig").Database;
 const Team = @import("../fast/team.zig").Team;
@@ -230,11 +232,31 @@ pub const Facts = struct {
         return out.end();
     }
 
+    /// All of the program's own that `provides` a symbol, in the order that decides between two of them.
+    fn providers(f: *const Facts) u128 {
+        var out: Sink = .{};
+        for (f.db.crates.unkept[f.crates..]) |c| for (c.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .fn_ and kind != .static and kind != .global_asm) continue;
+            const d: Def = .{ .crate = @intCast(@backingInt(c.options.id)), .index = @intCast(i) };
+            const at = f.position(d).?;
+            // An edit took it out.
+            if (f.db.definitions[f.below + at] == Def.none or !provides(c, d)) continue;
+            out.wide(f.names[at]);
+            // The attributes, and the text of an assembly block.
+            out.wide(f.digests[at * parts + @backingInt(Part.shell)]);
+            // A declaration has the same attributes and defines nothing.
+            out.word(@intFromBool(f.digests[at * parts + @backingInt(Part.body)] != 0));
+        };
+        return out.end();
+    }
+
     /// By `bucketName`, what each bucket that has something of the program's own holds.
     pub fn buckets(f: *const Facts, a: A) A.Error!IdMap(u128, u128) {
         var out: IdMap(u128, u128) = .empty;
         const index = &f.db.index;
-        try out.ensureTotalCapacity(a, index.ranges.count());
+        try out.ensureTotalCapacity(a, index.ranges.count() + 1);
+        const all: Key = .providers;
+        out.putAssumeCapacity(f.bucketName(.{ all.owner, all.tag, all.payload, @backingInt(all.name) }), f.providers());
         var it = index.ranges.iterator();
         while (it.next()) |e| {
             var sum: Sink = .{};
@@ -247,6 +269,15 @@ pub const Facts = struct {
 };
 
 const none = std.math.maxInt(u32);
+
+/// Whether code can find what `d` defines by a symbol alone.
+pub fn provides(c: *const Crate, d: Def) bool {
+    return switch (c.column(d, .kind)) {
+        .fn_, .static => symbol.of(c, d) != null,
+        .global_asm => true,
+        else => false,
+    };
+}
 
 fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void {
     for (c.children(d)) |x| {

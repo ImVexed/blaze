@@ -820,6 +820,10 @@ pub fn Database(comptime Names: type) type {
             inline fn sought(q: *Q, key: idx.Key) void {
                 if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload, @backingInt(key.name) });
             }
+            /// Notes a question about what a symbol stands for, which any item of any crate can define.
+            pub fn readProviders(q: *Q) void {
+                q.sought(.providers);
+            }
             /// The impls that take any type.
             pub fn blanketImpls(q: *Q, home: ?ids.Crate, tr: Def) idx.ImplIterator {
                 q.sought(.keyed(tr, .any));
