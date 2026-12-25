@@ -357,6 +357,8 @@ const Source = struct {
 /// Stands for the front end, which gives a body the same row in each build.
 const Rows = struct {
     known: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Some have none, as those that a build made after it wrote the first file.
+    lacking: bool = false,
 
     fn of(rows: *Rows, a: A, m: *const ssa.Module) ![]u32 {
         const out = try a.alloc(u32, m.functions.items.len);
@@ -370,7 +372,7 @@ const Rows = struct {
             body.attrs = .{};
             const slot = try rows.known.getOrPut(t.allocator, ssa.digest.of(&body));
             if (!slot.found_existing) slot.value_ptr.* = rows.known.count();
-            to.* = slot.value_ptr.*;
+            to.* = if (rows.lacking and slot.value_ptr.* % 16 == 0) gone else slot.value_ptr.*;
         }
         return out;
     }
@@ -435,7 +437,7 @@ test "x86 a build that follows the last program gives the program of a build tha
         const r = random.random();
         var source: Source = try .init(storage.allocator(), r, 300, kind);
         const home = try dir.dir.realPathFileAlloc(t.io, ".", storage.allocator());
-        var rows: Rows = .{};
+        var rows: Rows = .{ .lacking = true };
         defer rows.known.deinit(t.allocator);
         for (0..40) |step| {
             errdefer debug.print("step {d}\n", .{step});

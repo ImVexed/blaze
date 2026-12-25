@@ -422,7 +422,7 @@ const Follow = struct {
                 const same = if (w.f.now(i)) |at|
                     old.same(&w.f.input.functions.items[at], w.rows[i])
                 else
-                    meta.eql(old, Known{});
+                    w.f.program.calls[i] == none and meta.eql(old, Known{});
                 if (!same) try out.append(general, @intCast(i));
             }
         }.one);
