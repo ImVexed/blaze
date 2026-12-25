@@ -92,15 +92,15 @@ pub const Growing = struct {
         );
     }
 
-    /// Gives the file its name. A reader sees the old one or the whole new one, whatever ends this process or the
-    /// machine.
-    pub fn publish(self: *Growing) !void {
+    /// Gives the file its name. A reader sees the old one or the whole new one, whatever ends this process, and with
+    /// `sync` also whatever ends the machine.
+    pub fn publish(self: *Growing, sync: publication.Sync) !void {
         if (os == .windows) return error.NoPreallocation;
         // On Darwin a barrier does not take along what only the memory has.
-        if (self.memory.len != 0) try posix.msync(self.memory, posix.MSF.ASYNC);
+        if (sync != .none and self.memory.len != 0) try posix.msync(self.memory, posix.MSF.ASYNC);
         self.unmap();
         try self.atomic.file.setLength(self.io, self.len);
-        try publication.replace(self.io, &self.atomic, true);
+        try publication.replace(self.io, &self.atomic, sync != .none);
     }
 };
 
@@ -150,7 +150,7 @@ test "store.growing_file what is added is in the file that gets the name" {
         }
         const want = try t.allocator.dupe(u8, file.bytes());
         defer t.allocator.free(want);
-        try file.publish();
+        try file.publish(if (expected == 1) .file else .none);
         const got = try tmp.dir.readFileAlloc(t.io, "f", t.allocator, .unlimited);
         defer t.allocator.free(got);
         try t.expectEqualSlices(u8, want, got);

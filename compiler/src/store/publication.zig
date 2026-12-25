@@ -10,7 +10,7 @@ const posix = std.posix;
 const windows = os == .windows;
 /// `file`: a power cut cannot leave the name with missing bytes. Use it when
 /// nothing checks the content on reading. It may still lose the whole write.
-const Sync = enum { none, file };
+pub const Sync = enum { none, file };
 const Options = struct {
     mode: enum { replace, immutable } = .replace,
     kind: union(enum) { data, private, executable, preserve: Io.File.Permissions } = .data,
