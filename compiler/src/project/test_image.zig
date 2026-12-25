@@ -10,7 +10,8 @@ const publication = @import("../store/publication.zig");
 const Witness = @import("files.zig").Witness;
 const Team = @import("../fast/team.zig").Team;
 const passed = @import("passed.zig");
-const Hash = std.crypto.hash.sha2.Sha256;
+const Hash = std.crypto.hash.Blake3;
+const general = @import("../fast/general.zig").general;
 const Key = [32]u8;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -73,21 +74,40 @@ pub const Output = struct {
     }
 
     /// `found` is what `archives.unresolved` left. The module has the code of the archives.
-    pub fn holds(o: *Output, a: A, io: Io, home: S, m: *const ssa.Module, names: []const S, target: executable.Target, entry: u32, found: archives.Found) !bool {
+    pub fn holds(o: *Output, a: A, io: Io, home: S, m: *const ssa.Module, names: []const S, target: executable.Target, entry: u32, found: archives.Found, team: Team) !bool {
         var timer = @import("../accel/platform.zig").Timer.start();
         var h = Hash.init(.{});
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
         h.update(&@import("sources").native);
-        add(&h, .{ target, target.features(), o.goal, o.name, entry, names, found.libraries.keys(), found.needed.items });
+        add(&h, .{ target, target.features(), o.goal, o.name, entry, found.libraries.keys(), found.needed.items });
+        h.update(&try digestOf(names, team));
+        h.update(&try digestOf(m.functions.items, team));
         // The map is only an index into extern_syms.
         inline for (comptime std.meta.fieldNames(ssa.Module)) |field| {
-            if (comptime !std.mem.eql(u8, field, "extern_sym_map")) add(&h, @field(m, field));
+            if (comptime !std.mem.eql(u8, field, "extern_sym_map") and !std.mem.eql(u8, field, "functions")) add(&h, @field(m, field));
         }
         h.final(&o.key);
         timer.lap("native module key");
         defer timer.report("native verify image");
         try o.locate(a, home);
         return o.verify(a, io);
+    }
+
+    /// A program can have a million functions, so each of `items` has a digest of its own.
+    fn digestOf(items: anytype, team: Team) !Key {
+        const each = try general.alloc(Key, items.len);
+        defer general.free(each);
+        const Lists = struct { items: @TypeOf(items), each: []Key };
+        team.each(items.len, Lists{ .items = items, .each = each }, struct {
+            fn one(x: Lists, _: usize, i: usize) void {
+                var h = Hash.init(.{});
+                add(&h, x.items[i]);
+                h.final(&x.each[i]);
+            }
+        }.one);
+        var out: Key = undefined;
+        Hash.hash(std.mem.sliceAsBytes(each), &out, .{});
+        return out;
     }
 
     fn locate(o: *Output, a: A, home: S) !void {
@@ -114,7 +134,9 @@ pub const Output = struct {
         h.update(&o.key);
         add(&h, details);
         h.update(bytes);
-        return h.finalResult();
+        var out: Key = undefined;
+        h.final(&out);
+        return out;
     }
 
     fn writeMap(o: Output, a: A, io: Io, image: *const executable.Image, bytes: S) !void {
@@ -153,9 +175,9 @@ test "rust.mono native test image checks all data, names and published bytes" {
     var needed: std.ArrayList(archives.Needed) = .empty;
     var found: archives.Found = .{ .archives = &.{}, .libraries = &libraries, .crates = &.{}, .needed = &needed, .dirs = &.{} };
     out.linked = found.digest();
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found, .{}));
     try out.write(a, t.io, &image, entry);
-    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
+    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry, found, .{}));
     const tests = [_]Test{.{ .path = "one", .key = @splat(0xff), .outside = "clock", .group = 1 }};
     try out.remember(a, t.io, home, target, @splat(3), &tests, &m, &.{});
     try out.write(a, t.io, &image, entry);
@@ -184,18 +206,21 @@ test "rust.mono native test image checks all data, names and published bytes" {
     try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null, .{}) == null);
     try out.remember(a, t.io, home, target, @splat(3), &tests, &m, &.{});
     try out.write(a, t.io, &image, entry);
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found, .{}));
     try out.write(a, t.io, &image, entry);
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{"renamed"}, target, entry, found));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{"renamed"}, target, entry, found, .{}));
+    m.functions.items[0].ret_type = .u32;
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found, .{}));
+    m.functions.items[0].ret_type = .u64;
     try m.rodata.append(a, 1);
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found, .{}));
     m.rodata.clearRetainingCapacity();
     try libraries.put(a, "libx.so", {});
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found, .{}));
     libraries.clearRetainingCapacity();
-    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
+    try t.expect(try out.holds(a, t.io, home, &m, &.{}, target, entry, found, .{}));
     const file = try tmp.dir.openFile(t.io, "program", .{ .mode = .read_write });
     defer file.close(t.io);
     try file.writePositionalAll(t.io, "torn", 0);
-    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
+    try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found, .{}));
 }

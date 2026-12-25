@@ -17,6 +17,9 @@ pub fn finish(h: *Hash) Digest {
 pub fn of(io: std.Io, dir: std.Io.Dir, path: []const u8) !Digest {
     const file = try dir.openFile(io, path, .{ .follow_symlinks = false });
     defer file.close(io);
+    return ofOpen(io, file);
+}
+pub fn ofOpen(io: std.Io, file: std.Io.File) !Digest {
     var h = Hash.init(.{});
     var buf: [32768]u8 = undefined;
     var offset: u64 = 0;
