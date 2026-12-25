@@ -910,7 +910,11 @@ pub const Follow = struct {
         @memset(standing, no_row);
         var all: Each = .{ .f = f, .p = p, .standing = standing };
         f.pool.parallelFor(f.from.len, &all, Each.one);
-        if (all.faulty.load(.monotonic)) return nameless;
+        switch (all.wrong.load(.monotonic)) {
+            .nothing => {},
+            .names => return nameless,
+            .code => return "the code of a function in the file is damaged",
+        }
         k.followed = used;
         k.standing = .{ .rows = standing, .numbers = if (map) |m| try copy(a, &m.numbers) else null };
         k.numbers = p.id;
@@ -931,7 +935,7 @@ pub const Follow = struct {
         f: *const Follow,
         p: *const Program,
         standing: []u32,
-        faulty: std.atomic.Value(bool) = .init(false),
+        wrong: std.atomic.Value(enum(u8) { nothing, names, code }) = .init(.nothing),
 
         fn one(e: *Each, i: usize, _: *work.WorkerCtx) void {
             const f = e.f;
@@ -941,8 +945,8 @@ pub const Follow = struct {
             const to = &f.queue.out.module.functions.items[n];
             var other = from.kind != .first;
             if (from.kind == .first) {
-                // `choose` found its row, and the file was read when it was opened.
-                to.* = f.k.function(.{ .file = 0, .row = @intCast(from.at) }).?;
+                to.* = f.k.function(.{ .file = 0, .row = @intCast(from.at) }) orelse
+                    return e.wrong.store(.code, .monotonic);
                 for (f.movedOf(@intCast(i))) |x| {
                     const own = record.numberAt(to, x.at);
                     if (own.* == x.to) continue;
@@ -955,7 +959,7 @@ pub const Follow = struct {
                 to.system_heap = e.p.attrs[i].heap;
             }
             if (e.p.map) |*m| {
-                m.body(to) catch return e.faulty.store(true, .monotonic);
+                m.body(to) catch return e.wrong.store(.names, .monotonic);
             }
             if (!other) e.standing[i] = @intCast(from.at);
         }

@@ -37,6 +37,7 @@ const fmt = std.fmt;
 const fs = std.fs;
 const heap = std.heap;
 const meta = std.meta;
+const kept = @import("../rust/kept.zig");
 
 /// A file that the check read, or did not find.
 const File = struct { path: S, is: ?files.Witness.Identity };
@@ -666,7 +667,7 @@ const Rig = struct {
     }
 
     /// What an edit brought up to date is what somebody finds who reads all.
-    fn expectKnown(a: A, k: *@import("../rust/kept.zig").Kept, team: @import("../fast/team.zig").Team) !void {
+    fn expectKnown(a: A, k: *kept.Kept, team: @import("../fast/team.zig").Team) !void {
         const f = &k.reuse.facts;
         const whole = try f.buckets(a);
         const known = try k.known();
@@ -700,7 +701,7 @@ const Rig = struct {
         const kept_ = if (place) |x|
             x.kept
         else
-            try @import("../rust/kept.zig").Kept.open(mem, mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{
+            try kept.Kept.open(mem, mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{
                 .pool = rig.pool,
             });
         defer if (place == null) kept_.close();
@@ -740,6 +741,29 @@ const Rig = struct {
             try t.expectEqual(0, shelf.?.room.capacity());
             try rig.native(a, mem, &product);
         }
+    }
+
+    /// Changes a byte of each body in the first file of instances.
+    fn damage(rig: Rig, a: A) !void {
+        const store = try fs.path.join(a, &.{ rig.root, ".blaze", "store" });
+        var dir = try Io.Dir.cwd().openDir(t.io, store, .{ .iterate = true });
+        defer dir.close(t.io);
+        var walker = try dir.walk(a);
+        defer walker.deinit();
+        var found: usize = 0;
+        while (try walker.next(t.io)) |e| {
+            if (!std.mem.startsWith(u8, e.path, "instances") or e.kind != .file) continue;
+            const name = e.basename;
+            if (std.mem.endsWith(u8, name, "-since") or std.mem.find(u8, name, "-program") != null) continue;
+            const bytes = try dir.readFileAlloc(t.io, e.path, a, .limited(1 << 30));
+            const aligned = try a.alignedAlloc(u8, .@"16", bytes.len);
+            @memcpy(aligned, bytes);
+            const part: kept.Kept.Part = .of(aligned);
+            for (part.places) |x| @constCast(part.code)[@intCast(x.at + x.len - 1)] ^= 1;
+            try dir.writeFile(t.io, .{ .sub_path = e.path, .data = aligned });
+            found += part.places.len;
+        }
+        try t.expect(found > 1);
     }
 
     /// The native part makes only the functions that this build has in no row, and those that see them.
@@ -1437,6 +1461,43 @@ test "rust.reuse a build follows the last program" {
             try t.expect(std.mem.eql(u8, last.code, again.code) and std.mem.eql(u8, last.data, again.data));
         }
         last = again;
+    }
+}
+
+test "rust.reuse a build makes the functions again whose code in the file is damaged" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::a(x) + app::b() }",
+    });
+    for ([_]S{ "1", "2", "3", "4" }, 0..) |body, n| {
+        errdefer debug.print("step {d}\n", .{n});
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "pub fn a(x:i32)->i32 {{x+77}} pub fn b()->i32 {{{s}}}", .{body}),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqualStrings(
+            ([_]S{
+                "nobody kept the last program",
+                "followed",
+                "the code of a function in the file is damaged",
+                "followed",
+            })[n],
+            again.walked orelse "followed",
+        );
+        if (n == 1) try rig.damage(a);
     }
 }
 
