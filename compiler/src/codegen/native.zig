@@ -247,6 +247,59 @@ test "rust.mono native files reject damage and other targets and keep only the e
         try t.expectEqual(0, hits);
     }
 }
+
+test "rust.mono native functions stay in the store when a backend numbers their calls anew" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for (executable.Target.systems) |target| for ([_]bool{ false, true }) |tail| {
+        errdefer std.debug.print("{t}, tail {}\n", .{ target, tail });
+        const home = try std.fs.path.join(a, &.{ root, @tagName(target), if (tail) "tail" else "last" });
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        // `low_parts` writes the mask in more instructions.
+        const mask = try b.sub(try b.shl(try b.constU64(1), try b.param(1)), try b.constU64(1));
+        const low = try b.bitAnd(try b.param(0), mask);
+        const one = try b.call(1, .u64, &.{low});
+        const two = try b.call(2, .u64, &.{one});
+        if (tail) try b.tailRet(two) else try b.ret(try b.add(one, two));
+        _ = try m.addFunction(a, try b.finish());
+        for (1..4) |i| {
+            var leaf = try ssa.SsaBuilder.init(a, "", &.{.u64}, .u64);
+            defer leaf.deinit();
+            leaf.switchToBlock(try leaf.createBlock());
+            try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(i)));
+            _ = try m.addFunction(a, try leaf.finish());
+        }
+        const caller = &m.functions.items[0];
+        const first = std.mem.findScalar(ssa.Op, caller.insts.items(.op), .call).?;
+        const second = std.mem.findScalarPos(ssa.Op, caller.insts.items(.op), first + 1, .call).?;
+        // What the two call. One function twice is other code: it can keep less for them.
+        for ([_]struct { callees: [2]u32, hits: usize }{
+            .{ .callees = .{ 1, 2 }, .hits = 0 },
+            .{ .callees = .{ 1, 2 }, .hits = 4 },
+            .{ .callees = .{ 2, 3 }, .hits = 4 },
+            .{ .callees = .{ 3, 1 }, .hits = 4 },
+            .{ .callees = .{ 2, 2 }, .hits = 3 },
+            .{ .callees = .{ 3, 3 }, .hits = 4 },
+        }) |case| {
+            errdefer std.debug.print("calls {any}\n", .{case.callees});
+            for ([_]usize{ first, second }, case.callees) |at, id| caller.insts.items(.aux)[at] = id;
+            var hits: usize = 0;
+            const kept = try compile(a, t.io, home, target, &m, &hits);
+            try t.expectEqual(case.hits, hits);
+            const fresh = try emit(a, target, &m, .build);
+            try t.expectEqualSlices(u8, try fresh.link(a, 0, "m"), try kept.link(a, 0, "m"));
+        }
+    };
+}
+
 pub const Goal = saved.Goal;
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.

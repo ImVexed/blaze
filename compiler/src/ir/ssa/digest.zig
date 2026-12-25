@@ -61,7 +61,7 @@ pub fn add(h: anytype, x: anytype) void {
 
 const Instructions = @FieldType(ssa.Function, "insts");
 
-/// Only the native store rebinds direct calls by instruction on read.
+/// All but which functions the calls name, for the native store.
 pub fn nativeBody(h: anytype, f: ssa.Function) void {
     inline for (comptime std.meta.fieldNames(ssa.Function)) |name| {
         if (comptime std.mem.eql(u8, name, "name")) continue;

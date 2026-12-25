@@ -9,6 +9,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
 
+const Callees = @import("common.zig").Callees;
 const pack = @import("pack.zig");
 pub const Goal = pack.Goal;
 pub const Options = pack.Options;
@@ -82,7 +83,9 @@ pub const Store = struct {
         var batch: pack.Batch = .{ .domain = s.pack.domain };
         for (order) |i| {
             std.debug.assert(i < m.functions.items.len);
-            const key = s.keyOf(&m.functions.items[i], masks) orelse continue;
+            var callees: Callees = try .of(a, &m.functions.items[i]);
+            defer callees.deinit(a);
+            const key = s.keyOf(&m.functions.items[i], callees, masks) orelse continue;
             if (!s.pack.rows.contains(key)) try batch.want(a, key);
         }
         return batch;
@@ -91,32 +94,47 @@ pub const Store = struct {
     /// Called by disjoint jobs after inlining, vectorization and publication
     /// of the exact callee masks seen by this allocation. Numbers in the SSA
     /// for direct calls are rebound before the merge resolves addresses.
-    fn keyOf(s: *const Store, f: *const ssa.Function, masks: ?[]const u32) ?pack.Key {
+    fn keyOf(s: *const Store, f: *const ssa.Function, callees: Callees, masks: ?[]const u32) ?pack.Key {
         if (f.machine != null) return null;
         var h = Hash.init(.{});
         var body = f.*;
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
         ssa.digest.nativeBody(&h, body);
-        if (masks) |table| {
-            for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) {
-                if (id >= table.len) return null;
-                add(&h, table[id]);
-            };
-        }
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) add(&h, callees.place(id).?);
+        if (masks) |table| for (callees.list.items) |id| {
+            if (id >= table.len) return null;
+            add(&h, table[id]);
+        };
         return h.finalResult();
     }
 
     pub fn take(s: *Store, a: A, i: usize, f: *const ssa.Function, masks: ?[]const u32, result: anytype) A.Error!bool {
-        const key = s.keyOf(f, masks) orelse return false;
+        var callees: Callees = try .of(a, f);
+        defer callees.deinit(a);
+        const key = s.keyOf(f, callees, masks) orelse return false;
         var r = s.pack.lookup(i, key) orelse return false;
         const T = std.meta.Child(@TypeOf(result));
         const x = r.one(a, T.Saved) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.OutOfStep => return false,
+            error.OutOfStep => {
+                s.pack.refuse(i);
+                return false;
+            },
         };
-        if (!x.rebind(f)) return false;
+        if (!x.rebind(callees)) {
+            s.pack.refuse(i);
+            return false;
+        }
         result.restore(x);
         return true;
+    }
+
+    /// Names the callees of code that was not in the store, for `take`.
+    pub fn place(s: *const Store, a: A, i: usize, f: *const ssa.Function, result: anytype) A.Error!void {
+        if (s.pack.keys[i] == null) return;
+        var callees: Callees = try .of(a, f);
+        defer callees.deinit(a);
+        result.place(callees);
     }
 
     /// After all checks and before addresses are written into the patches.

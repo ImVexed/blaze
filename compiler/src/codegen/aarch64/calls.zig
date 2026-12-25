@@ -160,7 +160,7 @@ pub fn call(self: Calls, i: ValueId, target: Target, allocation: *const regalloc
         switch (target) {
             .indirect => try self.code.append(self.allocator, enc.br(SCR1)),
             .direct => |callee| {
-                try call_patches.append(patch_allocator, .{ .word_idx = @intCast(self.code.items.len), .callee = callee, .site = i });
+                try call_patches.append(patch_allocator, .{ .word_idx = @intCast(self.code.items.len), .callee = callee });
                 try self.code.append(self.allocator, enc.b(1));
             },
         }
@@ -171,7 +171,7 @@ pub fn call(self: Calls, i: ValueId, target: Target, allocation: *const regalloc
         .direct => |callee| {
             const patch_idx: u32 = @intCast(self.code.items.len);
             try self.code.append(self.allocator, enc.NOP);
-            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee, .site = i });
+            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
         },
     }
     if (self.func.unwinds(i)) {
