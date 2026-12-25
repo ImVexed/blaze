@@ -1028,6 +1028,14 @@ fn ArchConfig(comptime win: bool) type {
         }
 
         pub const REMAT_CONSTANTS = true;
+        /// Whether the next instruction reads the answer of comparison `v` from the flags. `v` has no other reader.
+        pub fn inFlags(f: *const ssa.Function, v: u32) bool {
+            if (v + 1 == f.insts.len or condition(f.insts.items(.op)[v]) == null) return false;
+            const next = f.insts.get(v + 1);
+            return next.lhs == v and
+                (next.op == .branch or (next.op == .select and next.rhs != v and next.aux != v));
+        }
+
         /// Whether an instruction writes its result over its left operand, or over either of two that can change places,
         /// or a choice over its second value. `lea` adds, and `imul` multiplies by a constant, into another register.
         pub fn writesOver(f: *const ssa.Function, i: usize) bool {

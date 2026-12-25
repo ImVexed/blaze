@@ -1078,3 +1078,35 @@ test "x86 a choice goes over the value that it keeps where its condition does no
         try testing.expectEqual(@as(u64, 6 ^ 5), run(9, 5, 6));
     }
 }
+
+test "x86 a comparison that only a branch or a choice reads takes no register" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "clamp", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const small = try b.createBlock();
+    const large = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const r = try b.param(2);
+    try b.branch(try b.cmp(.cmp_ult, p, q), small, large);
+    b.switchToBlock(small);
+    try b.ret(q);
+    b.switchToBlock(large);
+    const best = try b.select(.u64, try b.cmp(.cmp_ult, p, r), p, r);
+    try b.ret(best);
+    for ([_]ssa.BlockId{ entry, small, large }) |block| try b.sealBlock(block);
+    _ = try m.addFunction(a, try b.finish());
+    var code = try x.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = code.functionBytes(0) };
+    var moves: usize = 0;
+    var pos: u32 = 0;
+    while (pos < decoder.code.len) : (pos = decoder.decode(pos).?.next) {
+        moves += @intFromBool(decoder.decode(pos).?.kind == .move);
+    }
+    // Only those into the register of the result. No parameter makes room for an answer.
+    try testing.expectEqual(2, moves);
+}
