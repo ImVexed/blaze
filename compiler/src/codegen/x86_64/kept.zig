@@ -228,6 +228,8 @@ pub const Session = struct {
         lower: module.CompileFn,
         vectors: bool,
     ) !?Followed {
+        // What a callee loses is part of the code of its callers now, and nothing here follows that yet.
+        if (!mode.isSfi()) return null;
         const functions = input.functions.items;
         const count = s.origin.rows.len;
         const old = try s.open(a, team, count) orelse return null;
@@ -268,7 +270,7 @@ pub const Session = struct {
         for (functions, 0..) |*x, i| {
             if (x.machine != null and (stays == null or stays.?.functions[i])) {
                 var code: module.FunctionCode = .{};
-                code.frame = try lower(a, x, mode, &code, null);
+                code.frame = try lower(a, x, mode, null, &code, null);
                 try f.program.put(a, i, true, &code);
             }
         }
@@ -540,7 +542,7 @@ const Follow = struct {
             lower: module.CompileFn,
 
             fn one(w: *const @This(), _: usize, i: usize) void {
-                module.lowerInto(general, w.m, &w.list[i].function, w.mode, w.lower, &w.results[i], null) catch |err| {
+                module.lowerInto(general, w.m, &w.list[i].function, w.mode, null, w.lower, &w.results[i], null) catch |err| {
                     w.results[i].frame = err;
                 };
             }

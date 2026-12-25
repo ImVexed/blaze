@@ -8,11 +8,13 @@ const tables = @import("../unwind_tables.zig");
 const work_pool = @import("../../fast/work_pool.zig");
 const Team = @import("../../fast/team.zig").Team;
 const Bodies = @import("../bodies.zig").Bodies;
+const decode = @import("regalloc_decode.zig");
 const Moves = @import("../../ir/opt.zig").reached.Moves;
 const program = @import("program.zig");
 const Program = program.Program;
 const x86 = @import("../x86_64.zig");
 const CodegenMode = x86.CodegenMode;
+const frequency = ssa.frequency;
 const explain = @import("../../ir/explain.zig");
 const ArrayList = std.ArrayList;
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
@@ -79,6 +81,11 @@ pub const CompiledModule = struct {
 /// The bytes that the address of a thread-local takes, whatever the system: Windows needs all of them.
 /// The code there may change rcx and the flags, and leaves the address in rax.
 pub const thread_site = 26;
+const thread_lost: u32 = (1 << 0) | (1 << 1);
+
+pub fn fullCallerSaved(mode: CodegenMode) u32 {
+    return ssa.convention.of(if (mode == .native_windows) .win64 else .sysv).clobbers.gp;
+}
 
 const Bytes = ArrayListUnmanaged(u8);
 // The patch index counts output elements (bytes here, u32 words on Arm).
@@ -156,12 +163,34 @@ pub const FunctionCode = struct {
             .unwinding = if (x.unwinding) |u| u.unpack() else null,
         };
     }
+
+    /// The registers that this body loses for its caller, if it calls nothing.
+    fn summarize(r: *const FunctionCode, full_mask: u32) u32 {
+        // A return through a landing pad passed the unwinder, which keeps no volatile registers.
+        if (r.bytes.items.len == 0 or r.landings.items.len != 0) return full_mask;
+        for (r.refs.items) |ref| {
+            if (ref == .external) return full_mask;
+        }
+        var mask = decode.clobberMask(r.bytes.items, r.refs.items, full_mask);
+        for (r.refs.items) |ref| switch (ref) {
+            .call => return full_mask,
+            .global => |p| if (p.target == .thread) {
+                mask |= thread_lost;
+            } else {
+                mask |= @as(u32, 1) << p.rd;
+            },
+            inline .function, .data => |p| mask |= @as(u32, 1) << p.rd,
+            .external => unreachable,
+        };
+        return mask & full_mask;
+    }
 };
 
 pub const CompileFn = *const fn (
     Allocator,
     *const ssa.Function,
     CodegenMode,
+    ?[]const u32,
     *FunctionCode,
     ?*explain.Trace,
 ) CodegenError!u32;
@@ -175,6 +204,8 @@ const Batch = struct {
     results: []FunctionCode,
     order: []u32,
     lower: CompileFn,
+    /// By function, what a call of it loses.
+    masks: ?[]const u32,
     store: ?*saved.Store,
     /// Of the results.
     backing: Allocator,
@@ -187,8 +218,8 @@ const Batch = struct {
         return self.function(i).insts.len > self.function(j).insts.len;
     }
 
+    /// Makes the code of the groups in `order`.
     fn all(self: *const Batch, team: Team) void {
-        for (self.order, 0..) |*group, i| group.* = @intCast(i);
         mem.sortUnstable(u32, self.order, self, heavier);
         team.few(self.order.len, self, run);
     }
@@ -207,13 +238,14 @@ const Batch = struct {
             var callees: common.Callees = .{};
             defer callees.deinit(general);
             try callees.read(general, f);
-            if (try store.take(self.backing, group, f, callees, null, result)) return;
+            if (try store.take(self.backing, group, f, callees, self.masks, result)) return;
         }
         return lowerInto(
             self.backing,
             self.module,
             f,
             self.mode,
+            self.masks,
             self.lower,
             result,
             explain.Trace.get(self.module, self.bodies.first[group]),
@@ -221,17 +253,23 @@ const Batch = struct {
     }
 };
 
+fn leaf(f: *const ssa.Function) bool {
+    for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return false;
+    return true;
+}
+
 /// Makes the code of one function of `m`. `a` can be used by many threads if they do this at once.
 pub fn lowerInto(
     a: Allocator,
     m: *const ssa.Module,
     f: *const ssa.Function,
     mode: CodegenMode,
+    masks: ?[]const u32,
     lower: CompileFn,
     result: *FunctionCode,
     trace: ?*explain.Trace,
 ) CodegenError!void {
-    result.frame = try lower(a, f, mode, result, trace);
+    result.frame = try lower(a, f, mode, masks, result, trace);
     // Compiled C has no instructions here, and names its callees by their numbers.
     if (f.machine == null) {
         var callees: common.Callees = .{};
@@ -413,6 +451,8 @@ pub const With = struct {
     moves: ?*const Moves = null,
     /// Keeps the program for the next build.
     keep: ?struct { of: *LastProgram, original: *const ssa.Module } = null,
+    /// Every callee loses all that its convention lets it.
+    full_abi: bool = false,
 };
 const LastProgram = @import("kept.zig").Session;
 
@@ -447,25 +487,66 @@ fn generate(
     store: ?*saved.Store,
     with: With,
 ) CodegenError!Program {
-    const bodies: Bodies = try .of(a, team, m);
+    var bodies: Bodies = try .of(a, team, m);
     defer bodies.deinit(a);
-    const results = try a.alloc(FunctionCode, bodies.first.len);
-    defer a.free(results);
-    @memset(results, .{});
+    const functions = m.functions.items;
     const backing = if (team.pool != null) general else a;
-    defer for (results) |*result| result.deinit(backing);
-    const order = try a.alloc(u32, results.len);
-    defer a.free(order);
-    const batch: Batch = .{
+    var results: []FunctionCode = try a.alloc(FunctionCode, bodies.first.len);
+    defer {
+        for (results) |*result| result.deinit(backing);
+        a.free(results);
+    }
+    @memset(results, .{});
+    var order: ArrayList(u32) = .empty;
+    defer order.deinit(a);
+    const masks: ?[]u32 = if (mode.isSfi() or with.full_abi) null else try a.alloc(u32, functions.len);
+    defer if (masks) |table| a.free(table);
+    var batch: Batch = .{
         .store = store,
         .module = m,
         .bodies = bodies,
         .mode = mode,
+        .masks = masks,
         .results = results,
-        .order = order,
+        .order = &.{},
         .lower = lower,
         .backing = backing,
     };
+    if (masks) |table| {
+        const full = fullCallerSaved(mode);
+        for (table, functions) |*mask, *f| {
+            mask.* = full | if (f.attrs.cold or f.attrs.noreturn_) frequency.rare else 0;
+        }
+        // What calls nothing comes first, because its callers can keep what it leaves alone. All others can lose
+        // everything.
+        for (0..bodies.first.len) |group| if (leaf(batch.function(group))) try order.append(a, @intCast(group));
+        batch.order = order.items;
+        batch.all(team);
+        const lost = try a.alloc(u32, bodies.first.len);
+        defer a.free(lost);
+        @memset(lost, full);
+        for (order.items) |group| {
+            const f = batch.function(group);
+            const result = &results[group];
+            if (f.machine == null and f.convention == .system and !std.meta.isError(result.frame)) {
+                lost[group] = result.summarize(full);
+            }
+        }
+        for (table, bodies.group) |*mask, group| if (group != Bodies.none) {
+            mask.* = mask.* & frequency.rare | lost[group];
+        };
+        const before = results.len;
+        try bodies.part(a, team, m, table);
+        results = try a.realloc(results, bodies.first.len);
+        @memset(results[before..], .{});
+        batch.bodies = bodies;
+        batch.results = results;
+        order.clearRetainingCapacity();
+        for (0..results.len) |group| {
+            if (group >= before or !leaf(batch.function(group))) try order.append(a, @intCast(group));
+        }
+    } else for (0..results.len) |group| try order.append(a, @intCast(group));
+    batch.order = order.items;
     batch.all(team);
     // The first function with an error names it, whatever the order of the workers.
     for (bodies.group) |group| {
