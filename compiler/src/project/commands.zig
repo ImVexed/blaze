@@ -2110,7 +2110,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const symbols = measured.symbols;
     if (if (early) place.?.kept.proof else null) |proof| {
         try dest.?.remember(a, io, home, target, proof, tests, &product.module, linked.needed.items[sought..]);
-    } else if (dest) |d| if (optimization.inventory == null and try d.holds(a, io, home, &product.module, symbols, target, product.entry, linked)) {
+    } else if (dest) |d| if (optimization.inventory == null and try d.holds(a, io, home, &product.module, symbols, target, product.entry, linked, team)) {
         if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module, linked.libraries.keys())) {
             if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
             return .{ .tests = tests, .reach = reach, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
