@@ -254,6 +254,16 @@ const Reader = struct {
         return ((r.rex orelse 0) >> k & 1) << 3;
     }
 
+    /// Whether `movzx` of the low byte of `reg` into the same register comes next, which is read then.
+    fn widens(r: *Reader, reg: u8) bool {
+        const high = reg >> 3;
+        const both = [_]u8{ 0x40 | high << 2 | high, 0x0f, 0xb6, 0xc0 | (reg & 7) << 3 | (reg & 7) };
+        const wanted: []const u8 = if (reg >= 4) &both else both[1..];
+        if (!std.mem.startsWith(u8, r.code[r.at..], wanted)) return false;
+        r.at += @intCast(wanted.len);
+        return true;
+    }
+
     fn branch(r: *Reader, comptime T: type) i64 {
         const delta: i64 = r.int(T);
         return @as(i64, r.at) + delta;
@@ -597,7 +607,9 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x90...0x9f => {
             if (m.rm == NO) return null;
             const to = low8(r, m.rm);
-            return .{ .kind = .op, .rd = to, .a = to, .flags_in = true };
+            // The rest of the register stays, unless `movzx` clears it at once: then both are one step.
+            const whole = r.widens(to);
+            return .{ .kind = .op, .rd = to, .a = if (whole) NO else to, .flags_in = true };
         },
         0xaf => return if (m.rm == NO or gpr(m.reg) == SP)
             null

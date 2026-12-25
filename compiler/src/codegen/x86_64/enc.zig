@@ -201,6 +201,17 @@ pub fn imulImm64(b: Buf, a: Allocator, dst: Reg, src: Reg, v: i32) !void {
     }
 }
 
+/// Writes 1 where `cc` holds and else 0: `setcc` into the low byte of `dst`, and `movzx` over the whole register.
+pub fn setReg64(b: Buf, a: Allocator, cc: Cond, dst: Reg) !void {
+    const byte = low(dst);
+    // Without a prefix 4 to 7 name the second bytes of the first four registers.
+    const high = num(dst) >> 3;
+    if (num(dst) >= 4) try b.append(a, 0x40 | high);
+    try b.appendSlice(a, &.{ 0x0f, 0x90 | @as(u8, @backingInt(cc)), 0xc0 | byte });
+    if (num(dst) >= 4) try b.append(a, 0x40 | high << 2 | high);
+    try b.appendSlice(a, &.{ 0x0f, 0xb6, 0xc0 | byte << 3 | byte });
+}
+
 pub fn cmovReg64(b: Buf, a: Allocator, cc: Cond, dst: Reg, src: Reg) !void {
     try rex(b, a, true, num(dst), 0, num(src), false);
     try b.appendSlice(a, &.{ 0x0f, 0x40 | @as(u8, @backingInt(cc)), 0xc0 | (low(dst) << 3) | low(src) });

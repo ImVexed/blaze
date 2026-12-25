@@ -1011,3 +1011,39 @@ test "x86 a loop goes round with one jump, and what follows a block needs none" 
     };
     try testing.expectEqual([2]usize{ 0, 2 }, count);
 }
+
+test "x86 the answer of a comparison is a number without a jump, in every register" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "answers", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const ops = [_]ssa.Op{ .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule };
+    var answers: [12]ssa.ValueId = undefined;
+    for (&answers, 0..) |*to, i| {
+        to.* = if (i < 6) try b.cmp(ops[i], p, q) else try b.cmp(ops[i - 6], q, p);
+    }
+    var all = try b.constU64(0);
+    for (answers) |one| all = try b.add(try b.shl(all, try b.constU64(1)), one);
+    try b.ret(all);
+    _ = try m.addFunction(a, try b.finish());
+    var code = try x.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = code.functionBytes(0) };
+    var pos: u32 = 0;
+    while (pos < decoder.code.len) : (pos = decoder.decode(pos).?.next) {
+        try testing.expect(decoder.decode(pos).?.kind != .cond);
+    }
+    if (comptime live_x86) {
+        var arena = try JitArena.load(a, &code);
+        defer arena.deinit();
+        const run = try arena.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+        try testing.expectEqual(0b100101100101, run(7, 7));
+        // As signed words the first is less, as unsigned ones the second.
+        const least = @as(u64, 1) << 63;
+        try testing.expectEqual(0b011100010011, run(least, 1));
+        try testing.expectEqual(0b010011011100, run(1, least));
+    }
+}

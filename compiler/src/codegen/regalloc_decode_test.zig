@@ -125,7 +125,7 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                 try @call(.auto, @field(x86_enc, name), args);
                 const use: Use = comptime if (named(name, .{ "loadBase8", "loadRsp8" }))
                     "ur" // The upper bits stay.
-                else if (starts(name, .{ "mov", "load", "lea", "pop", "imulImm" }))
+                else if (starts(name, .{ "mov", "load", "lea", "pop", "imulImm", "set" }))
                     "wrr"
                 else if (starts(name, .{ "cmp", "test", "push", "store", "call", "jmp" }))
                     "rrr"

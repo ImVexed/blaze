@@ -725,10 +725,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!Reg {
     if (condition(x.op) != null and !c.strict) {
         const cc = try emitCompare(c, x);
         const target: Reg = if (inGpr(dst) and x.ty != .u16) reg(dst) else .rax;
-        try enc.movImm32(b, a, target, 1);
-        const skip = try enc.forward(c, cc);
-        try enc.movImm32(b, a, target, 0);
-        enc.bind(c, skip);
+        try enc.setReg64(b, a, cc, target);
         return target;
     }
     try c.read(x.lhs, .rax);
