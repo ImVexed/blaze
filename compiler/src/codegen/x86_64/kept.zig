@@ -17,6 +17,7 @@ const Landing = @import("../common.zig").Landing;
 const Bodies = @import("../bodies.zig").Bodies;
 const regalloc_check = @import("../regalloc_check.zig");
 const module = @import("module.zig");
+const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
 const program = @import("program.zig");
 const Program = program.Program;
 const Known = program.Known;
@@ -39,6 +40,7 @@ pub const Session = struct {
     origin: pack.Origin,
     /// The code of the last program lies in these.
     memory: [2]?publication.Mapping = @splat(null),
+    cpu: CpuFeatures,
 
     pub fn init(
         a: A,
@@ -46,7 +48,7 @@ pub const Session = struct {
         home: S,
         options: pack.Options,
         target: S,
-        cpu: @import("../../cpu_features.zig").CpuFeatures,
+        cpu: CpuFeatures,
         personality: bool,
     ) A.Error!?Session {
         const origin = options.origin orelse return null;
@@ -60,6 +62,7 @@ pub const Session = struct {
             .paths = .{ path, try mem.concat(a, u8, &.{ path, ".changes" }) },
             .head = .{ .domain = pack.namespace(options, target, cpu, personality, null), .file = origin.file },
             .origin = origin,
+            .cpu = cpu,
         };
     }
 
@@ -241,6 +244,7 @@ pub const Session = struct {
             .since = old.since,
             .program = old.program,
             .vectors = vectors,
+            .cpu = s.cpu,
             .touched = try .init(a, count),
             .offered = try .init(a, count),
         };
@@ -270,7 +274,7 @@ pub const Session = struct {
         for (functions, 0..) |*x, i| {
             if (x.machine != null and (stays == null or stays.?.functions[i])) {
                 var code: module.FunctionCode = .{};
-                code.frame = try lower(a, x, mode, null, &code, null);
+                code.frame = try lower(a, x, mode, null, s.cpu, &code, null);
                 try f.program.put(a, i, true, &code);
             }
         }
@@ -388,6 +392,7 @@ const Follow = struct {
     team: Team,
     input: *const ssa.Module,
     vectors: bool,
+    cpu: CpuFeatures,
     /// This and the three lists after it are by lasting number.
     known: []Known,
     /// The functions that are not as the first file has them.
@@ -539,10 +544,11 @@ const Follow = struct {
             results: []module.FunctionCode,
             m: *const ssa.Module,
             mode: module.Mode,
+            cpu: CpuFeatures,
             lower: module.CompileFn,
 
             fn one(w: *const @This(), _: usize, i: usize) void {
-                module.lowerInto(general, w.m, &w.list[i].function, w.mode, null, w.lower, &w.results[i], null) catch |err| {
+                module.lowerInto(general, w.m, &w.list[i].function, w.mode, null, w.cpu, w.lower, &w.results[i], null) catch |err| {
                     w.results[i].frame = err;
                 };
             }
@@ -559,6 +565,7 @@ const Follow = struct {
             .results = try f.a.alloc(module.FunctionCode, n),
             .m = f.input,
             .mode = mode,
+            .cpu = f.cpu,
             .lower = lower,
         };
         @memset(work.results, .{});

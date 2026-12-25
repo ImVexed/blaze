@@ -186,11 +186,14 @@ pub const FunctionCode = struct {
     }
 };
 
+const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+
 pub const CompileFn = *const fn (
     Allocator,
     *const ssa.Function,
     CodegenMode,
     ?[]const u32,
+    CpuFeatures,
     *FunctionCode,
     ?*explain.Trace,
 ) CodegenError!u32;
@@ -200,6 +203,7 @@ const Batch = struct {
     module: *const ssa.Module,
     bodies: Bodies,
     mode: CodegenMode,
+    cpu: CpuFeatures,
     /// By group.
     results: []FunctionCode,
     order: []u32,
@@ -246,6 +250,7 @@ const Batch = struct {
             f,
             self.mode,
             self.masks,
+            self.cpu,
             self.lower,
             result,
             explain.Trace.get(self.module, self.bodies.first[group]),
@@ -265,11 +270,12 @@ pub fn lowerInto(
     f: *const ssa.Function,
     mode: CodegenMode,
     masks: ?[]const u32,
+    cpu: CpuFeatures,
     lower: CompileFn,
     result: *FunctionCode,
     trace: ?*explain.Trace,
 ) CodegenError!void {
-    result.frame = try lower(a, f, mode, masks, result, trace);
+    result.frame = try lower(a, f, mode, masks, cpu, result, trace);
     // Compiled C has no instructions here, and names its callees by their numbers.
     if (f.machine == null) {
         var callees: common.Callees = .{};
@@ -451,6 +457,7 @@ pub const With = struct {
     moves: ?*const Moves = null,
     /// Keeps the program for the next build.
     keep: ?struct { of: *LastProgram, original: *const ssa.Module } = null,
+    cpu: CpuFeatures = .{},
     /// Every callee loses all that its convention lets it.
     full_abi: bool = false,
 };
@@ -507,6 +514,7 @@ fn generate(
         .bodies = bodies,
         .mode = mode,
         .masks = masks,
+        .cpu = with.cpu,
         .results = results,
         .order = &.{},
         .lower = lower,
