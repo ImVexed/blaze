@@ -45,9 +45,10 @@ const Function = struct {
         return f;
     }
 
-    /// A word of the constant with the same number. Those that are tables have three.
+    /// A word of the constant with the same number. In those that are tables, one is behind the two slots of 4 bytes.
+    /// An instruction never names the end of its object, which can be where another one begins.
     fn word(f: Function, i: usize, data: Data) u32 {
-        return data.constants[i] + if (i % 4 == 0) 8 * (f.n % 3) else 0;
+        return data.constants[i] + if (i % 4 == 0) 8 * (f.n % 2) else 0;
     }
 
     fn make(f: Function, a: A, i: usize, data: Data) !ssa.Function {
@@ -346,7 +347,7 @@ const Source = struct {
         inline for (.{ "constants", "globals" }, .{ "rodata", "globals" }) |list, name| {
             var runs: ArrayList(ssa.numbers.Area.Run) = .empty;
             for (@field(from, list), @field(to, list), 0..) |at, new_at, i| {
-                const len: u32 = if (list[0] == 'c' and i % 4 == 0) 24 else 8;
+                const len: u32 = if (list[0] == 'c' and i % 4 == 0) 16 else 8;
                 try runs.append(a, .{ .from = at, .end = at + len, .to = new_at });
             }
             @field(now, name) = .{ .runs = runs.items };
@@ -449,13 +450,17 @@ test "x86 a build that follows the last program gives the program of a build tha
         const home = try dir.dir.realPathFileAlloc(t.io, ".", storage.allocator());
         var rows: Rows = .{ .lacking = true };
         defer rows.known.deinit(t.allocator);
+        var file: u8 = 1;
         for (0..80) |step| {
             errdefer debug.print("step {d}\n", .{step});
             var arena: heap.ArenaAllocator = .init(t.allocator);
             defer arena.deinit();
             const a = arena.allocator();
             // Another front end gives other rows, and the build after it goes on from what that one left.
-            if (step % 11 == 10) rows.known.clearRetainingCapacity();
+            if (step % 11 == 10) {
+                rows.known.clearRetainingCapacity();
+                file += 1;
+            }
             if (step != 0) {
                 for (0..if (step % 13 == 12) 120 else 1 + r.uintLessThan(usize, 3)) |_| {
                     source.edit(r);
@@ -466,7 +471,7 @@ test "x86 a build that follows the last program gives the program of a build tha
             const trial: Trial = .{
                 .home = home,
                 .target = if (kind == .windows) .x86_64_windows else .x86_64_linux,
-                .file = @splat(@intCast(step / 11)),
+                .file = @splat(file),
                 .team = if (step % 2 == 0) .{} else .{ .pool = pool },
             };
             const now = try trial.options(a, &source, &rows);
