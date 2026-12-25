@@ -175,6 +175,8 @@ pub const Shelf = struct {
             null
         else if (p.kept.followed == null)
             try last.capture(p.kept, room, made, rewritten)
+        else if (n == 0)
+            p.kept.next orelse p.kept.last.?.*
         else
             p.kept.next;
         if (program) |*x| {
@@ -184,10 +186,14 @@ pub const Shelf = struct {
         }
         timer.lap("last capture");
         const written = if (n) |x| try leave(p, room, x) else null;
-        made.standing = try last.standingIn(p.kept, a, made, written);
+        // The files are as they were, and so is the program beside them.
+        if (n == 0 and written == null and p.kept.followed != null) program = null;
         if (program) |*x| {
-            if (p.kept.followed == null) try last.locateRows(p.kept, room, x, if (written) |left| left.rows else null);
+            if (p.kept.followed == null or n == 0) {
+                try last.locateRows(p.kept, room, x, if (written) |left| left.rows else null);
+            }
         }
+        made.standing = try last.standingIn(p.kept, a, made, written, if (program) |*x| x else null);
         timer.lap("kept save");
         var strange: ?anyerror = null;
         if (program) |*x| {

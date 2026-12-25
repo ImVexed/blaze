@@ -546,6 +546,11 @@ const Rig = struct {
         walked: ?S = null,
         grown: bool = false,
         grew: bool = false,
+        /// The first file of instances is written again.
+        renewed: bool = false,
+        /// `mono.Standing.file`, and how many functions are as a row there.
+        about: [32]u8 = @splat(0),
+        standing: usize = 0,
     };
 
     /// What is left for the next check, and what an earlier one left, only when `keeping`.
@@ -732,6 +737,7 @@ const Rig = struct {
             said.lost = x.kept.lost;
             said.walked = if (x.kept.followed == null) x.kept.walked else null;
             said.grown = x.kept.next != null;
+            said.renewed = x.kept.many();
             for (x.kept.used.items) |i| switch (i.from) {
                 .made => said.made += 1,
                 .held => |at| said.second += at.file,
@@ -740,6 +746,10 @@ const Rig = struct {
             // What comes next needs nothing of what the walk left.
             try t.expectEqual(0, shelf.?.room.capacity());
             try rig.native(a, mem, &product);
+            if (product.standing) |s| {
+                said.about = s.file;
+                for (s.rows) |row| said.standing += @intFromBool(row != std.math.maxInt(u32));
+            }
         }
     }
 
@@ -1461,6 +1471,63 @@ test "rust.reuse a build follows the last program" {
             try t.expect(std.mem.eql(u8, last.code, again.code) and std.mem.eql(u8, last.data, again.data));
         }
         last = again;
+    }
+}
+
+test "rust.reuse a build that follows the last program can write all instances again, each in the row that it had" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::all(x) }",
+    });
+    var values: [40]usize = @splat(0);
+    var first: Rig.Said = .{ .text = "" };
+    // How many functions are edited, and what one of them calls.
+    for ([_]struct { usize, S, bool }{
+        .{ 0, "x", true },
+        .{ 1, "x", false },
+        .{ 12, "x", true },
+        .{ 1, "x", false },
+        .{ 12, "spare(x)", true },
+        .{ 2, "spare(x)", false },
+        .{ 12, "x", true },
+        .{ 1, "far(x)", false },
+        .{ 12, "spare(x)", true },
+        .{ 1, "spare(x)", false },
+    }, 0..) |step, n| {
+        errdefer debug.print("step {d}\n", .{n});
+        const edits, const called, const renewed = step;
+        for (values[0..edits]) |*x| x.* = n;
+        var lib: Io.Writer.Allocating = .init(a);
+        const w = &lib.writer;
+        for (values, 0..) |x, i| try w.print("fn f{d}(x:i32)->i32 {{x+{d}}}\n", .{ i, x });
+        try w.print(
+            "fn spare(x:i32)->i32 {{far(x)}} fn far(x:i32)->i32 {{x*3}}\npub fn all(x:i32)->i32 {{{s}",
+            .{called},
+        );
+        for (0..values.len) |i| try w.print("+f{d}(x)", .{i});
+        try w.writeAll("}\n");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.written() });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqual(renewed, again.renewed);
+        if (n == 0) {
+            first = again;
+            continue;
+        }
+        try t.expectEqualStrings("followed", again.walked orelse "followed");
+        try t.expectEqualSlices(u8, &first.about, &again.about);
+        if (renewed) try t.expect(again.standing >= first.standing);
     }
 }
 

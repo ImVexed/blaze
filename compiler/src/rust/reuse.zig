@@ -870,15 +870,20 @@ pub const Reuse = struct {
         return try k.graph().bytes(a, r.key, team);
     }
 
-    /// An answer of `beside`: one that a lane made, or an old one by its number. `both`: what an old one of the first
-    /// graph read, and a lane.
+    /// An answer of `beside`: one that a lane made, or an old one by its number. `both`: what a lane read, and what old
+    /// ones did.
     pub const Beside = struct {
         name: u128,
         from: union(enum) {
-            made: struct { lane: usize, ref: reads.Ref },
-            held: struct { of: usize, unit: u32 },
-            both: struct { lane: usize, ref: reads.Ref, unit: u32 },
+            made: Made,
+            held: Old,
+            both: struct { made: Made, held: []const Old },
         },
+
+        pub const Made = struct { lane: usize, ref: reads.Ref };
+        pub const Old = struct { of: usize, unit: u32 };
+        /// Holds as long as there is the file.
+        pub const empty: Beside = .{ .name = 0, .from = .{ .made = .{ .lane = 0, .ref = .none } } };
     };
 
     /// Writes a graph of `list`, of which some are in `olds`, at `first` of `to`. Clears those of `keep` that read
@@ -903,7 +908,11 @@ pub const Reuse = struct {
                 const from = switch (x.from) {
                     .made => |m| try k.now(m.lane, m.ref),
                     .held => |h| try k.before(h.of, olds[h.of].old.units[h.unit].from),
-                    .both => |b| try k.both(try k.before(0, olds[0].old.units[b.unit].from), try k.now(b.lane, b.ref)),
+                    .both => |b| both: {
+                        var all = try k.now(b.made.lane, b.made.ref);
+                        for (b.held) |h| all = try k.both(try k.before(h.of, olds[h.of].old.units[h.unit].from), all);
+                        break :both all;
+                    },
                 };
                 try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
                 try k.names.append(k.a, x.name);

@@ -26,6 +26,7 @@ const Def = ids.Def;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 const meta = std.meta;
+const math = std.math;
 const Key = [32]u8;
 const S = []const u8;
 const Site = @FieldType(mono.LinkedProgram.Location, "site");
@@ -33,8 +34,8 @@ const Held = record.From.Held;
 const T = @FieldType(Kept.Old, "key");
 const past = @import("code/past.zig");
 /// No number of a need or a datum that the body does not name.
-const unknown = std.math.maxInt(u32);
-pub const no_row = std.math.maxInt(u32);
+const unknown = math.maxInt(u32);
+pub const no_row = math.maxInt(u32);
 const renumber = @import("mono/renumber.zig");
 const Map = renumber.Map;
 
@@ -267,8 +268,10 @@ pub fn namer(k: *Kept) past.Namer {
     return .{ .of = k, .type = Of.typeOf, .item = Of.itemOf };
 }
 
-/// Says where the instances lie, once their files are written. `rows` are by `Kept.used` where the first one is new.
+/// Says where the instances lie, once their files are written. `rows` are by `Kept.used` where the first one is new:
+/// it has all of them then, with the numbers of `p`.
 pub fn locateRows(k: *const Kept, a: A, p: *Program, rows: ?[]const u32) !void {
+    if (rows != null) p.moved, p.numbers, p.apart = .{ &.{}, &.{}, &.{} };
     const out = try a.alloc(u32, p.called.len);
     @memset(out, no_row);
     for (k.used.items, 0..) |*x, i| {
@@ -286,16 +289,30 @@ pub fn locateRows(k: *const Kept, a: A, p: *Program, rows: ?[]const u32) !void {
 
 /// Which functions of `p` are as a row of the first file has them. `left`: what this build writes. Null where the
 /// numbers in that file are of no program that is known.
-pub fn standingIn(k: *const Kept, a: A, p: *const mono.Product, left: ?Kept.Left) !?mono.Standing {
+pub fn standingIn(
+    k: *const Kept,
+    a: A,
+    p: *const mono.Product,
+    left: ?Kept.Left,
+    next: ?*const Program,
+) !?mono.Standing {
     const linked = p.linked orelse return null;
     const new = if (left) |x| x.rows else null;
-    const id, const numbers = if (new != null) .{ left.?.id, k.numbers } else k.heads[0];
+    const about, const numbers = if (new != null) .{ left.?.about, k.numbers } else .{ k.rows_id, k.heads[0][1] };
     for ([_]Key{ numbers, k.root }) |x| if (mem.allEqual(u8, &x, 0)) return null;
     var file: Key = undefined;
     var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]S{ &id, &numbers, &k.root }) |x| h.update(x);
+    for ([_]S{ &about, &k.root }) |x| h.update(x);
     h.final(&file);
-    if (k.followed != null) return .{ .file = file, .rows = k.standing.rows, .numbers = k.standing.numbers };
+    if (k.followed != null) {
+        var rows = k.standing.rows;
+        if (new != null) {
+            const all = try a.alloc(u32, rows.len);
+            for (all, next.?.rows, 0..) |*to, row, i| to.* = if (next.?.there(i) == null) no_row else row;
+            rows = all;
+        }
+        return .{ .file = file, .rows = rows, .numbers = k.standing.numbers };
+    }
     const rows = try a.alloc(u32, p.module.functions.items.len);
     @memset(rows, no_row);
     for (k.used.items, 0..) |*x, i| {
@@ -623,9 +640,7 @@ pub const Follow = struct {
         try f.find();
         var made: usize = 0;
         for (f.others.items) |x| made += @intFromBool(!k.rows.contains(f.l.called[x.function]));
-        // The build then writes the first file again.
-        if (made > k.lost + k.held / 8) return "too many functions changed";
-        return null;
+        return if (made > f.l.called.len / 2) "too many functions changed" else null;
     }
 
     /// The rows that `others` have. Those that hold are where `Kept.take` finds them.
@@ -727,7 +742,7 @@ pub const Follow = struct {
             const then = (if (first) |it| it.record else null) orelse continue;
             const code = &then.result.code.?;
             x.asks = try k.asks(first.?.key, then) orelse return "a file has what it cannot have";
-            x.known = try .of(f.a, code, try f.numbersOf(x.function, code));
+            x.known = try .of(f.a, code, try f.numbersOf(f.a, x.function, code));
         }
         return null;
     }
@@ -742,9 +757,9 @@ pub const Follow = struct {
         return f.l.numbers[f.l.moved[i].start..][0..f.l.moved[i].len];
     }
 
-    fn numbersOf(f: *Follow, function: u32, code: *const record.Code) ![]const u32 {
+    fn numbersOf(f: *const Follow, a: A, function: u32, code: *const record.Code) ![]const u32 {
         const moved = f.movedOf(function);
-        const out = try f.a.alloc(u32, code.sites.len);
+        const out = try a.alloc(u32, code.sites.len);
         for (code.sites, out, 0..) |site, *to, i| {
             to.* = if (moved.len != 0) moved[i].to else record.numberAt(&code.function, site.at).*;
         }
@@ -842,11 +857,60 @@ pub const Follow = struct {
     /// The program is walked after all.
     fn forget(f: *Follow) void {
         f.queue.out.module = .{ .word = f.queue.out.module.word };
-        f.k.used.clearRetainingCapacity();
-        f.k.made = 0;
-        f.k.nameless.clearRetainingCapacity();
-        f.k.summaries.clearRetainingCapacity();
+        f.k.restart();
     }
+
+    /// The first file is written again, so `Kept.used` gets what the program has from there. It then has all.
+    fn take(f: *Follow, p: *const Program) !?S {
+        const k = f.k;
+        var functions: ArrayList(u32) = .empty;
+        for (f.from, 0..) |from, i| if (from.kind == .first) try functions.append(f.queue.scratch, @intCast(i));
+        const list = try k.used.addManyAsSlice(k.a, functions.items.len);
+        var t: Taking = .{ .f = f, .p = p, .functions = functions.items, .list = list };
+        k.team.few(math.divCeil(usize, list.len, k.at_once) catch unreachable, &t, Taking.some);
+        return switch (t.wrong.load(.monotonic)) {
+            0 => null,
+            Taking.gone => "the code of a function in the file is damaged",
+            else => |n| @as(A.Error, @errorCast(@errorFromInt(n))),
+        };
+    }
+
+    const Taking = struct {
+        f: *const Follow,
+        p: *const Program,
+        functions: []const u32,
+        list: []Kept.Used,
+        wrong: std.atomic.Value(u16) = .init(0),
+
+        const gone = math.maxInt(u16);
+
+        fn some(t: *Taking, lane: usize, i: usize) void {
+            const at = i * t.f.k.at_once;
+            const end = @min(t.list.len, at + t.f.k.at_once);
+            for (t.functions[at..end], t.list[at..end]) |function, *to| {
+                const x = t.one(&t.f.k.sides[lane], function) catch |err|
+                    return t.wrong.store(@intFromError(err), .monotonic);
+                to.* = x orelse return t.wrong.store(gone, .monotonic);
+            }
+        }
+
+        fn one(t: *Taking, side: *Kept.Side, function: u32) A.Error!?Kept.Used {
+            const k = t.f.k;
+            const held: Held = .{ .file = 0, .row = @intCast(t.f.from[function].at) };
+            const old = try k.old(side, held) orelse return null;
+            const r = old.record orelse return null;
+            return .{
+                .name = t.p.called[function],
+                .key = old.key,
+                .record = r,
+                .from = .{ .held = held },
+                // Before `finish` gives the code those that the program has.
+                .numbers = try t.f.numbersOf(k.a, function, &r.result.code.?),
+                .function = function,
+                .stays = t.f.movedOf(function).len == 0,
+            };
+        }
+    };
 
     /// The program links one of `others`, with the numbers that it had.
     fn link(f: *Follow, x: *Other) !void {
@@ -887,6 +951,8 @@ pub const Follow = struct {
             mem.writeInt(u32, lines[at + p.at[0] ..][0..4], x.line, .little);
             mem.writeInt(u32, lines[at + p.at[1] ..][0..4], x.column, .little);
         }
+        const whole = k.many();
+        if (whole) if (try f.take(p)) |why| return why;
         const used = try a.alloc(u8, Kept.setSize(k.counts[0]));
         @memset(used, 0);
         const functions = &out.module.functions;
@@ -894,7 +960,7 @@ pub const Follow = struct {
         try functions.resize(a, count);
         for (f.from, 0..) |from, i| switch (from.kind) {
             .gone => {},
-            .first => used[from.at / 8] |= @as(u8, 1) << @intCast(from.at % 8),
+            .first => used[from.at / 8] |= @as(u8, @intFromBool(!whole)) << @intCast(from.at % 8),
             .rest, .again => {
                 const to = &functions.items[p.there(i).?];
                 to.* = if (from.kind == .rest) try copy(a, p.rest[from.at]) else f.again.items[from.at];
