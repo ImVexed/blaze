@@ -940,7 +940,7 @@ fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: 
         if (l.program) |p| {
             try w.flush();
             var front = l.package.front;
-            p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err|
+            p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool) catch |err|
                 try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
         }
     }
@@ -2260,7 +2260,7 @@ pub const Made = struct {
         const x = &(p.left orelse return);
         var arena: Arena = .init(general);
         defer arena.deinit();
-        p.keep(arena.allocator(), general, l, &x.front, x.db, &x.report, x.lanes) catch |err| w.print(
+        p.keep(arena.allocator(), general, l, &x.front, x.db, &x.report, x.pool) catch |err| w.print(
             "the next build reads the package again, because its image is not written: {t}\n",
             .{err},
         ) catch {};
@@ -2788,7 +2788,7 @@ pub fn make(
                 .front = loaded_package.package.front,
                 .db = loaded_package.db,
                 .report = loaded_package.report,
-                .lanes = workers.threadCount(),
+                .pool = workers,
             };
         }
     }

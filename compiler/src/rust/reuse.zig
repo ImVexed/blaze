@@ -34,7 +34,7 @@ const meta = std.meta;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
-const version = 7;
+const version = 8;
 
 const Kind = enum(u3) { fact, bucket, node, step, unit, piece };
 /// The same in the graph of a check and in its file.
@@ -62,6 +62,8 @@ const Head = extern struct {
     pad: u64 = 0,
     key: Key,
     counts: [12]u32,
+    grown: u64,
+    end: u64 = 0,
 };
 pub const Key = [32]u8;
 
@@ -82,8 +84,13 @@ const Graph = struct {
     /// answer.
     positions: []const u32 = &.{},
     text: S = &.{},
+    /// So many edges and names came on top since a graph was made that has nothing else than what its units read.
+    grown: u64 = 0,
 
-    const columns = meta.fieldNames(Graph);
+    const columns = blk: {
+        const all = meta.fieldNames(Graph);
+        break :blk all[0 .. all.len - 1].*;
+    };
 
     const Parts = [columns.len]S;
 
@@ -94,7 +101,7 @@ const Graph = struct {
     }
 
     fn header(g: *const Graph, key: Key, team: Team) Head {
-        var head: Head = .{ .key = key, .counts = undefined };
+        var head: Head = .{ .key = key, .counts = undefined, .grown = g.grown };
         inline for (columns, &head.counts) |name, *n| n.* = @intCast(@field(g, name).len);
         head.sum = g.sum(&head, team);
         return head;
@@ -143,7 +150,7 @@ const Graph = struct {
         if (from.len < @sizeOf(Head)) return null;
         const head: *const Head = @ptrCast(from.ptr);
         if (!mem.eql(u8, &head.key, &key)) return null;
-        var g: Graph = .{};
+        var g: Graph = .{ .grown = head.grown };
         var at: usize = @sizeOf(Head);
         inline for (columns, head.counts) |name, n| {
             const T = meta.Elem(@FieldType(Graph, name));
@@ -230,7 +237,7 @@ pub const Base = struct {
     below: usize = 0,
 
     /// Null when the check left no graph.
-    pub fn of(a: A, backing: A, past: *const Past) A.Error!?Base {
+    pub fn of(a: A, backing: A, past: *const Past, team: Team) A.Error!?Base {
         const known = past.known orelse return null;
         const facts = known.facts;
         const from = past.left orelse past.bytes;
@@ -240,10 +247,10 @@ pub const Base = struct {
         const fact_at = try a.alloc(u32, facts.names.len * 4);
         @memset(fact_at, Reuse.gone);
         for (g.facts[1..], 1..) |f, i| {
-            if (places[f.what / 4] == Reuse.gone) return null;
-            fact_at[places[f.what / 4] * 4 + f.what % 4] = @intCast(i);
+            // Nothing that holds reads one of a definition that is gone.
+            if (places[f.what / 4] != Reuse.gone) fact_at[places[f.what / 4] * 4 + f.what % 4] = @intCast(i);
         }
-        const turned: Reuse.Turned = try .of(a, &g);
+        const turned: Reuse.Turned = try .of(a, &g, team);
         return .{
             .names = @constCast(facts.names),
             .digests = @constCast(facts.digests),
@@ -742,7 +749,7 @@ pub const Reuse = struct {
         _ = try r.spread(
             a,
             &queue,
-            if (g.offsets.len != 0) .{ .offsets = g.offsets, .readers = g.readers } else try .of(a, g),
+            if (g.offsets.len != 0) .{ .offsets = g.offsets, .readers = g.readers } else try .of(a, g, team),
             workers,
             team,
         );
@@ -784,36 +791,94 @@ pub const Reuse = struct {
         offsets: []const u32,
         readers: []const Vertex,
 
-        fn of(a: A, g: *const Graph) A.Error!Turned {
-            const offsets = try a.alloc(u32, total(g) + 1);
-            @memset(offsets, 0);
-            const readers = try a.alloc(Vertex, g.edges.len + g.steps.len + g.units.len + g.pieces.len);
-            inline for (.{ false, true }) |place| {
-                for (g.nodes, 0..) |n, i| {
-                    for (g.edges[n.start..][0..n.len]) |e| {
-                        reader(g, offsets, readers, place, e, .{ .kind = .node, .index = @intCast(i) });
-                    }
-                }
-                for (g.steps, 0..) |s, i| {
-                    reader(g, offsets, readers, place, s.from, .{ .kind = .step, .index = @intCast(i) });
-                }
-                for (g.units, 0..) |u, i| {
-                    reader(g, offsets, readers, place, u.from, .{ .kind = .unit, .index = @intCast(i) });
-                }
-                for (g.pieces, 0..) |p, i| {
-                    reader(g, offsets, readers, place, p.from, .{ .kind = .piece, .index = @intCast(i) });
-                }
-                if (!place) {
-                    var sum: u32 = 0;
-                    for (offsets) |*o| {
-                        sum += o.*;
-                        o.* = sum;
-                    }
-                }
+        fn of(a: A, g: *const Graph, team: Team) A.Error!Turned {
+            const count = g.nodes.len + g.steps.len + g.units.len + g.pieces.len;
+            var t: Turning = .{
+                .g = g,
+                .count = count,
+                .offsets = try a.alloc(u32, total(g) + 1),
+                .readers = try a.alloc(Vertex, g.edges.len + g.steps.len + g.units.len + g.pieces.len),
+            };
+            @memset(t.offsets, 0);
+            team.few(Turning.parts(count), &t, Turning.counts);
+            var sum: u32 = 0;
+            for (t.offsets) |*o| {
+                sum += o.*;
+                o.* = sum;
             }
-            return .{ .offsets = offsets, .readers = readers };
+            team.few(Turning.parts(count), &t, Turning.places);
+            team.few(Turning.parts(t.offsets.len - 1), &t, Turning.sorts);
+            return .{ .offsets = t.offsets, .readers = t.readers[0..sum] };
         }
     };
+
+    /// First each vertex counts its readers, then each reader takes a place from the end of that part.
+    const Turning = struct {
+        g: *const Graph,
+        /// Nodes, steps, units and pieces.
+        count: usize,
+        offsets: []u32,
+        readers: []Vertex,
+
+        const at_once = 4096;
+
+        fn parts(n: usize) usize {
+            return math.divCeil(usize, n, at_once) catch unreachable;
+        }
+
+        fn counts(t: *Turning, _: usize, i: usize) void {
+            t.some(i, false);
+        }
+
+        fn places(t: *Turning, _: usize, i: usize) void {
+            t.some(i, true);
+        }
+
+        fn some(t: *Turning, i: usize, comptime place: bool) void {
+            const g = t.g;
+            for (i * at_once..@min(t.count, (i + 1) * at_once)) |n| {
+                var at = n;
+                if (at < g.nodes.len) {
+                    const x: Vertex = .{ .kind = .node, .index = @intCast(at) };
+                    for (g.edges[g.nodes[at].start..][0..g.nodes[at].len]) |e| t.one(place, e, x);
+                    continue;
+                }
+                at -= g.nodes.len;
+                if (at < g.steps.len) {
+                    t.one(place, g.steps[at].from, .{ .kind = .step, .index = @intCast(at) });
+                    continue;
+                }
+                at -= g.steps.len;
+                if (at < g.units.len) {
+                    t.one(place, g.units[at].from, .{ .kind = .unit, .index = @intCast(at) });
+                    continue;
+                }
+                at -= g.units.len;
+                t.one(place, g.pieces[at].from, .{ .kind = .piece, .index = @intCast(at) });
+            }
+        }
+
+        fn one(t: *Turning, comptime place: bool, of: Vertex, x: Vertex) void {
+            if (of == Vertex.nothing) return;
+            const at = &t.offsets[flat(t.g, of)];
+            if (place) {
+                t.readers[@atomicRmw(u32, at, .Sub, 1, .monotonic) - 1] = x;
+            } else {
+                _ = @atomicRmw(u32, at, .Add, 1, .monotonic);
+            }
+        }
+
+        /// Else a file would say which thread came first.
+        fn sorts(t: *Turning, _: usize, i: usize) void {
+            for (i * at_once..@min(t.offsets.len - 1, (i + 1) * at_once)) |at| {
+                ordered(@ptrCast(t.readers[t.offsets[at]..t.offsets[at + 1]]));
+            }
+        }
+    };
+
+    fn ordered(all: []u32) void {
+        if (all.len <= 16) sort.insertion(u32, all, {}, sort.asc(u32)) else sort.pdq(u32, all, {}, sort.asc(u32));
+    }
 
     /// Makes red what reads something red, but for answers that are the same when they are made again. `queue` has the
     /// first ones. Gives those that it adds.
@@ -870,18 +935,6 @@ pub const Reuse = struct {
         return out.items;
     }
 
-    /// First counts, then places from the end of each part.
-    fn reader(g: *const Graph, offsets: []u32, readers: []Vertex, comptime place: bool, of: Vertex, x: Vertex) void {
-        if (of == Vertex.nothing) return;
-        const at = flat(g, of);
-        if (!place) {
-            offsets[at] += 1;
-        } else {
-            offsets[at] -= 1;
-            readers[offsets[at]] = x;
-        }
-    }
-
     fn factOf(r: *const Reuse, what: u32) u128 {
         const at = r.places[what / 4];
         return if (at == gone) 0 else r.facts.digests[at * facts_mod.parts + what % 4];
@@ -926,7 +979,7 @@ pub const Reuse = struct {
         if (r.unchanged(lanes)) return null;
         var arena: Arena = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), &.{r}, lanes);
+        var k: Keep = try .over(arena.allocator(), &.{r}, lanes);
         for (lanes, 0..) |l, lane| {
             for (l.units.items) |u| {
                 const at = u.position * 4 + @backingInt(u.ask);
@@ -988,7 +1041,7 @@ pub const Reuse = struct {
         for (lanes) |l| if (l.broken) return null;
         var arena: Arena = .init(r.backing);
         defer arena.deinit();
-        var k: Keep = try .init(arena.allocator(), olds, lanes);
+        var k: Keep = try .over(arena.allocator(), olds, lanes);
         for (list, keep) |x, yes| {
             if (yes) {
                 const from = switch (x.from) {
@@ -1000,14 +1053,22 @@ pub const Reuse = struct {
                         break :both all;
                     },
                 };
-                try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
+                const held = x.from == .held and k.on == x.from.held.of;
+                try k.units.append(k.a, .{
+                    .what = if (held)
+                        olds[k.on.?].old.units[x.from.held.unit].what
+                    else
+                        @intCast(k.names.items.len * 4),
+                    .from = from,
+                });
+                if (held) continue;
                 try k.names.append(k.a, x.name);
                 try k.positions.append(k.a, gone);
             }
         }
         try k.drain();
         const g = k.graph();
-        var by: Turned = try .of(k.a, &g);
+        var by: Turned = try .of(k.a, &g, team);
         var bad: DynamicBitSetUnmanaged = try .initEmpty(k.a, by.offsets.len);
         var queue: List(u32) = .empty;
         try queue.append(k.a, 0);
@@ -1033,7 +1094,7 @@ pub const Reuse = struct {
         }
         if (n != i) {
             k.units.shrinkRetainingCapacity(n);
-            by = try .of(k.a, &k.graph());
+            by = try .of(k.a, &k.graph(), team);
         }
         try r.digested(&k, workers, team);
         defer r.old = .{};
@@ -1121,7 +1182,9 @@ const Answers = struct {
     }
 };
 
-/// Copies what the kept questions read, old and new, into one graph.
+/// Puts what the kept questions read, old and new, into one graph. Where an old one has most of it (`on`), all of that
+/// keeps its number, and what is new comes after it. What nothing reads any more stays there too, until there is so
+/// much of it that all others are copied.
 const Keep = struct {
     a: A,
     r: *const Reuse,
@@ -1154,6 +1217,9 @@ const Keep = struct {
     lane_node: [][]u32,
     lane_bucket: [][]u32,
     olds: []Old,
+    /// The one of `olds` that is in the lists above as it was, and how many edges and names were not on top of another.
+    on: ?usize = null,
+    whole: usize = 0,
     bucket_at: IdMap(u128, u32) = .empty,
     /// By slot: the lane that made the answer, and the place in its `steps`.
     made: []Made,
@@ -1260,6 +1326,59 @@ const Keep = struct {
         return k;
     }
 
+    /// The same, on top of the one of `olds` that has most.
+    fn over(a: A, olds: []const *const Reuse, lanes: []const *const Reads) !Keep {
+        var on: usize = 0;
+        for (olds, 0..) |r, i| {
+            if (r.old.edges.len > olds[on].old.edges.len) on = i;
+        }
+        const r = olds[on];
+        const g = &r.old;
+        const all = g.edges.len + g.names.len;
+        if (g.facts.len <= 1 or g.grown > all / 4) return .init(a, olds, lanes);
+        var k: Keep = try .init(a, olds, lanes);
+        k.on = on;
+        k.whole = all - @as(usize, @intCast(g.grown));
+        k.facts.clearRetainingCapacity();
+        inline for (.{ "names", "facts", "buckets", "steps", "nodes", "edges" }) |column| {
+            @field(k, column).appendSliceAssumeCapacity(@field(g, column));
+        }
+        // What was gone then has no place now.
+        k.positions.appendSliceAssumeCapacity(r.places);
+        for (r.places, 0..) |place, i| {
+            if (place != Reuse.gone) {
+                k.name_at[place] = @intCast(i);
+            }
+        }
+        for (k.facts.items[1..], 1..) |*x, i| {
+            const place = r.places[x.what / 4];
+            x.digest = r.factOf(x.what);
+            if (place != Reuse.gone) k.fact_at[place * facts_mod.parts + x.what % 4] = @intCast(i);
+        }
+        try k.bucket_at.ensureTotalCapacity(a, @intCast(g.buckets.len));
+        for (k.buckets.items, 0..) |*x, i| {
+            x.digest = k.r.buckets.get(x.name) orelse 0;
+            k.bucket_at.putAssumeCapacity(x.name, @intCast(i));
+        }
+        for (g.steps, 0..) |x, i| {
+            const place = r.places[x.what / width];
+            if (place == Reuse.gone) continue;
+            const slot = place * width + x.what % width;
+            const made_now = k.made[slot].lane != none;
+            // One that is another now, and that nobody asked for, is read by nothing that holds.
+            if (!made_now and r.red.isSet(Reuse.flat(g, .{ .kind = .step, .index = @intCast(i) }))) continue;
+            k.step_at[slot] = @intCast(i);
+            if (made_now) try k.renew(@intCast(slot), @intCast(i));
+        }
+        return k;
+    }
+
+    fn renew(k: *Keep, slot: u32, at: u32) A.Error!void {
+        k.steps.items[at].digest = 0;
+        try k.fresh.append(k.a, .{ .slot = slot, .step = at });
+        try k.work.append(k.a, .{ .step = .{ .slot = slot, .to = at } });
+    }
+
     /// Without who reads what.
     fn graph(k: *const Keep) Graph {
         var out: Graph = .{};
@@ -1268,6 +1387,7 @@ const Keep = struct {
                 @field(out, column) = @field(k, column).items;
             }
         }
+        if (k.on != null) out.grown = k.edges.items.len + k.names.items.len - k.whole;
         return out;
     }
 
@@ -1437,7 +1557,7 @@ const Keep = struct {
     /// Each of `list` once, in an order that says nothing of who asked first.
     fn distinct(list: []Vertex) []const Vertex {
         const all: []u32 = @ptrCast(list);
-        if (all.len <= 16) sort.insertion(u32, all, {}, sort.asc(u32)) else sort.pdq(u32, all, {}, sort.asc(u32));
+        Reuse.ordered(all);
         var n: usize = 0;
         for (all, 0..) |x, i| {
             if (i == 0 or x != all[n - 1]) {
@@ -1461,14 +1581,11 @@ const Keep = struct {
                 .what = @intCast(try k.name(slot / width) * width + slot % width),
                 .from = .nothing,
             });
-            if (fresh) try k.fresh.append(k.a, .{ .slot = slot, .step = at.* });
-            try k.work.append(
-                k.a,
-                if (fresh)
-                    .{ .step = .{ .slot = slot, .to = at.* } }
-                else
-                    .{ .old_step = .{ .of = old.?.of, .from = old.?.at, .to = at.* } },
-            );
+            if (fresh) {
+                try k.renew(slot, at.*);
+            } else {
+                try k.work.append(k.a, .{ .old_step = .{ .of = old.?.of, .from = old.?.at, .to = at.* } });
+            }
         }
         return .{ .kind = .step, .index = @intCast(at.*) };
     }
@@ -1495,6 +1612,7 @@ const Keep = struct {
         const old = k.olds[n];
         const g = &old.r.old;
         const places = old.r.places;
+        if (k.on == n) return if (old.r.red.isSet(Reuse.flat(g, v))) error.StaleRead else v;
         switch (v.kind) {
             .fact => {
                 const what = g.facts[v.index].what;
@@ -1679,6 +1797,20 @@ test "rust.reuse the graph of some threads leads to all that was read and to not
             try t.expectEqual(try Asking.led(&k, a, u.from), try Asking.led(&again, a, try again.before(0, u.from)));
         }
         try t.expect(again.nodes.items.len <= k.nodes.items.len and again.edges.items.len <= k.edges.items.len);
+
+        // What others read comes on top of that.
+        r.red = try .initEmpty(a, Reuse.total(&r.old));
+        var others: Asking = .{ .lanes = undefined, .loops = seed % 3 == 1 };
+        try others.run(a, seed + 1000);
+        var over: Keep = try .over(a, &.{&r}, &.{ &others.lanes[0], &others.lanes[1], &others.lanes[2] });
+        try t.expectEqual(r.old.facts.len > 1, over.on != null);
+        for (others.asked.items) |x| {
+            const v = try over.now(x.lane, x.ref);
+            try t.expectEqual(try others.follow(a, x.question), try Asking.led(&over, a, v));
+        }
+        for (k.units.items) |u| {
+            try t.expectEqual(try Asking.led(&k, a, u.from), try Asking.led(&over, a, try over.before(0, u.from)));
+        }
     }
     try t.expect(nodes > 300);
 }

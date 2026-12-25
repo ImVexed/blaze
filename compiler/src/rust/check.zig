@@ -865,8 +865,15 @@ fn bodiesOf(db: *const Database, all: []const Def) usize {
 
 /// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not
 /// compare or keep anything.
-pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, report: *const Report) !?reuse.Base {
-    var out = try reuse.Base.of(a, backing, past) orelse return null;
+pub fn base(
+    a: A,
+    backing: A,
+    db: *const Database,
+    past: *const reuse.Past,
+    report: *const Report,
+    team: Team,
+) !?reuse.Base {
+    var out = try reuse.Base.of(a, backing, past, team) orelse return null;
     const lower = db.base.?.definitions.len;
     var asked: std.DynamicBitSetUnmanaged = try .initEmpty(backing, out.names.len * 4);
     defer asked.deinit(backing);

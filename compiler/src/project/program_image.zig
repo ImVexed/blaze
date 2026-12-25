@@ -102,7 +102,12 @@ pub const Program = struct {
     /// See `instances.Shelf`.
     maps: ArrayList(publication.Mapping) = .empty,
 
-    pub const Left = struct { front: session.Session, db: *const session.Database, report: check.Report, lanes: usize };
+    pub const Left = struct {
+        front: session.Session,
+        db: *const session.Database,
+        report: check.Report,
+        pool: *WorkPool,
+    };
 
     pub fn format(p: *const Program, w: *Io.Writer) Io.Writer.Error!void {
         if (p.own.edit) |e| {
@@ -406,12 +411,14 @@ pub const Program = struct {
         front: *session.Session,
         db: *const session.Database,
         report: *const check.Report,
-        lanes: usize,
+        pool: *WorkPool,
     ) !void {
+        const lanes = pool.threadCount();
         if (!p.wanted(l) or p.witness.unsure) return;
         const place = p.placeOf(l, lanes) orelse return;
         var timer = @import("../accel/platform.zig").Timer.start();
-        const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
+        const base = try check.base(a, backing, db, &(p.own.past orelse return), report, .{ .pool = pool }) orelse
+            return;
         timer.lap("names base");
         const own = db.crates.unkept[front.base.?.crates.unkept.len..];
         var raw: StringHashMapUnmanaged(void) = .empty;
@@ -702,7 +709,7 @@ const Rig = struct {
             if (report.status() == 0) {
                 var front = p.front;
                 try record.keep(mem, l.uses, &witness, try p.made(mem), lines);
-                try program.keep(mem, t.allocator, &l, &front, db, &report, rig.lanes);
+                try program.keep(mem, t.allocator, &l, &front, db, &report, rig.pool);
             }
             said.grew = try l.keep(t.allocator) != null;
         }
