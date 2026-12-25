@@ -45,7 +45,13 @@ pub const Inventory = struct {
     /// Stream borrowed native rows instead of retaining a size report.
     stream: ?struct { context: *anyopaque, emit: *const fn (*anyopaque, pack.Key, pack.Key, S) void } = null,
 
-    fn collect(inv: *Inventory, p: *const pack.Store, m: *const ssa.Module, bodies: ?Bodies, results: anytype) A.Error!void {
+    fn collect(
+        inv: *Inventory,
+        p: *const pack.Store,
+        m: *const ssa.Module,
+        bodies: ?Bodies,
+        results: anytype,
+    ) A.Error!void {
         // A local pack can contain unrelated rows. Export from the build.
         if (inv.stream) |sink| {
             var seen: std.AutoHashMapUnmanaged(pack.Key, void) = .empty;
@@ -74,7 +80,10 @@ pub const Inventory = struct {
             const bytes = if (@hasField(@TypeOf(code), "words")) std.mem.sliceAsBytes(code.words) else code.bytes;
             var hash = Hash.init(.{});
             add(&hash, code);
-            row.* = .{ .digest = try inv.a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower)), .size_bytes = bytes.len };
+            row.* = .{
+                .digest = try inv.a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower)),
+                .size_bytes = bytes.len,
+            };
         }
     }
 };
@@ -82,7 +91,16 @@ pub const Inventory = struct {
 pub const Store = struct {
     inventory: ?*Inventory = null,
     pack: pack.Store,
-    pub fn open(a: A, io: Io, home: S, options: Options, target: @import("executable.zig").Target, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module) !Store {
+
+    pub fn open(
+        a: A,
+        io: Io,
+        home: S,
+        options: Options,
+        target: @import("executable.zig").Target,
+        cpu: @import("../cpu_features.zig").CpuFeatures,
+        m: *const ssa.Module,
+    ) !Store {
         return .{ .pack = try .openPack(a, io, home, options, @tagName(target), cpu, m, null) };
     }
 
@@ -111,15 +129,25 @@ pub const Store = struct {
         var body = f.*;
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
         @import("bodies.zig").feed(&h, body, callees);
-        if (masks) |table| for (callees.list.items) |id| {
-            if (id >= table.len) return null;
-            add(&h, table[id]);
-        };
+        if (masks) |table| {
+            for (callees.list.items) |id| {
+                if (id >= table.len) return null;
+                add(&h, table[id]);
+            }
+        }
         return h.finalResult();
     }
 
     /// `i` is the place of `result` among those that `capture` gets.
-    pub fn take(s: *Store, a: A, i: usize, f: *const ssa.Function, callees: Callees, masks: ?[]const u32, result: anytype) A.Error!bool {
+    pub fn take(
+        s: *Store,
+        a: A,
+        i: usize,
+        f: *const ssa.Function,
+        callees: Callees,
+        masks: ?[]const u32,
+        result: anytype,
+    ) A.Error!bool {
         const key = s.keyOf(f, callees, masks) orelse return false;
         var r = s.pack.lookup(i, key) orelse return false;
         const T = std.meta.Child(@TypeOf(result));
@@ -138,7 +166,8 @@ pub const Store = struct {
         return true;
     }
 
-    /// After all checks and before addresses are written into the patches. Without `bodies`, one result for each function.
+    /// After all checks and before addresses are written into the patches. Without `bodies`, one result for each
+    /// function.
     pub fn capture(s: *Store, m: *const ssa.Module, bodies: ?Bodies, results: anytype) A.Error!void {
         if (s.inventory) |inv| try inv.collect(&s.pack, m, bodies, results);
         return s.pack.publish(results, if (bodies) |b| b.uses else null, saveCode);

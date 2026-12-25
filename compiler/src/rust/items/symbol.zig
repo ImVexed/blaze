@@ -15,5 +15,6 @@ pub fn of(c: anytype, d: Def) ?Symbol {
 
 /// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
 pub fn exported(c: anytype, d: Def) ?ids.Symbol {
-    return c.metadata.items[d.index].export_name orelse if (c.askedOf(d).contains(.no_mangle)) c.column(d, .name) else null;
+    return c.metadata.items[d.index].export_name orelse
+        if (c.askedOf(d).contains(.no_mangle)) c.column(d, .name) else null;
 }

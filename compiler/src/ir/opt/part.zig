@@ -11,7 +11,8 @@ pub const Part = struct {
     /// By function here, its number in the whole module.
     whole: std.ArrayList(u32),
 
-    /// `a` is an arena. The part has the module's data, and lists of its own for all that the numbers of functions are in.
+    /// `a` is an arena. The part has the module's data, and lists of its own for all that the numbers of functions are
+    /// in.
     pub fn of(a: A, m: *const ssa.Module, asked: []const u32) A.Error!Part {
         var part: Part = .{ .module = m.*, .whole = .empty };
         part.module.functions = .empty;

@@ -1,11 +1,13 @@
 //! What each part of a program asked for while it was made, in the order in which it asked.
 //!
 //! A function gets its number, and a piece of data its place, when something first asks for it. So what these notes say
-//! about a program gives every number and every place in it, and `Replay` finds them again after some parts of it changed,
-//! without making any part a second time.
+//! about a program gives every number and every place in it, and `Replay` finds them again after some parts of it
+//! changed, without making any part a second time.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 pub const Kind = enum(u3) {
     function,
@@ -59,11 +61,17 @@ pub const Notes = struct {
     /// `own`: it has its bytes to itself, and does not lie in those of the program's sections or of another piece.
     /// `shared`: whoever has equal bytes uses it. `alignment` is that of its value, as a power of two, and `empty` says
     /// that the value has no bytes, so that the piece has one.
-    pub const Piece = packed struct(u8) { own: bool = true, shared: bool = false, empty: bool = false, alignment: u5 = 0 };
+    pub const Piece = packed struct(u8) {
+        own: bool = true,
+        shared: bool = false,
+        empty: bool = false,
+        alignment: u5 = 0,
+    };
 
     pub fn count(n: *const Notes, kind: Kind) u32 {
         return n.counts[@backingInt(kind)];
     }
+
     /// How much each segment is aligned if it has these pieces beside `sections`.
     pub fn alignments(all: []const ssa.Module.Piece, sections: []const ssa.Section, threads: ssa.Threads) [2]u32 {
         var out: [2]u32 = @splat(1);
@@ -79,12 +87,12 @@ pub const Log = struct {
     /// Null where nobody wants them.
     a: ?A = null,
     /// Of the parts that are being made, the outermost first.
-    open_: std.ArrayList(Event) = .empty,
-    events: std.ArrayList(Event) = .empty,
-    bodies: std.ArrayList(Range) = .empty,
-    made: std.ArrayList(Made) = .empty,
-    homes: std.ArrayList(u32) = .empty,
-    pieces: std.ArrayList(Notes.Piece) = .empty,
+    open_: ArrayList(Event) = .empty,
+    events: ArrayList(Event) = .empty,
+    bodies: ArrayList(Range) = .empty,
+    made: ArrayList(Made) = .empty,
+    homes: ArrayList(u32) = .empty,
+    pieces: ArrayList(Notes.Piece) = .empty,
     wanted: u32 = 0,
     threads: u32 = 0,
     values: u32 = 0,
@@ -94,24 +102,33 @@ pub const Log = struct {
     first: [2]u32 = @splat(0),
     /// Something was asked for that these notes cannot say.
     lost: bool = false,
-    /// Notes that these go on from: how much of each kind they have, and how many events. What asked for more when it got
-    /// one of those numbers is there.
+    /// Notes that these go on from: how much of each kind they have, and how many events. What asked for more when it
+    /// got one of those numbers is there.
     old: [kinds]u32 = @splat(0),
     before: u32 = 0,
     /// Functions of theirs that have other code now.
-    again: std.ArrayList(Again) = .empty,
+    again: ArrayList(Again) = .empty,
 
     pub const Again = struct { function: u32, range: Range };
 
     /// Goes on from `notes`.
     pub fn from(a: A, notes: *const Notes) Log {
         const n = notes.counts;
-        return .{ .a = a, .old = n, .before = @intCast(notes.events.len), .wanted = n[@backingInt(Kind.wanted)], .threads = n[@backingInt(Kind.thread)], .values = n[@backingInt(Kind.value)], .first = notes.first };
+        return .{
+            .a = a,
+            .old = n,
+            .before = @intCast(notes.events.len),
+            .wanted = n[@backingInt(Kind.wanted)],
+            .threads = n[@backingInt(Kind.thread)],
+            .values = n[@backingInt(Kind.value)],
+            .first = notes.first,
+        };
     }
 
     pub fn on(l: *const Log) bool {
         return l.a != null;
     }
+
     pub fn deinit(l: *Log) void {
         const a = l.a orelse return;
         inline for (.{ &l.open_, &l.events, &l.bodies, &l.made, &l.homes, &l.pieces, &l.again }) |list| list.deinit(a);
@@ -128,6 +145,7 @@ pub const Log = struct {
         if (kind != .act) l.next[@backingInt(kind)] = @max(l.next[@backingInt(kind)], n + 1);
         try l.open_.append(a, .{ .kind = kind, .at = at });
     }
+
     pub fn act(l: *Log, x: Act) A.Error!void {
         return l.touch(.act, @backingInt(x));
     }
@@ -136,11 +154,13 @@ pub const Log = struct {
     pub fn open(l: *const Log) usize {
         return l.open_.items.len;
     }
+
     /// The part has its number, and whoever is outside asked for it.
     pub fn close(l: *Log, mark: usize, kind: Kind, n: u32) A.Error!void {
         try l.end(mark, kind, n);
         return l.touch(kind, n);
     }
+
     /// The same where nobody asked for it.
     pub fn end(l: *Log, mark: usize, kind: Kind, n: u32) A.Error!void {
         const a = l.a orelse return;
@@ -149,10 +169,15 @@ pub const Log = struct {
         const known = n < l.old[@backingInt(kind)];
         if (own.len != 0 and !alone and !known) {
             const range = try l.take(a, mark);
-            if (std.math.cast(u29, n)) |at| try l.made.append(a, .{ .of = .{ .kind = kind, .at = at }, .range = range }) else l.lost = true;
+            if (std.math.cast(u29, n)) |at| {
+                try l.made.append(a, .{ .of = .{ .kind = kind, .at = at }, .range = range });
+            } else {
+                l.lost = true;
+            }
         }
         l.drop(mark);
     }
+
     /// A part without a number. Null where finding it asked for nothing.
     pub fn value(l: *Log, mark: usize) A.Error!?u32 {
         if (!l.on() or l.open_.items.len == mark) return null;
@@ -160,10 +185,12 @@ pub const Log = struct {
         try l.close(mark, .value, l.values - 1);
         return l.values - 1;
     }
+
     /// It was nothing new.
     pub fn drop(l: *Log, mark: usize) void {
         if (l.on()) l.open_.shrinkRetainingCapacity(mark);
     }
+
     /// All of it was for the code of function `n`. The functions come in order.
     pub fn body(l: *Log, mark: usize, n: usize) A.Error!void {
         const a = l.a orelse return;
@@ -174,6 +201,7 @@ pub const Log = struct {
         if (l.bodies.items.len != n - old) l.lost = true;
         try l.bodies.append(a, range);
     }
+
     fn take(l: *Log, a: A, mark: usize) A.Error!Range {
         const own = l.open_.items[mark..];
         const range: Range = .{ .start = l.before + @as(u32, @intCast(l.events.items.len)), .len = @intCast(own.len) };
@@ -184,10 +212,12 @@ pub const Log = struct {
     pub fn piece(l: *Log, x: Notes.Piece) A.Error!void {
         try l.pieces.append(l.a orelse return, x);
     }
+
     pub fn static(l: *Log) A.Error!u32 {
         try l.homes.append(l.a orelse return 0, Notes.none);
         return l.old[@backingInt(Kind.static)] + @as(u32, @intCast(l.homes.items.len - 1));
     }
+
     /// The static with number `n` has piece `at`.
     pub fn home(l: *Log, n: u32, at: u32) void {
         l.homes.items[n - l.old[@backingInt(Kind.static)]] = at;
@@ -197,7 +227,11 @@ pub const Log = struct {
     pub fn rest(l: *Log, module: *const ssa.Module, functions: usize) A.Error!void {
         const a = l.a orelse return;
         while (l.pieces.items.len < module.pieces.items.len) try l.pieces.append(a, .{});
-        for ([_]Kind{ .function, .symbol, .piece }, [_]usize{ functions, module.extern_syms.items.len, module.pieces.items.len }) |kind, count| {
+        for ([_]Kind{ .function, .symbol, .piece }, [_]usize{
+            functions,
+            module.extern_syms.items.len,
+            module.pieces.items.len,
+        }) |kind, count| {
             for (l.next[@backingInt(kind)]..count) |n| try l.touch(kind, @intCast(n));
         }
     }
@@ -209,15 +243,23 @@ pub const Log = struct {
         @memcpy(bodies[0..notes.bodies.len], notes.bodies);
         for (l.again.items) |x| bodies[x.function] = x.range;
         for (l.bodies.items, l.old[@backingInt(Kind.function)]..) |range, i| bodies[i] = range;
-        const pieces = try std.mem.concat(a, Notes.Piece, &.{ notes.pieces, l.pieces.items });
+        const pieces = try mem.concat(a, Notes.Piece, &.{ notes.pieces, l.pieces.items });
         return .{
-            .events = try std.mem.concat(a, Event, &.{ notes.events, l.events.items }),
+            .events = try mem.concat(a, Event, &.{ notes.events, l.events.items }),
             .bodies = bodies,
-            .made = try std.mem.concat(a, Made, &.{ notes.made, l.made.items }),
+            .made = try mem.concat(a, Made, &.{ notes.made, l.made.items }),
             .root = notes.root,
-            .homes = try std.mem.concat(a, u32, &.{ notes.homes, l.homes.items }),
+            .homes = try mem.concat(a, u32, &.{ notes.homes, l.homes.items }),
             .pieces = pieces,
-            .counts = .{ functions, symbols, @intCast(pieces.len), l.threads, @intCast(notes.homes.len + l.homes.items.len), l.values, l.wanted },
+            .counts = .{
+                functions,
+                symbols,
+                @intCast(pieces.len),
+                l.threads,
+                @intCast(notes.homes.len + l.homes.items.len),
+                l.values,
+                l.wanted,
+            },
             .first = notes.first,
         };
     }
@@ -237,7 +279,12 @@ pub const Log = struct {
             .root = root,
             .homes = l.homes.items,
             .pieces = pieces,
-            .counts = .{ @intCast(module.functions.items.len), @intCast(module.extern_syms.items.len), @intCast(pieces.len), l.threads, @intCast(l.homes.items.len), l.values, l.wanted },
+            .counts = .{
+                @intCast(module.functions.items.len), @intCast(module.extern_syms.items.len),
+                @intCast(pieces.len),                 l.threads,
+                @intCast(l.homes.items.len),          l.values,
+                l.wanted,
+            },
             .first = l.first,
         };
         return if (try differs(a, &notes, module, pieces)) |why| .{ .none = why } else .{ .notes = notes };
@@ -245,7 +292,8 @@ pub const Log = struct {
 };
 pub const Result = union(enum) { notes: Notes, none: []const u8 };
 
-/// Why the notes do not lead to the numbers of `module`, if they do not. Says in `pieces` which have bytes of their own.
+/// Why the notes do not lead to the numbers of `module`, if they do not. Says in `pieces` which have bytes of their
+/// own.
 fn differs(a: A, notes: *const Notes, module: *const ssa.Module, pieces: []Notes.Piece) A.Error!?[]const u8 {
     var ends = notes.first;
     for (module.pieces.items, pieces) |x, *to| {
@@ -256,18 +304,30 @@ fn differs(a: A, notes: *const Notes, module: *const ssa.Module, pieces: []Notes
     var r: Replay = try .init(a, notes, module.pieces.items);
     defer r.deinit();
     if (!try r.run()) return "a note makes no sense";
-    for (r.numbers, std.meta.fieldNames(Kind)[0..kinds]) |numbers, name| for (numbers, 0..) |n, i| if (n != i) return name;
+    for (r.numbers, std.meta.fieldNames(Kind)[0..kinds]) |numbers, name| {
+        for (numbers, 0..) |n, i| if (n != i) return name;
+    }
     for (r.places, module.pieces.items) |at, x| if (at != x.at) return "a piece lies somewhere else";
     const threads = module.threads;
     const globals = if (threads.offsets.len == 0) module.globals.items.len else threads.at;
-    const end = if (threads.offsets.len == 0) r.ends[1] else std.mem.alignForward(u32, @max(ssa.Module.runtime_globals_size, r.ends[1]), threads.alignment);
+    const end = if (threads.offsets.len == 0)
+        r.ends[1]
+    else
+        mem.alignForward(u32, @max(ssa.Module.runtime_globals_size, r.ends[1]), threads.alignment);
     if (r.ends[0] != module.rodata.items.len or end != globals) return "something follows the last piece";
-    if (!std.meta.eql(Notes.alignments(module.pieces.items, module.sections.items, threads), .{ module.rodata_alignment, module.globals_alignment })) return "a segment is aligned for something else";
+    if (!std.meta.eql(Notes.alignments(
+        module.pieces.items,
+        module.sections.items,
+        threads,
+    ), .{ module.rodata_alignment, module.globals_alignment })) {
+        return "a segment is aligned for something else";
+    }
     return null;
 }
+
 fn start(end: u32, x: ssa.Module.Piece) u32 {
     const from = if (x.global) @max(ssa.Module.runtime_globals_size, end) else end;
-    return std.mem.alignForward(u32, from, x.alignment);
+    return mem.alignForward(u32, from, x.alignment);
 }
 
 /// Gives the numbers and places that a program with these notes has.
@@ -278,7 +338,7 @@ pub const Replay = struct {
     /// By kind and old number, the new one, or `Notes.none` for a part that nobody asks for any more.
     numbers: [kinds][]u32,
     /// By kind, the old numbers in the new order.
-    order: [kinds]std.ArrayList(u32) = @splat(.empty),
+    order: [kinds]ArrayList(u32) = @splat(.empty),
     /// By piece, where it lies now.
     places: []u32,
     /// How long the segments are, without what follows the last piece.
@@ -288,18 +348,27 @@ pub const Replay = struct {
     /// By new number of a function, that of the one that asked first, or its own.
     askers: []u32,
     by: u32 = none,
-    settling: std.ArrayList(u32) = .empty,
+    settling: ArrayList(u32) = .empty,
     walked: usize = 0,
     /// The notes make no sense.
     broken: bool = false,
     /// Statics whose value is being found, and those that wait for them to get a place.
     pending: u32 = 0,
-    waiting: std.ArrayList(u32) = .empty,
+    waiting: ArrayList(u32) = .empty,
 
     const none = Notes.none;
 
     pub fn init(a: A, notes: *const Notes, all: []const ssa.Module.Piece) A.Error!Replay {
-        var r: Replay = .{ .a = a, .notes = notes, .all = all, .numbers = undefined, .askers = try a.alloc(u32, notes.counts[@backingInt(Kind.function)]), .places = try a.alloc(u32, all.len), .ends = notes.first, .made = undefined };
+        var r: Replay = .{
+            .a = a,
+            .notes = notes,
+            .all = all,
+            .numbers = undefined,
+            .askers = try a.alloc(u32, notes.counts[@backingInt(Kind.function)]),
+            .places = try a.alloc(u32, all.len),
+            .ends = notes.first,
+            .made = undefined,
+        };
         for (&r.numbers, &r.made, &r.order, notes.counts) |*numbers, *made, *order, count| {
             numbers.* = try a.alloc(u32, count);
             @memset(numbers.*, none);
@@ -311,6 +380,7 @@ pub const Replay = struct {
         for (notes.made, 1..) |x, i| r.made[@backingInt(x.of.kind)][x.of.at] = @intCast(i);
         return r;
     }
+
     pub fn deinit(r: *Replay) void {
         for (r.numbers, r.made, &r.order) |x, y, *z| {
             r.a.free(x);
@@ -398,6 +468,7 @@ pub const Replay = struct {
             if (home != none) try r.touch(.{ .kind = .piece, .at = @intCast(home) });
         }
     }
+
     fn begin(r: *Replay, e: Event) A.Error!void {
         try r.waiting.append(r.a, e.at);
         r.pending += 1;
@@ -429,7 +500,9 @@ pub const Replay = struct {
         while (i != 0) {
             i -= 1;
             const y = r.all[i];
-            if (r.notes.pieces[i].own and y.global == x.global and y.at <= x.at) return if (r.places[i] == none) none else r.places[i] + (x.at - y.at);
+            if (r.notes.pieces[i].own and y.global == x.global and y.at <= x.at) {
+                return if (r.places[i] == none) none else r.places[i] + (x.at - y.at);
+            }
         }
         return none;
     }

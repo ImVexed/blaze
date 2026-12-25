@@ -2,7 +2,8 @@
 const std = @import("std");
 const Def = @import("../ids.zig").Def;
 
-/// The x86 features that mean another one is there too, with those they name. Rustc's table, without the rows below AVX.
+/// The x86 features that mean another one is there too, with those they name. Rustc's table, without the rows below
+/// AVX.
 const brings = std.StaticStringMap([]const []const u8).initComptime(.{
     .{ "avx2", &.{"avx"} },
     .{ "avx512bf16", &.{"avx512bw"} },

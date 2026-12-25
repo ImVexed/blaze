@@ -1,6 +1,7 @@
 //! TOML cursor shared by Cargo manifests, config files and lockfiles.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const mem = std.mem;
 pub const ParseError = Allocator.Error || error{InvalidEscape};
 
 pub const TomlCursor = struct {
@@ -23,7 +24,7 @@ pub const TomlCursor = struct {
     }
 
     pub inline fn startsWith(self: *const TomlCursor, lit: []const u8) bool {
-        return std.mem.startsWith(u8, self.src[self.pos..], lit);
+        return mem.startsWith(u8, self.src[self.pos..], lit);
     }
 
     pub fn skipHorizWs(self: *TomlCursor) void {
@@ -87,7 +88,7 @@ pub const TomlCursor = struct {
         const basic = self.peek() == '"';
         const multiline = self.startsWith("\"\"\"");
         const raw = self.readRawValue();
-        if (!basic or std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
+        if (!basic or mem.indexOfScalar(u8, raw, '\\') == null) return raw;
 
         // Every escape shrinks or preserves the byte count.
         var arena = self.decoded.promote(gpa);
@@ -123,10 +124,12 @@ pub const TomlCursor = struct {
                         return error.InvalidEscape;
                     }
                     const hex = raw[i..][0..digits];
-                    for (hex) |c| if (!std.ascii.isHex(c)) {
-                        @branchHint(.unlikely);
-                        return error.InvalidEscape;
-                    };
+                    for (hex) |c| {
+                        if (!std.ascii.isHex(c)) {
+                            @branchHint(.unlikely);
+                            return error.InvalidEscape;
+                        }
+                    }
                     const cp = std.fmt.parseInt(u21, hex, 16) catch {
                         @branchHint(.unlikely);
                         return error.InvalidEscape;
@@ -213,16 +216,26 @@ pub const TomlCursor = struct {
             return out;
         }
         const start = self.pos;
-        while (!self.eof() and self.peek() != '\n' and self.peek() != '\r' and self.peek() != '#' and self.peek() != ',' and self.peek() != '}') : (self.pos += 1) {}
-        return std.mem.trim(u8, self.src[start..self.pos], " \t");
+        while (!self.eof() and
+            self.peek() != '\n' and
+            self.peek() != '\r' and
+            self.peek() != '#' and
+            self.peek() != ',' and
+            self.peek() != '}') : (self.pos += 1)
+        {}
+        return mem.trim(u8, self.src[start..self.pos], " \t");
     }
 
     pub fn readBoolValue(self: *TomlCursor) bool {
         const s = self.readRawValue();
-        return std.mem.eql(u8, s, "true");
+        return mem.eql(u8, s, "true");
     }
 
-    pub fn readStringArray(self: *TomlCursor, gpa: Allocator, out: *std.ArrayListUnmanaged([]const u8)) ParseError!void {
+    pub fn readStringArray(
+        self: *TomlCursor,
+        gpa: Allocator,
+        out: *std.ArrayListUnmanaged([]const u8),
+    ) ParseError!void {
         if (self.peek() != '[') {
             self.skipValue();
             return;
@@ -248,7 +261,12 @@ pub const TomlCursor = struct {
 
     pub fn readInlineKey(self: *TomlCursor) []const u8 {
         const start = self.pos;
-        while (!self.eof() and self.peek() != '=' and self.peek() != ',' and self.peek() != '}' and self.peek() != '\n') : (self.pos += 1) {}
+        while (!self.eof() and
+            self.peek() != '=' and
+            self.peek() != ',' and
+            self.peek() != '}' and
+            self.peek() != '\n') : (self.pos += 1)
+        {}
         return self.src[start..self.pos];
     }
 
@@ -281,6 +299,12 @@ pub const TomlCursor = struct {
             }
             return;
         }
-        while (!self.eof() and self.peek() != '\n' and self.peek() != '\r' and self.peek() != '#' and self.peek() != ',' and self.peek() != '}') : (self.pos += 1) {}
+        while (!self.eof() and
+            self.peek() != '\n' and
+            self.peek() != '\r' and
+            self.peek() != '#' and
+            self.peek() != ',' and
+            self.peek() != '}') : (self.pos += 1)
+        {}
     }
 };

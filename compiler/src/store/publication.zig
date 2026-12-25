@@ -5,6 +5,8 @@ const std = @import("std");
 const Io = std.Io;
 const builtin = @import("builtin");
 const os = builtin.os.tag;
+const heap = std.heap;
+const posix = std.posix;
 const windows = os == .windows;
 /// `file`: a power cut cannot leave the name with missing bytes. Use it when
 /// nothing checks the content on reading. It may still lose the whole write.
@@ -22,7 +24,13 @@ const piece = if (builtin.is_test) 1 << 12 else 1 << 30;
 /// All of a file that an earlier run left to save work, or null where that work has to be done again. No caller says
 /// how large the file may be: `write` takes any number of bytes, so a limit here would end the run after the one that
 /// went over it. A file that is larger than the memory is null too, like any that cannot be read.
-pub fn read(io: Io, dir: Io.Dir, path: []const u8, a: std.mem.Allocator, comptime alignment: std.mem.Alignment) Io.Cancelable!?[]align(alignment.toByteUnits()) u8 {
+pub fn read(
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    a: std.mem.Allocator,
+    comptime alignment: std.mem.Alignment,
+) Io.Cancelable!?[]align(alignment.toByteUnits()) u8 {
     const file = dir.openFile(io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else null;
     defer file.close(io);
     const stat = file.stat(io) catch |err| return if (err == error.Canceled) error.Canceled else null;
@@ -44,20 +52,22 @@ pub fn read(io: Io, dir: Io.Dir, path: []const u8, a: std.mem.Allocator, comptim
     return bytes;
 }
 
-pub const Mapping = []align(std.heap.page_size_min) u8;
-/// The same as memory that `unmap` gives back. What this process writes there stays with it, and pages that it only reads
-/// are those that the system has of the file. A file that `write` replaces is still there.
+pub const Mapping = []align(heap.page_size_min) u8;
+
+/// The same as memory that `unmap` gives back. What this process writes there stays with it, and pages that it only
+/// reads are those that the system has of the file. A file that `write` replaces is still there.
 pub fn map(io: Io, dir: Io.Dir, path: []const u8) Io.Cancelable!?Mapping {
-    if (windows) return read(io, dir, path, std.heap.page_allocator, .fromByteUnits(std.heap.page_size_min));
+    if (windows) return read(io, dir, path, heap.page_allocator, .fromByteUnits(heap.page_size_min));
     const file = dir.openFile(io, path, .{}) catch |err| return if (err == error.Canceled) error.Canceled else null;
     defer file.close(io);
     const stat = file.stat(io) catch |err| return if (err == error.Canceled) error.Canceled else null;
     const size = std.math.cast(usize, stat.size) orelse return null;
     if (stat.kind != .file or size == 0) return null;
-    return std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch null;
+    return posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch null;
 }
+
 pub fn unmap(memory: Mapping) void {
-    if (windows) std.heap.page_allocator.free(memory) else std.posix.munmap(memory);
+    if (windows) heap.page_allocator.free(memory) else posix.munmap(memory);
 }
 
 pub fn write(io: Io, dir: Io.Dir, path: []const u8, parts: []const []const u8, options: Options) !void {
@@ -106,13 +116,13 @@ pub fn replace(io: Io, tmp: *Io.File.Atomic, sync: bool) !void {
 /// later. On Darwin `fsync` does not promise that: the drive may reorder.
 pub fn order(io: Io, file: Io.File) !void {
     if (os == .macos) {
-        while (true) switch (std.posix.errno(std.c.fcntl(file.handle, std.c.F.BARRIERFSYNC, @as(c_int, 0)))) {
+        while (true) switch (posix.errno(std.c.fcntl(file.handle, std.c.F.BARRIERFSYNC, @as(c_int, 0)))) {
             .SUCCESS => return,
             .INTR => continue,
             .OPNOTSUPP, .INVAL, .NOTTY => break, // The filesystem has no barrier.
             .NOSPC => return error.NoSpaceLeft,
             .IO => return error.InputOutput,
-            else => |err| return std.posix.unexpectedErrno(err),
+            else => |err| return posix.unexpectedErrno(err),
         };
     }
     try file.sync(io);
@@ -157,7 +167,7 @@ test "store a kept file has no largest size, and one that cannot be read is none
     try t.expectEqual(null, try read(t.io, tmp.dir, ".", t.allocator, .@"1"));
     // More than there is memory for.
     var room: [64]u8 = undefined;
-    var little: std.heap.FixedBufferAllocator = .init(&room);
+    var little: heap.FixedBufferAllocator = .init(&room);
     try t.expectEqual(null, try read(t.io, tmp.dir, "kept", little.allocator(), .@"1"));
 }
 

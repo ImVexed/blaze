@@ -29,16 +29,17 @@ pub const rounds = driver.rounds;
 pub const max_clones = driver.max_clones;
 
 // Single steps, for builds that take no more than these.
-pub const inlineSingle = @import("opt/inliner.zig").inlineSingle;
-pub const offers = @import("opt/inliner.zig").offers;
+pub const inlineSingle = inliner.inlineSingle;
+pub const offers = inliner.offers;
 pub const Part = @import("opt/part.zig").Part;
-pub const reach = @import("opt/reach.zig").run;
+pub const reach = reached.run;
 pub const reached = @import("opt/reach.zig");
 pub const settle = @import("opt/settled.zig").run;
 pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
 
 /// For measurements.
 pub const dropPads = @import("opt/cfg.zig").dropPads;
+const inliner = @import("opt/inliner.zig");
 
 /// Give the edge its own block when it can take ordinary instructions.
 pub fn splitEdge(a: std.mem.Allocator, f: *ssa.Function, from: ssa.BlockId, to: ssa.BlockId) !?ssa.BlockId {
@@ -74,6 +75,6 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const forwardStores = @import("opt/dse.zig").run;
     pub const loop_lanes = @import("opt/loop_lanes.zig");
     pub const random_loops = @import("opt/tests/loop_lanes.zig");
-    pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions;
+    pub const inlineSmallFunctions = inliner.inlineSmallFunctions;
     pub const valId = @import("opt/poly_dedup.zig").valId;
 } else struct {};

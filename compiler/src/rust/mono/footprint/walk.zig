@@ -1,18 +1,28 @@
-//! What each test of a program reaches, from a graph that no longer needs the program: `footprint.zig` makes it once for
-//! a program, and whichever tests somebody selects later are walked in it.
+//! What each test of a program reaches, from a graph that no longer needs the program: `footprint.zig` makes it once
+//! for a program, and whichever tests somebody selects later are walked in it.
 const std = @import("std");
 const dense = @import("../../../store/dense.zig");
 const Team = @import("../../../fast/team.zig").Team;
 const Blake3 = std.crypto.hash.Blake3;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
 
 pub const Key = [16]u8;
-/// `outside`: why it has to run every time. Tests of one `group` share memory that one of them can write to, so each may
-/// depend on what the others did: all of them pass together, or nobody knows. The key has those of the others.
-/// `unread`: it was not walked, because it was not to run. Nothing here says anything about it, and the others are
-/// described as they are in a run without it.
-pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, group: ?u32 = null, streams: bool = false, unread: bool = false };
+/// `outside`: why it has to run every time. Tests of one `group` share memory that one of them can write to, so each
+/// may depend on what the others did: all of them pass together, or nobody knows. The key has those of the others. `unread`:
+/// it was not walked, because it was not to run. Nothing here says anything about it, and the others are described as
+/// they are in a run without it.
+pub const Test = struct {
+    path: S,
+    key: Key,
+    outside: ?S,
+    fixed: bool = false,
+    group: ?u32 = null,
+    streams: bool = false,
+    unread: bool = false,
+};
 
 /// Why a test that nobody asked about has to run.
 const not_read = "nobody has looked at what it uses";
@@ -133,14 +143,16 @@ pub const Graph = struct {
         defer for (lanes) |*l| l.arena.deinit();
         if (g.flags[0].child) return g.main(a, &lanes[0]);
         const out = try a.alloc(Test, g.tests.len);
-        var all: std.ArrayList(u32) = .empty;
+        var all: ArrayList(u32) = .empty;
         for (out, g.tests, 0..) |*to, case, i| {
             to.* = .{ .path = try a.dupe(u8, g.say(case.path)), .key = @splat(0), .outside = null };
-            if (runs) |r| if (!r[i]) {
-                to.outside = not_read;
-                to.unread = true;
-                continue;
-            };
+            if (runs) |r| {
+                if (!r[i]) {
+                    to.outside = not_read;
+                    to.unread = true;
+                    continue;
+                }
+            }
             if (case.node == none) to.outside = "the compiler has no code of it" else try all.append(work, @intCast(i));
         }
         const found = try work.alloc(anyerror!Walked, all.items.len);
@@ -162,12 +174,23 @@ pub const Graph = struct {
         one[0] = .{ .path = "main", .key = @splat(0), .outside = "unknown startup code" };
         if (g.flags[0].begins or g.roots.len == 0) return one;
         const found = try lane.walk(g.roots[0], "main", "");
-        one[0] = if (found.outside) |why| .{ .path = "main", .key = @splat(0), .outside = try a.dupe(u8, why) } else .{ .path = "main", .key = found.key, .fixed = true, .outside = null, .streams = found.does.streams };
+        one[0] = if (found.outside) |why|
+            .{ .path = "main", .key = @splat(0), .outside = try a.dupe(u8, why) }
+        else
+            .{ .path = "main", .key = found.key, .fixed = true, .outside = null, .streams = found.does.streams };
         return one;
     }
 
     /// What tests are to each other. `found` is by `walked`, which has numbers of tests.
-    fn together(g: *const Graph, a: A, work: A, lane: *Lane, out: []Test, walked: []const u32, found: []const anyerror!Walked) !void {
+    fn together(
+        g: *const Graph,
+        a: A,
+        work: A,
+        lane: *Lane,
+        out: []Test,
+        walked: []const u32,
+        found: []const anyerror!Walked,
+    ) !void {
         // By test, another of its group, or itself.
         const groups = try work.alloc(u32, out.len);
         for (groups, 0..) |*to, i| to.* = @intCast(i);
@@ -194,32 +217,63 @@ pub const Graph = struct {
                 const first = try shared.getOrPut(work, node);
                 if (!first.found_existing) first.value_ptr.* = i else {
                     join(groups, first.value_ptr.*, i);
-                    for ([_]u32{ first.value_ptr.*, i }) |k| if (through[k].len == 0) {
-                        through[k] = g.named(g.shared, node);
-                    };
+                    for ([_]u32{ first.value_ptr.*, i }) |k| {
+                        if (through[k].len == 0) {
+                            through[k] = g.named(g.shared, node);
+                        }
+                    }
                 }
             }
         }
         // The harness can also reach a test's shared memory through an allocator.
         if (g.roots.len == 0) return error.MissingMain;
-        if (shared.count() != 0) for (try lane.harness()) |node| if (shared.get(node)) |i| {
-            for (out, 0..) |*t, x| if (find(groups, @intCast(x)) == find(groups, i) and t.outside == null) {
-                t.outside = try std.fmt.allocPrint(a, "it uses `{s}`, which the harness changes too", .{g.named(g.shared, node)});
-            };
-        };
-        if (g.flags[0].begins) for (out) |*t| if (t.outside == null) {
-            t.outside = "some code of the program runs before `main`";
-        };
-        for (out, does) |*t, effect| {
-            if (t.outside == null) t.fixed = true;
-            for ([_]Does{ .{ .metadata = effect.metadata }, .{ .inode = effect.inode }, .{ .native_process = effect.native_process } }) |part| {
-                if (part.refusal()) |why| t.outside = if (t.outside) |prior| try std.fmt.allocPrint(a, "{s}\n  {s}", .{ prior, why }) else why;
+        if (shared.count() != 0) {
+            for (try lane.harness()) |node| {
+                if (shared.get(node)) |i| {
+                    for (out, 0..) |*t, x| {
+                        if (find(groups, @intCast(x)) == find(groups, i) and t.outside == null) {
+                            t.outside = try fmt.allocPrint(a, "it uses `{s}`, which the harness changes too", .{g.named(
+                                g.shared,
+                                node,
+                            )});
+                        }
+                    }
+                }
             }
         }
-        for (does, 0..) |x, i| for (out, does) |*t, y| if (t.outside == null) {
-            if (x.hooks) t.outside = try std.fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
-            if (x.sets and !out[i].fixed and y.traces) t.outside = try std.fmt.allocPrint(a, "it asks for a backtrace, and {s} changes the environment", .{out[i].path});
-        };
+        if (g.flags[0].begins) {
+            for (out) |*t| {
+                if (t.outside == null) {
+                    t.outside = "some code of the program runs before `main`";
+                }
+            }
+        }
+        for (out, does) |*t, effect| {
+            if (t.outside == null) t.fixed = true;
+            for ([_]Does{
+                .{ .metadata = effect.metadata },
+                .{ .inode = effect.inode },
+                .{ .native_process = effect.native_process },
+            }) |part| {
+                if (part.refusal()) |why| {
+                    t.outside = if (t.outside) |prior| try fmt.allocPrint(a, "{s}\n  {s}", .{ prior, why }) else why;
+                }
+            }
+        }
+        for (does, 0..) |x, i| {
+            for (out, does) |*t, y| {
+                if (t.outside == null) {
+                    if (x.hooks) t.outside = try fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
+                    if (x.sets and !out[i].fixed and y.traces) {
+                        t.outside = try fmt.allocPrint(
+                            a,
+                            "it asks for a backtrace, and {s} changes the environment",
+                            .{out[i].path},
+                        );
+                    }
+                }
+            }
+        }
         try finish(a, work, out, groups, through);
     }
 };
@@ -276,9 +330,9 @@ const Lane = struct {
     /// By node, the last walk that found it, and which place it has in that.
     seen: []u32 = &.{},
     number: []u32 = &.{},
-    order: std.ArrayList(u32) = .empty,
+    order: ArrayList(u32) = .empty,
     /// By place, who led to it.
-    from: std.ArrayList(u32) = .empty,
+    from: ArrayList(u32) = .empty,
 
     fn begin(l: *Lane) !void {
         const a = l.arena.allocator();
@@ -317,9 +371,9 @@ const Lane = struct {
             h.add(s);
         }
         _ = try l.find(root, root);
-        var boundaries: std.ArrayList(u32) = .empty;
+        var boundaries: ArrayList(u32) = .empty;
         var reasons: std.StringArrayHashMapUnmanaged(S) = .empty;
-        var shared: std.ArrayList(u32) = .empty;
+        var shared: ArrayList(u32) = .empty;
         var out: Walked = .{ .key = @splat(0), .outside = null, .does = .{}, .shared = &.{} };
         var looks = false;
         var i: usize = 0;
@@ -332,7 +386,12 @@ const Lane = struct {
                 continue;
             }
             out.does.add(is.does);
-            const refusal: ?S = if (is.outside) g.named(g.outside, at) else if (g.flags[0].child) is.does.refusal() else null;
+            const refusal: ?S = if (is.outside)
+                g.named(g.outside, at)
+            else if (g.flags[0].child)
+                is.does.refusal()
+            else
+                null;
             if (refusal) |why| {
                 const entry = try reasons.getOrPut(a, why);
                 if (!entry.found_existing) entry.value_ptr.* = try l.through(why, at);
@@ -349,12 +408,16 @@ const Lane = struct {
         }
         const visible = l.order.items.len;
         try l.behind(&h, boundaries.items, visible);
-        if (looks) for (l.order.items[0..visible]) |at| if (g.is[at].location) {
-            h.add(&g.own[at]);
-            // The name of the file.
-            var it = g.edgesOf(at);
-            while (it.next()) |e| h.add(&g.own[e.to]);
-        };
+        if (looks) {
+            for (l.order.items[0..visible]) |at| {
+                if (g.is[at].location) {
+                    h.add(&g.own[at]);
+                    // The name of the file.
+                    var it = g.edgesOf(at);
+                    while (it.next()) |e| h.add(&g.own[e.to]);
+                }
+            }
+        }
         out.key = h.end();
         return out;
     }
@@ -403,9 +466,11 @@ const Lane = struct {
     /// What the harness reaches but for the tests, which it calls.
     fn harness(l: *Lane) ![]const u32 {
         try l.begin();
-        for (l.g.tests) |case| if (case.node != none) {
-            l.seen[case.node] = l.round;
-        };
+        for (l.g.tests) |case| {
+            if (case.node != none) {
+                l.seen[case.node] = l.round;
+            }
+        }
         for (l.g.roots) |root| _ = try l.find(root, root);
         var i: usize = 0;
         while (i < l.order.items.len) : (i += 1) {
@@ -426,13 +491,14 @@ fn find(groups: []u32, i: u32) u32 {
     }
     return at;
 }
+
 fn join(groups: []u32, x: u32, y: u32) void {
     groups[find(groups, x)] = find(groups, y);
 }
 
 /// Gives the tests of a group what each has to know of the others.
 fn finish(a: A, work: A, tests: []Test, groups: []u32, through: []const S) !void {
-    var all: std.array_hash_map.Auto(u32, std.ArrayList(u32)) = .empty;
+    var all: std.array_hash_map.Auto(u32, ArrayList(u32)) = .empty;
     for (0..tests.len) |i| {
         const slot = try all.getOrPut(work, find(groups, @intCast(i)));
         if (!slot.found_existing) slot.value_ptr.* = .empty;
@@ -455,7 +521,13 @@ fn finish(a: A, work: A, tests: []Test, groups: []u32, through: []const S) !void
             const t = &tests[i];
             t.group = @intCast(number);
             if (outside) |o| {
-                if (t.outside == null) t.outside = try std.fmt.allocPrint(a, "it shares `{s}` with other tests, and one of them, {s}, runs every time", .{ through[i], tests[o].path });
+                if (t.outside == null) {
+                    t.outside = try fmt.allocPrint(
+                        a,
+                        "it shares `{s}` with other tests, and one of them, {s}, runs every time",
+                        .{ through[i], tests[o].path },
+                    );
+                }
                 continue;
             }
             var own: Sink = .{};

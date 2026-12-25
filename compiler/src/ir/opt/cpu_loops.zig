@@ -48,7 +48,8 @@ pub fn mapModule(a: Allocator, team: Team, module: *ssa.Module, vectors: bool) !
         fn map(w: *const @This(), lane: usize, i: usize) void {
             if (!mayMap(&w.functions[i])) return;
             defer w.made.scratch(lane).reset();
-            mapped(w.made.allocator(lane), w.made.scratch(lane).allocator(), &w.functions[i]) catch |err| w.made.failures.put(lane, i, err);
+            mapped(w.made.allocator(lane), w.made.scratch(lane).allocator(), &w.functions[i]) catch |err|
+                w.made.failures.put(lane, i, err);
         }
     };
     team.each(module.functions.items.len, &Work{ .functions = module.functions.items, .made = &made }, Work.map);

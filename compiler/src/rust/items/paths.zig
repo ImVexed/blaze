@@ -11,6 +11,7 @@ const Said = @import("context.zig").Said;
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Index = tree.Index;
+const generics = @import("generics.zig");
 pub const TraitRef = struct { def: Def, args: ty.List };
 
 pub fn subst(q: anytype, d: Def, term: ty.Term, list: ty.List) Error!ty.Term {
@@ -82,7 +83,15 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
     return argumentsFor(q, d, c, target, arguments, prefix, null);
 }
 
-fn argumentsFor(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, prefix: ty.List, selected: ?[]const bool) Error!ty.List {
+fn argumentsFor(
+    q: anytype,
+    d: Def,
+    c: *Context,
+    target: Def,
+    arguments: Index,
+    prefix: ty.List,
+    selected: ?[]const bool,
+) Error!ty.List {
     const tr = &q.source(d).tree;
     const g = try q.generics(target);
     const supplied = q.types.items(prefix);
@@ -137,19 +146,25 @@ fn argumentsFor(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, 
         const p = g.at(@intCast(i));
         const n = if (at < stop) nodes[at] else Index.none;
         const region = n != .none and tr.tag(n) == .lifetime;
-        if (selected) |used| if (!used[i]) {
-            if (n != .none and (p.sort != .region or region)) at += 1;
-            all[i] = .of(p.sort, try p.term(q.types, @intCast(i)));
-            continue;
-        };
+        if (selected) |used| {
+            if (!used[i]) {
+                if (n != .none and (p.sort != .region or region)) at += 1;
+                all[i] = .of(p.sort, try p.term(q.types, @intCast(i)));
+                continue;
+            }
+        }
         if (p.sort == .region and !region) {
             if (written) return q.fail(d, "E0747");
             // Only a type's own name may leave them out: what a trait's item borrows from is not to be seen there.
             if (q.kind(target) == .assoc_type) return q.fail(d, "E0107");
             // A hidden region is explicit in fields, even when a sibling
             // field already established the enclosing type's lifetime.
-            if (q.kind(d) == .field and fieldContext(c) and try @import("generics.zig").fieldOwner(q, d) != null) {
-                const message = try std.fmt.allocPrint(q.a, "missing lifetime in field, write `{s}<'_>`", .{q.text(q.name(target))});
+            if (q.kind(d) == .field and fieldContext(c) and try generics.fieldOwner(q, d) != null) {
+                const message = try std.fmt.allocPrint(
+                    q.a,
+                    "missing lifetime in field, write `{s}<'_>`",
+                    .{q.text(q.name(target))},
+                );
                 defer q.a.free(message);
                 return q.fail(d, message);
             }
@@ -174,7 +189,10 @@ fn argumentsFor(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, 
             },
             .const_ => blk: {
                 const declared = try q.typeOf(p.def);
-                const expected = if (q.types.flags(declared).has_param) try subst(q, d, declared, try q.types.list(all[0..i])) else declared;
+                const expected = if (q.types.flags(declared).has_param)
+                    try subst(q, d, declared, try q.types.list(all[0..i]))
+                else
+                    declared;
                 break :blk try lo.constant(q, d, c, n, expected);
             },
         };
@@ -213,7 +231,15 @@ fn unbound(q: anytype, d: Def, regions: u32, list: ty.List, into: ?u32) Error!ty
     if (regions == 0) return list;
     const opened = try q.a.alloc(ty.Arg, regions);
     defer q.a.free(opened);
-    for (opened, 0..) |*r, i| r.* = .of(.region, if (into) |n| try q.types.make(.{ .re_bound = .{ .depth = 0, .index = n + @as(u32, @intCast(i)) } }) else .re_erased);
+    for (opened, 0..) |*r, i| {
+        r.* = .of(
+            .region,
+            if (into) |n|
+                try q.types.make(.{ .re_bound = .{ .depth = 0, .index = n + @as(u32, @intCast(i)) } })
+            else
+                .re_erased,
+        );
+    }
     return fold.open(q.types, list, try q.types.list(opened)) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => q.fail(d, "bound lifetimes of a trait"),
@@ -225,12 +251,14 @@ fn uninferred(q: anytype, d: Def, list: ty.List) Error!bool {
     var walk: struct {
         ts: ty.Types,
         found: bool = false,
+
         pub fn visit(w: *@This(), t: ty.Term) anyerror!ty.Term {
             w.found = w.found or t == ty.Term.re_erased;
             return fold.mapChildren(w.ts, t, w);
         }
     } = .{ .ts = q.types };
-    _ = walk.visit(list) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else q.fail(d, "lifetimes of a trait");
+    _ = walk.visit(list) catch |e|
+        return if (e == error.OutOfMemory) error.OutOfMemory else q.fail(d, "lifetimes of a trait");
     return walk.found;
 }
 
@@ -292,7 +320,9 @@ pub const Search = struct {
                 if (k != .is_trait or k.is_trait.polarity == .negative) continue;
                 const candidate = k.is_trait;
                 const parts = q.types.items(candidate.args);
-                if (q.types.tag(parts[0].term()) != .param or q.types.field(parts[0].term(), .param, .index) != slot) continue;
+                if (q.types.tag(parts[0].term()) != .param or q.types.field(parts[0].term(), .param, .index) != slot) {
+                    continue;
+                }
                 if (!try s.leads(q, candidate.trait)) continue;
                 const actual = blk: {
                     if (parts.len == 1) break :blk try q.types.list(&.{.of(.ty, subject)});
@@ -306,9 +336,11 @@ pub const Search = struct {
                     var i = g.count();
                     while (i != 0) {
                         i -= 1;
-                        if (used[i]) if (g.at(i).default) |arg_default| {
-                            _ = mentions.visit(arg_default.term()) catch |err| return q.failed(d, err);
-                        };
+                        if (used[i]) {
+                            if (g.at(i).default) |arg_default| {
+                                _ = mentions.visit(arg_default.term()) catch |err| return q.failed(d, err);
+                            }
+                        }
                     }
                     var ctx: Context = .{ .input = true, .regions = (try q.generics(d)).late_regions };
                     const prefix = if (trait) prefix: {
@@ -369,8 +401,13 @@ pub const Search = struct {
             if (s.used == s.small.len and !try s.leads(q, super.trait)) continue;
             const outer = s.binder;
             defer s.binder = outer;
-            if (outer) |n| s.binder = std.math.add(u32, n, super.regions) catch return q.gap(d, "supertrait expansion limit");
-            try s.visit(q, d, .{ .def = super.trait, .args = try subst(q, d, try unbound(q, d, super.regions, super.args, outer), r.args) });
+            if (outer) |n| {
+                s.binder = std.math.add(u32, n, super.regions) catch return q.gap(d, "supertrait expansion limit");
+            }
+            try s.visit(q, d, .{
+                .def = super.trait,
+                .args = try subst(q, d, try unbound(q, d, super.regions, super.args, outer), r.args),
+            });
         }
     }
 
@@ -395,18 +432,21 @@ pub const Search = struct {
         try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
         if (probe.found == null) return;
         const written = try traitRef(q, d, c, n, subject);
-        // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a cycle.
+        // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a
+        // cycle.
         const tr = &q.source(d).tree;
         const segments = tr.list(tr.as(.path, n).segments);
         const given = tr.as(.segment, segments[segments.len - 1]).args;
-        if (given != .none and tr.tag(given) == .angle_args) for (tr.list(tr.as(.angle_args, given).args)) |child| {
-            if (tr.tag(child) != .assoc_eq) continue;
-            const value = tr.as(.assoc_eq, child).value;
-            if (tr.tag(value) == .arg_const) continue;
-            var ctx = c.*;
-            ctx.object = .re_static;
-            _ = try lo.lower(q, d, &ctx, value);
-        };
+        if (given != .none and tr.tag(given) == .angle_args) {
+            for (tr.list(tr.as(.angle_args, given).args)) |child| {
+                if (tr.tag(child) != .assoc_eq) continue;
+                const value = tr.as(.assoc_eq, child).value;
+                if (tr.tag(value) == .arg_const) continue;
+                var ctx = c.*;
+                ctx.object = .re_static;
+                _ = try lo.lower(q, d, &ctx, value);
+            }
+        }
         try s.visit(q, d, .{ .def = written.def, .args = try unbound(q, d, c.regions, written.args, null) });
     }
 
@@ -422,7 +462,13 @@ pub const Search = struct {
             const segments = tr.list(tr.as(.path, b.path).segments);
             const a = if (segments.len == 0) .none else tr.as(.segment, segments[segments.len - 1]).args;
             const input = a != .none and tr.tag(a) == .paren_args;
-            var ctx: Context = .{ .binder = .of(q, d, names), .regions = names.len, .input = input, .shut = input, .named = true };
+            var ctx: Context = .{
+                .binder = .of(q, d, names),
+                .regions = names.len,
+                .input = input,
+                .shut = input,
+                .named = true,
+            };
             try s.bound(q, d, &ctx, b.path, subject);
         }
     }
@@ -437,7 +483,13 @@ pub fn member(q: anytype, d: Def, r: TraitRef, name: ids.Symbol) Error!TraitRef 
 }
 
 /// The item under a binder of `binder` lifetimes, and how many the binder needs.
-pub fn constrained(q: anytype, d: Def, r: TraitRef, name: ids.Symbol, binder: u32) Error!struct { item: TraitRef, binder: u32 } {
+pub fn constrained(
+    q: anytype,
+    d: Def,
+    r: TraitRef,
+    name: ids.Symbol,
+    binder: u32,
+) Error!struct { item: TraitRef, binder: u32 } {
     var s: Search = .{ .name = name, .binder = binder };
     try s.own(q, d, r);
     if (s.found == null) try s.visit(q, d, r);
@@ -461,7 +513,12 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     while (cursor) |frame| : (cursor = frame.parent) {
         if (frame.owner == d and frame.subject == subject and frame.name == name) {
             if (try q.impliedBounds(d)) return q.fail(d, "E0391");
-            try q.note(.{ .def = d, .state = .wrong, .reason = try q.symbol("recursive projection bound"), .path = try q.a.dupe(@import("../types/cache.zig").Step, q.stack.items) });
+            try q.note(.{
+                .def = d,
+                .state = .wrong,
+                .reason = try q.symbol("recursive projection bound"),
+                .path = try q.a.dupe(@import("../types/cache.zig").Step, q.stack.items),
+            });
             return error.Cycle;
         }
     }
@@ -473,18 +530,20 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     q.expansion = null;
     defer q.expansion = expansion;
     // `Self::X` in an impl of a trait is that trait's item, also when a bound on the type has an `X`.
-    if (self_owner) |item| if (q.kind(item) == .impl and q.node(item).item_impl.trait != .none) {
-        var header: u32 = @import("generics.zig").implSelfRegions(q, item);
-        var ctx: Context = .{ .impl_region = &header, .shown = true };
-        try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
-        return s.found orelse q.fail(d, "E0220");
-    };
+    if (self_owner) |item| {
+        if (q.kind(item) == .impl and q.node(item).item_impl.trait != .none) {
+            var header: u32 = generics.implSelfRegions(q, item);
+            var ctx: Context = .{ .impl_region = &header, .shown = true };
+            try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
+            return s.found orelse q.fail(d, "E0220");
+        }
+    }
     // An item inside a function has parameters of its own, with the same numbers.
     var owner: ?Def = d;
     while (owner) |item| : (owner = if ((try q.generics(item)).parent == null) null else q.parent(item)) {
         const tr = &q.source(item).tree;
         const g = try q.generics(item);
-        if (try q.impliedBounds(item)) try @import("generics.zig").projectionSources(q, item, &s, subject);
+        if (try q.impliedBounds(item)) try generics.projectionSources(q, item, &s, subject);
         // Its supertraits are read as written: `trait T: Q + P<Self::X>` asks for the `X` of `Q`.
         if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) {
             const r: TraitRef = .{ .def = item, .args = try q.identity(item) };
@@ -498,7 +557,16 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             try s.bounds(q, p.def, .{}, q.node(p.def).param_type.bounds, subject);
         }
         const gen = switch (q.node(item)) {
-            inline .item_struct, .item_union, .item_enum, .item_impl, .item_trait, .item_trait_alias, .item_fn, .item_const, .item_type => |v| v.generics,
+            inline .item_struct,
+            .item_union,
+            .item_enum,
+            .item_impl,
+            .item_trait,
+            .item_trait_alias,
+            .item_fn,
+            .item_const,
+            .item_type,
+            => |v| v.generics,
             else => continue,
         };
         if (gen == .none) continue;
@@ -528,10 +596,13 @@ fn base(q: anytype, d: Def, c: *Context, target: Def, seg: Index) Error!ty.Ty {
     switch (q.kind(target)) {
         .param_type, .param_impl => {
             if (arguments != .none) return q.fail(d, "E0109");
-            if (c.generics) |g| return (try @import("generics.zig").lookup(q, g, target)) orelse q.fail(d, "E0128");
+            if (c.generics) |g| return (try generics.lookup(q, g, target)) orelse q.fail(d, "E0128");
             return q.param(target);
         },
-        .struct_, .enum_, .union_ => return q.types.make(.{ .adt = .{ .def = target, .args = try args(q, d, c, target, arguments, .no_args) } }),
+        .struct_, .enum_, .union_ => return q.types.make(.{ .adt = .{
+            .def = target,
+            .args = try args(q, d, c, target, arguments, .no_args),
+        } }),
         .foreign_type => {
             if (arguments != .none) return q.fail(d, "E0109");
             return q.types.make(.{ .foreign = .{ .def = target } });
@@ -539,7 +610,11 @@ fn base(q: anytype, d: Def, c: *Context, target: Def, seg: Index) Error!ty.Ty {
         .type_alias => {
             const given = try args(q, d, c, target, arguments, .no_args);
             // The value can name an argument twice, and what a body left out in it is the same in both places.
-            const same = if (c.holes) |table| @import("../types/holes.zig").named(table, given) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.fail(d, "alias argument") else given;
+            const same = if (c.holes) |table|
+                @import("../types/holes.zig").named(table, given) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory else q.fail(d, "alias argument")
+            else
+                given;
             return subst(q, d, try q.typeOf(target), same);
         },
         .trait, .trait_alias => return q.fail(d, "E0782"),
@@ -582,15 +657,19 @@ pub fn pathTo(q: anytype, d: Def, c: *Context, n: Index, len: usize) Error!ty.Ty
         if (pos == 0) {
             // `<Self>::X` is `Self::X`.
             const only = unparen(&src.tree, p.qself);
-            if (src.tree.tag(only) == .ty_path) if (q.path(d, src.tree.as(.ty_path, only).path)) |r| {
-                if (r.unresolved == 0 and r.res == .self_type) self_owner = r.res.self_type;
-                bounded = r.unresolved == 0 and hasBounds(q, r.res);
-            };
+            if (src.tree.tag(only) == .ty_path) {
+                if (q.path(d, src.tree.as(.ty_path, only).path)) |r| {
+                    if (r.unresolved == 0 and r.res == .self_type) self_owner = r.res.self_type;
+                    bounded = r.unresolved == 0 and hasBounds(q, r.res);
+                }
+            }
         } else {
             const part = try resolved(q, d, n, "unresolved qualified trait");
             if (part.res != .def) return q.fail(d, "E0404");
             var target = part.res.def;
-            if (q.kind(target) == .assoc_type) target = q.parent(target) orelse return q.fail(d, "missing associated parent");
+            if (q.kind(target) == .assoc_type) {
+                target = q.parent(target) orelse return q.fail(d, "missing associated parent");
+            }
             qualified = try makeRef(q, d, c, target, segments[pos - 1], subject);
         }
     } else {
@@ -608,7 +687,7 @@ pub fn pathTo(q: anytype, d: Def, c: *Context, n: Index, len: usize) Error!ty.Ty
             .self_type => |v| blk: {
                 if (segmentArgs(q, d, seg) != .none) return q.fail(d, "E0109");
                 self_owner = v;
-                if (c.generics) |g| if (try @import("generics.zig").lookup(q, g, v)) |t| break :blk t;
+                if (c.generics) |g| if (try generics.lookup(q, g, v)) |t| break :blk t;
                 break :blk try lo.selfType(q, v);
             },
             .def => |v| try base(q, d, c, v, seg),
@@ -617,10 +696,17 @@ pub fn pathTo(q: anytype, d: Def, c: *Context, n: Index, len: usize) Error!ty.Ty
     }
     for (segments[pos..@max(pos, @min(len, segments.len))]) |seg| {
         const sym = src.tokens.text.at(@backingInt(src.tree.token(seg)));
-        const m = if (qualified) |r0| try member(q, d, r0, sym) else if (bounded) try inferred(q, d, subject, sym, self_owner) else return q.fail(d, "E0223");
+        const m = if (qualified) |r0|
+            try member(q, d, r0, sym)
+        else if (bounded)
+            try inferred(q, d, subject, sym, self_owner)
+        else
+            return q.fail(d, "E0223");
         bounded = false;
         // A body infers the lifetimes that a declaration must name.
-        if (c.holes == null and c.output != @as(?ty.Region, .re_erased) and try uninferred(q, d, m.args)) return q.fail(d, "E0212");
+        if (c.holes == null and c.output != @as(?ty.Region, .re_erased) and try uninferred(q, d, m.args)) {
+            return q.fail(d, "E0212");
+        }
         self_owner = null;
         const list = try args(q, d, c, m.def, segmentArgs(q, d, seg), m.args);
         subject = try q.types.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = list } });

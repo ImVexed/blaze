@@ -1,15 +1,14 @@
 //! What a check keeps for the next one of the same program, so that this one asks again only what reads something that
 //! changed: each question that found nothing wrong, with all that it read, down to the digests of `facts.zig`.
 //!
-//! A part of the source that changed makes suspect the answers that were made from it. Each is made again, and where its
-//! digest is the old one, nothing above it is looked at: an edit in a body reaches those who need only the signature no
-//! more than a comment does. What has no digest, such as a checked body, counts as changed.
+//! A part of the source that changed makes suspect the answers that were made from it. Each is made again, and where
+//! its digest is the old one, nothing above it is looked at: an edit in a body reaches those who need only the
+//! signature no more than a comment does. What has no digest, such as a checked body, counts as changed.
 const std = @import("std");
 const ids = @import("ids.zig");
 const cache = @import("types/cache.zig");
 const constant = @import("types/solve/constant.zig");
 const reads = @import("types/reads.zig");
-const ty = @import("types/ty.zig");
 const digest = @import("types/digest.zig");
 const facts_mod = @import("facts.zig");
 const Facts = facts_mod.Facts;
@@ -22,6 +21,11 @@ const IdMap = @import("map.zig").Map;
 const Def = ids.Def;
 const A = std.mem.Allocator;
 const List = std.ArrayList;
+const DynamicBitSetUnmanaged = std.DynamicBitSetUnmanaged;
+const heap = std.heap;
+const math = std.math;
+const mem = std.mem;
+const meta = std.meta;
 
 /// Topics of a definition in a step: see `Reads.width`.
 pub const width = cache.Table.width + 1;
@@ -34,7 +38,7 @@ const Vertex = packed struct(u32) {
     kind: Kind,
     /// The first fact, which always counts as changed.
     const faulty: Vertex = .{ .kind = .fact, .index = 0 };
-    const nothing: Vertex = .{ .kind = .fact, .index = std.math.maxInt(u29) };
+    const nothing: Vertex = .{ .kind = .fact, .index = math.maxInt(u29) };
 };
 /// `what` is a place in `names` times four plus a `reads.Part`.
 const Fact = extern struct { digest: u128, what: u32, pad: [3]u32 = @splat(0) };
@@ -69,29 +73,30 @@ const Graph = struct {
     /// By `Reuse.flat`, where the readers of each vertex start: see `Turned`. Empty where nobody stored them.
     offsets: []const u32 = &.{},
     readers: []const Vertex = &.{},
-    /// By name, the position of its definition in the program that left the file, or `Finder.gone` for the name of an answer.
+    /// By name, the position of its definition in the program that left the file, or `Finder.gone` for the name of an
+    /// answer.
     positions: []const u32 = &.{},
     text: []const u8 = &.{},
 
-    const columns = std.meta.fieldNames(Graph);
+    const columns = meta.fieldNames(Graph);
 
     fn bytes(g: *const Graph, a: A, key: Key) A.Error![]align(16) u8 {
         var head: Head = .{ .key = key, .counts = undefined };
         var size: usize = @sizeOf(Head);
         inline for (columns, &head.counts) |name, *n| {
             n.* = @intCast(@field(g, name).len);
-            size += std.mem.sliceAsBytes(@field(g, name)).len;
+            size += mem.sliceAsBytes(@field(g, name)).len;
         }
         const out = try a.alignedAlloc(u8, .@"16", size);
         var at: usize = @sizeOf(Head);
         inline for (columns) |name| {
-            const from = std.mem.sliceAsBytes(@field(g, name));
+            const from = mem.sliceAsBytes(@field(g, name));
             @memcpy(out[at..][0..from.len], from);
             at += from.len;
         }
-        @memcpy(out[0..@sizeOf(Head)], std.mem.asBytes(&head));
+        @memcpy(out[0..@sizeOf(Head)], mem.asBytes(&head));
         const sum = blocks.sum(.{}, out[16..]);
-        @memcpy(out[0..8], std.mem.asBytes(&sum));
+        @memcpy(out[0..8], mem.asBytes(&sum));
         return out;
     }
 
@@ -99,11 +104,11 @@ const Graph = struct {
     fn read(from: []align(16) const u8, key: Key, team: Team) ?Graph {
         if (from.len < @sizeOf(Head)) return null;
         const head: *const Head = @ptrCast(from.ptr);
-        if (!std.mem.eql(u8, &head.key, &key) or head.sum != blocks.sum(team, from[16..])) return null;
+        if (!mem.eql(u8, &head.key, &key) or head.sum != blocks.sum(team, from[16..])) return null;
         var g: Graph = .{};
         var at: usize = @sizeOf(Head);
         inline for (columns, head.counts) |name, n| {
-            const T = std.meta.Elem(@FieldType(Graph, name));
+            const T = meta.Elem(@FieldType(Graph, name));
             const len = @as(usize, n) * @sizeOf(T);
             if (from.len - at < len) return null;
             @field(g, name) = @as([*]const T, @ptrCast(@alignCast(from[at..].ptr)))[0..n];
@@ -121,7 +126,8 @@ pub const Known = struct {
     /// By position: see `said.zig`.
     said: []Said,
 
-    /// The same after `edit`. `facts` has the digests of it, and the names that are gone as well. The memory of the base is used.
+    /// The same after `edit`. `facts` has the digests of it, and the names that are gone as well. The memory of the
+    /// base is used.
     fn after(a: A, facts: Facts, edit: *const Edit) A.Error!Known {
         var out: Known = .{ .facts = facts, .buckets = edit.base.buckets, .said = edit.base.said };
         // A bucket goes by the name of what it is about, which can be gone.
@@ -152,7 +158,11 @@ pub const Past = struct {
 };
 
 /// Someone with questions of their own, once the check has asked its own.
-pub const Also = struct { exact: ?*[]const Key = null, of: *anyopaque, run: *const fn (*anyopaque, *Database, ?Keeping) A.Error!void };
+pub const Also = struct {
+    exact: ?*[]const Key = null,
+    of: *anyopaque,
+    run: *const fn (*anyopaque, *Database, ?Keeping) A.Error!void,
+};
 /// For `Also`: bytes that it makes are kept with what was read for them. `reads` is of a worker that nobody else has.
 pub const Keeping = struct { reuse: *Reuse, reads: *Reads };
 
@@ -170,7 +180,8 @@ pub const Base = struct {
     readers: []const Vertex,
     /// By position times four plus `reads.Part`.
     fact_at: []const u32,
-    /// Questions that nobody asked, by position times four plus `reads.Ask`: a verdict of the whole crate stood for them.
+    /// Questions that nobody asked, by position times four plus `reads.Ask`: a verdict of the whole crate stood for
+    /// them.
     rest: []const u32 = &.{},
     bodies: usize = 0,
     /// Of the crates from the images below, which count in the report as well.
@@ -191,11 +202,21 @@ pub const Base = struct {
             fact_at[places[f.what / 4] * 4 + f.what % 4] = @intCast(i);
         }
         const turned: Reuse.Turned = try .of(a, &g);
-        return .{ .names = @constCast(facts.names), .digests = @constCast(facts.digests), .buckets = known.buckets, .said = known.said, .graph = g, .places = places, .offsets = turned.offsets, .readers = turned.readers, .fact_at = fact_at };
+        return .{
+            .names = @constCast(facts.names),
+            .digests = @constCast(facts.digests),
+            .buckets = known.buckets,
+            .said = known.said,
+            .graph = g,
+            .places = places,
+            .offsets = turned.offsets,
+            .readers = turned.readers,
+            .fact_at = fact_at,
+        };
     }
 
     /// Marks the questions that the graph has, by position times four plus `reads.Ask`.
-    pub fn asked(b: *const Base, out: *std.DynamicBitSetUnmanaged) void {
+    pub fn asked(b: *const Base, out: *DynamicBitSetUnmanaged) void {
         for (b.graph.units) |u| {
             const at = b.places[u.what / 4];
             // A graph that says all that a new one would can have questions about a definition that an edit took away.
@@ -212,21 +233,24 @@ test "rust.reuse a kept question about a definition that is gone counts for none
         .digests = &.{},
         .buckets = .empty,
         .said = &.{},
-        .graph = .{ .units = &.{ .{ .what = 0 * 4 + 2, .from = nothing }, .{ .what = 1 * 4 + 1, .from = nothing }, .{ .what = 2 * 4, .from = nothing } } },
+        .graph = .{ .units = &.{
+            .{ .what = 0 * 4 + 2, .from = nothing }, .{ .what = 1 * 4 + 1, .from = nothing },
+            .{ .what = 2 * 4, .from = nothing },
+        } },
         .places = &.{ 1, Reuse.gone, 0 },
         .offsets = &.{},
         .readers = &.{},
         .fact_at = &.{},
     };
-    var out: std.DynamicBitSetUnmanaged = try .initEmpty(t.allocator, 8);
+    var out: DynamicBitSetUnmanaged = try .initEmpty(t.allocator, 8);
     defer out.deinit(t.allocator);
     base.asked(&out);
     try t.expectEqual(2, out.count());
     try t.expect(out.isSet(1 * 4 + 2) and out.isSet(0));
 }
 
-/// A program that differs from `base` in these functions, some of them new in what is `around` them, and in nothing else. They have definitions that the old ones had
-/// not, and those that are `gone` are in the database no more.
+/// A program that differs from `base` in these functions, some of them new in what is `around` them, and in nothing
+/// else. They have definitions that the old ones had not, and those that are `gone` are in the database no more.
 pub const Edit = struct {
     base: *const Base,
     edited: []const Def,
@@ -247,11 +271,12 @@ pub const Finder = struct {
     /// Of all. Empty until one is elsewhere.
     at: IdMap(u128, u32) = .empty,
 
-    pub const gone = std.math.maxInt(u32);
+    pub const gone = math.maxInt(u32);
 
     pub fn deinit(f: *Finder) void {
         f.at.deinit(f.a);
     }
+
     pub fn of(f: *Finder, name: u128, then: u32) A.Error!u32 {
         if (then < f.names.len and f.names[then] == name) return then;
         if (f.at.count() == 0) {
@@ -274,20 +299,28 @@ pub const Reuse = struct {
     /// By a place in `old.names`.
     places: []const u32 = &.{},
     /// By `flat`: what changed, or reads something that did.
-    red: std.DynamicBitSetUnmanaged = .{},
+    red: DynamicBitSetUnmanaged = .{},
     /// By position times four plus `reads.Ask`: what holds as before.
-    holds: std.DynamicBitSetUnmanaged,
+    holds: DynamicBitSetUnmanaged,
     compared: usize = 0,
     /// By name, a place in `old.pieces`.
     piece_at: IdMap(u128, u32) = .empty,
     /// The old ones that this run took. Null while nobody asked, and then all that hold stay.
-    taken: ?std.DynamicBitSetUnmanaged = null,
+    taken: ?DynamicBitSetUnmanaged = null,
     made: List(struct { name: u128, from: reads.Ref, text: []const u8 }) = .empty,
 
     /// After the index is built and before any question about a unit.
     pub fn start(a: A, backing: A, db: *Database, past: *const Past, team: Team) !Reuse {
         const facts: Facts = try .read(a, backing, db, team);
-        var r: Reuse = .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = try facts.buckets(a), .key = undefined, .holds = try .initEmpty(a, facts.names.len * 4) };
+        var r: Reuse = .{
+            .a = a,
+            .backing = backing,
+            .db = db,
+            .facts = facts,
+            .buckets = try facts.buckets(a),
+            .key = undefined,
+            .holds = try .initEmpty(a, facts.names.len * 4),
+        };
         r.key = try r.world(past.key);
         r.old = Graph.read(past.bytes, r.key, team) orelse .{};
         try r.piece_at.ensureTotalCapacity(a, @intCast(r.old.pieces.len));
@@ -299,9 +332,25 @@ pub const Reuse = struct {
     pub fn after(a: A, backing: A, db: *Database, edit: Edit) !Reuse {
         const base = edit.base;
         const lower = db.base.?;
-        const facts: Facts = .{ .db = db, .crates = lower.offsets.len, .below = lower.definitions.len, .names = base.names, .digests = base.digests };
+        const facts: Facts = .{
+            .db = db,
+            .crates = lower.offsets.len,
+            .below = lower.definitions.len,
+            .names = base.names,
+            .digests = base.digests,
+        };
         facts.call(base.names, edit.added);
-        return .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = .empty, .key = undefined, .holds = .{}, .old = base.graph, .places = base.places };
+        return .{
+            .a = a,
+            .backing = backing,
+            .db = db,
+            .facts = facts,
+            .buckets = .empty,
+            .key = undefined,
+            .holds = .{},
+            .old = base.graph,
+            .places = base.places,
+        };
     }
 
     /// The piece that an earlier run made under this name, if all that it read is as it was.
@@ -312,15 +361,18 @@ pub const Reuse = struct {
         r.taken.?.set(at);
         return r.last(name);
     }
+
     /// The same, also when it says something else today.
     pub fn last(r: *const Reuse, name: u128) ?[]const u8 {
         const p = r.old.pieces[r.piece_at.get(name) orelse return null];
         return r.old.text[p.start..][0..p.len];
     }
+
     /// It says something else today, or is not wanted.
     pub fn drop(r: *Reuse, name: u128) void {
         if (r.piece_at.get(name)) |at| if (r.taken) |*t| t.unset(at);
     }
+
     /// Keeps a piece that was made from what `from` says. `text` is copied.
     pub fn keepPiece(r: *Reuse, name: u128, from: reads.Ref, text: []const u8) A.Error!void {
         r.drop(name);
@@ -331,6 +383,7 @@ pub const Reuse = struct {
     pub fn known(r: *const Reuse, team: Team) A.Error!Known {
         return .{ .facts = r.facts, .buckets = r.buckets, .said = try @import("said.zig").each(r.a, &r.facts, team) };
     }
+
     /// The same where `r` is `after` an edit.
     pub fn knownAfter(r: *const Reuse, edit: *const Edit) A.Error!Known {
         return .after(r.a, r.facts, edit);
@@ -346,7 +399,7 @@ pub const Reuse = struct {
     /// By `reads.Ask`, what has to be asked, but for what is new.
     pub fn left(r: *Reuse, edit: Edit, workers: []const *Database.Worker, team: Team) ![3][]const Def {
         const g = &r.old;
-        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
         const a = arena.allocator();
         r.red = try .initEmpty(r.a, total(g));
@@ -360,25 +413,39 @@ pub const Reuse = struct {
             try queue.append(a, at);
         }
         // What named one of these can stand in a body that says what it did.
-        for (edit.gone) |d| for (edit.base.fact_at[r.facts.position(d).? * facts_mod.parts ..][0..facts_mod.parts]) |at| if (at != gone and !r.red.isSet(at)) {
-            r.red.set(at);
-            try queue.append(a, at);
-        };
+        for (edit.gone) |d| {
+            for (edit.base.fact_at[r.facts.position(d).? * facts_mod.parts ..][0..facts_mod.parts]) |at| {
+                if (at != gone and !r.red.isSet(at)) {
+                    r.red.set(at);
+                    try queue.append(a, at);
+                }
+            }
+        }
         for (edit.sought) |k| {
             const name = r.facts.bucketName(.{ k.owner, k.tag, k.payload, @backingInt(k.name) });
-            for (g.buckets, g.facts.len..) |b, i| if (b.name == name) {
-                r.red.set(i);
-                try queue.append(a, @intCast(i));
-            };
+            for (g.buckets, g.facts.len..) |b, i| {
+                if (b.name == name) {
+                    r.red.set(i);
+                    try queue.append(a, @intCast(i));
+                }
+            }
         }
         var out: [3]List(Def) = @splat(.empty);
         const units = flat(g, .{ .kind = .unit, .index = 0 });
-        for (try r.spread(a, &queue, .{ .offsets = edit.base.offsets, .readers = edit.base.readers }, workers, team)) |at| if (at >= units and at < units + g.units.len) {
-            const what = g.units[at - units].what;
-            if (r.definition(r.places[what / 4])) |d| try out[what % 4].append(r.a, d);
-        };
+        for (try r.spread(
+            a,
+            &queue,
+            .{ .offsets = edit.base.offsets, .readers = edit.base.readers },
+            workers,
+            team,
+        )) |at| {
+            if (at >= units and at < units + g.units.len) {
+                const what = g.units[at - units].what;
+                if (r.definition(r.places[what / 4])) |d| try out[what % 4].append(r.a, d);
+            }
+        }
         for (edit.base.rest) |what| if (r.definition(what / 4)) |d| try out[what % 4].append(r.a, d);
-        for (&out) |*list| std.mem.sort(Def, list.items, {}, struct {
+        for (&out) |*list| mem.sort(Def, list.items, {}, struct {
             fn before(_: void, x: Def, y: Def) bool {
                 return if (x.crate != y.crate) x.crate < y.crate else x.index < y.index;
             }
@@ -386,44 +453,56 @@ pub const Reuse = struct {
         return .{ out[0].items, out[1].items, out[2].items };
     }
 
-    /// With what no question says that it reads. A crate's settings are in it whole, and what only its expansion read is
-    /// not: that is in the definitions, which `facts.zig` compares.
+    /// With what no question says that it reads. A crate's settings are in it whole, and what only its expansion read
+    /// is not: that is in the definitions, which `facts.zig` compares.
     fn world(r: *const Reuse, key: Key) A.Error!Key {
         const db = r.db;
         var h = std.crypto.hash.Blake3.init(.{});
         h.update(&.{ version, @intFromBool(db.obligations) });
         h.update(&key);
-        for (std.enums.values(@import("types/query.zig").LangItem)) |item| h.update(std.mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
-        h.update(std.mem.asBytes(&db.teardowns.items.len));
-        for (db.teardowns.items) |d| h.update(std.mem.asBytes(&@as(u128, r.facts.name(d))));
+        for (std.enums.values(@import("types/query.zig").LangItem)) |item| {
+            h.update(mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
+        }
+        h.update(mem.asBytes(&db.teardowns.items.len));
+        for (db.teardowns.items) |d| h.update(mem.asBytes(&@as(u128, r.facts.name(d))));
         for (db.crates.unkept[r.facts.crates..]) |c| {
             c.options.hash(&h);
             h.update(&.{@intFromBool(c.quotes)});
             // Knowing a dependency does not load its impls. A path can load it without changing any impl.
-            h.update(std.mem.asBytes(&c.loaded.items.len));
-            h.update(std.mem.sliceAsBytes(c.loaded.items));
+            h.update(mem.asBytes(&c.loaded.items.len));
+            h.update(mem.sliceAsBytes(c.loaded.items));
             h.update(&.{@intFromBool(c.procedural)});
             // Foreign hooks are declarations, absent from the provider index above.
             for (c.langItems()) |entry| {
                 const parent = c.column(entry.def, .parent);
                 if (parent == Def.none or c.column(parent, .kind) != .foreign_mod) continue;
-                h.update(std.mem.asBytes(&r.facts.name(entry.def)));
+                h.update(mem.asBytes(&r.facts.name(entry.def)));
                 const name = c.symbols.get(entry.name);
-                h.update(std.mem.asBytes(&name.len));
+                h.update(mem.asBytes(&name.len));
                 h.update(name);
             }
-            h.update(std.mem.asBytes(&@as(u128, 0)));
+            h.update(mem.asBytes(&@as(u128, 0)));
             // They name a crate in the identities of its types.
-            h.update(std.mem.asBytes(&c.options.deps.len));
-            for (c.options.deps) |dep| h.update(std.mem.asBytes(&@as(u32, @backingInt(dep.crate.options.id))));
-            for (c.foreign.items) |other| h.update(std.mem.asBytes(&if (other) |x| @as(u32, @backingInt(x.options.id)) else @as(u32, std.math.maxInt(u32))));
+            h.update(mem.asBytes(&c.options.deps.len));
+            for (c.options.deps) |dep| h.update(mem.asBytes(&@as(u32, @backingInt(dep.crate.options.id))));
+            for (c.foreign.items) |other| {
+                h.update(mem.asBytes(&if (other) |x|
+                    @as(u32, @backingInt(x.options.id))
+                else
+                    @as(u32, math.maxInt(u32))));
+            }
             // What a wrong name hides can be missing anywhere.
             for (c.faults()) |f| {
-                h.update(std.mem.asBytes(&[2]u32{ @backingInt(f.code), @intCast(f.text.len) }));
+                h.update(mem.asBytes(&[2]u32{ @backingInt(f.code), @intCast(f.text.len) }));
                 h.update(f.text);
             }
             // Its attributes switch features on, everywhere in the crate.
-            if (c.rootModule()) |root| h.update(std.mem.asBytes(&r.facts.digests[r.facts.position(root).? * facts_mod.parts + @backingInt(reads.Part.shell)]));
+            if (c.rootModule()) |root| {
+                h.update(mem.asBytes(&r.facts.digests[
+                    r.facts.position(root).? * facts_mod.parts +
+                        @backingInt(reads.Part.shell)
+                ]));
+            }
         }
         var out: Key = undefined;
         h.final(&out);
@@ -433,28 +512,57 @@ pub const Reuse = struct {
     /// For other answers about the same program, which have a file of their own: `old` is what it has of them, and `red`
     /// what of it does not hold. `before` is what a check knew that ran before. Each of the old answers is a unit,
     /// whose name is that of the answer.
-    pub fn beside(a: A, backing: A, db: *Database, before: ?Known, key: Key, bytes: []align(16) const u8, workers: []const *Database.Worker, team: Team) !Reuse {
+    pub fn beside(
+        a: A,
+        backing: A,
+        db: *Database,
+        before: ?Known,
+        key: Key,
+        bytes: []align(16) const u8,
+        workers: []const *Database.Worker,
+        team: Team,
+    ) !Reuse {
         const facts = if (before) |x| x.facts else try Facts.read(a, backing, db, team);
         const buckets = if (before) |x| x.buckets else try facts.buckets(a);
-        var r: Reuse = .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = buckets, .key = undefined, .holds = .{} };
+        var r: Reuse = .{
+            .a = a,
+            .backing = backing,
+            .db = db,
+            .facts = facts,
+            .buckets = buckets,
+            .key = undefined,
+            .holds = .{},
+        };
         r.key = try r.world(key);
         r.old = Graph.read(bytes, r.key, team) orelse .{};
         try r.redden(workers, team);
         return r;
     }
+
     /// The same for another file of such answers.
     pub fn with(r: *const Reuse, bytes: []align(16) const u8, workers: []const *Database.Worker, team: Team) !Reuse {
-        var out: Reuse = .{ .a = r.a, .backing = r.backing, .db = r.db, .facts = r.facts, .buckets = r.buckets, .key = r.key, .holds = .{} };
+        var out: Reuse = .{
+            .a = r.a,
+            .backing = r.backing,
+            .db = r.db,
+            .facts = r.facts,
+            .buckets = r.buckets,
+            .key = r.key,
+            .holds = .{},
+        };
         out.old = Graph.read(bytes, r.key, team) orelse .{};
         try out.redden(workers, team);
         return out;
     }
+
     pub fn nameBeside(r: *const Reuse, i: usize) u128 {
         return r.old.names[r.old.units[i].what / 4];
     }
+
     pub fn holdsBeside(r: *const Reuse, i: usize) bool {
         return !r.red.isSet(flat(&r.old, .{ .kind = .unit, .index = @intCast(i) }));
     }
+
     /// The name of old answer `i`, or null where it does not hold.
     pub fn heldBeside(r: *const Reuse, i: usize) ?u128 {
         return if (r.holdsBeside(i)) r.nameBeside(i) else null;
@@ -479,6 +587,7 @@ pub const Reuse = struct {
         if (v.kind == .unit) return at;
         return at + g.units.len;
     }
+
     fn total(g: *const Graph) usize {
         return flat(g, .{ .kind = .piece, .index = @intCast(g.pieces.len) });
     }
@@ -487,26 +596,36 @@ pub const Reuse = struct {
     pub fn verify(r: *Reuse, workers: []const *Database.Worker, team: Team) !void {
         const g = &r.old;
         try r.redden(workers, team);
-        for (g.units, 0..) |u, i| if (!r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
-            const at = r.places[u.what / 4];
-            if (at != gone) r.holds.set(at * 4 + u.what % 4);
-        };
+        for (g.units, 0..) |u, i| {
+            if (!r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
+                const at = r.places[u.what / 4];
+                if (at != gone) r.holds.set(at * 4 + u.what % 4);
+            }
+        }
     }
+
     fn redden(r: *Reuse, workers: []const *Database.Worker, team: Team) !void {
         const g = &r.old;
         if (g.units.len + g.pieces.len == 0) return;
-        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
         const a = arena.allocator();
         r.places = try placesOf(r.a, r.backing, &r.facts, g);
         r.red = try .initEmpty(r.a, total(g));
         const first: First = .{ .r = r, .count = g.facts.len + g.buckets.len };
-        team.few(std.math.divCeil(usize, first.count, First.block) catch unreachable, &first, First.some);
+        team.few(math.divCeil(usize, first.count, First.block) catch unreachable, &first, First.some);
         var queue: List(u32) = .empty;
         var it = r.red.iterator(.{});
         while (it.next()) |i| try queue.append(a, @intCast(i));
-        _ = try r.spread(a, &queue, if (g.offsets.len != 0) .{ .offsets = g.offsets, .readers = g.readers } else try .of(a, g), workers, team);
+        _ = try r.spread(
+            a,
+            &queue,
+            if (g.offsets.len != 0) .{ .offsets = g.offsets, .readers = g.readers } else try .of(a, g),
+            workers,
+            team,
+        );
     }
+
     const gone = Finder.gone;
 
     /// Compares the facts and the buckets, which come first of all.
@@ -520,6 +639,7 @@ pub const Reuse = struct {
         fn some(f: *const First, _: usize, i: usize) void {
             for (i * block..@min(f.count, (i + 1) * block)) |at| if (f.differs(at)) f.r.red.set(at);
         }
+
         fn differs(f: *const First, at: usize) bool {
             const g = &f.r.old;
             if (at < g.facts.len) return at == 0 or f.r.factOf(g.facts[at].what) != g.facts[at].digest;
@@ -547,10 +667,20 @@ pub const Reuse = struct {
             @memset(offsets, 0);
             const readers = try a.alloc(Vertex, g.edges.len + g.steps.len + g.units.len + g.pieces.len);
             inline for (.{ false, true }) |place| {
-                for (g.nodes, 0..) |n, i| for (g.edges[n.start..][0..n.len]) |e| reader(g, offsets, readers, place, e, .{ .kind = .node, .index = @intCast(i) });
-                for (g.steps, 0..) |s, i| reader(g, offsets, readers, place, s.from, .{ .kind = .step, .index = @intCast(i) });
-                for (g.units, 0..) |u, i| reader(g, offsets, readers, place, u.from, .{ .kind = .unit, .index = @intCast(i) });
-                for (g.pieces, 0..) |p, i| reader(g, offsets, readers, place, p.from, .{ .kind = .piece, .index = @intCast(i) });
+                for (g.nodes, 0..) |n, i| {
+                    for (g.edges[n.start..][0..n.len]) |e| {
+                        reader(g, offsets, readers, place, e, .{ .kind = .node, .index = @intCast(i) });
+                    }
+                }
+                for (g.steps, 0..) |s, i| {
+                    reader(g, offsets, readers, place, s.from, .{ .kind = .step, .index = @intCast(i) });
+                }
+                for (g.units, 0..) |u, i| {
+                    reader(g, offsets, readers, place, u.from, .{ .kind = .unit, .index = @intCast(i) });
+                }
+                for (g.pieces, 0..) |p, i| {
+                    reader(g, offsets, readers, place, p.from, .{ .kind = .piece, .index = @intCast(i) });
+                }
                 if (!place) {
                     var sum: u32 = 0;
                     for (offsets) |*o| {
@@ -565,43 +695,54 @@ pub const Reuse = struct {
 
     /// Makes red what reads something red, but for answers that are the same when they are made again. `queue` has the
     /// first ones. Gives those that it adds.
-    fn spread(r: *Reuse, a: A, queue: *List(u32), by: Turned, workers: []const *Database.Worker, team: Team) ![]const u32 {
+    fn spread(
+        r: *Reuse,
+        a: A,
+        queue: *List(u32),
+        by: Turned,
+        workers: []const *Database.Worker,
+        team: Team,
+    ) ![]const u32 {
         const g = &r.old;
         const offsets = by.offsets;
         const readers = by.readers;
         var out: List(u32) = .empty;
-        var seen: std.DynamicBitSetUnmanaged = try .initEmpty(a, g.steps.len);
+        var seen: DynamicBitSetUnmanaged = try .initEmpty(a, g.steps.len);
         var suspects: List(u32) = .empty;
         const walks = try a.alloc(Answers, workers.len);
         for (walks, workers) |*w, q| w.* = .init(q.a, r, q);
         while (true) {
-            while (queue.pop()) |v| for (readers[offsets[v]..offsets[v + 1]]) |x| {
-                const at = flat(g, x);
-                if (r.red.isSet(at)) continue;
-                if (x.kind == .step) {
-                    if (seen.isSet(x.index)) continue;
-                    seen.set(x.index);
-                    const s = g.steps[x.index];
-                    if (s.digest != 0 and r.definition(r.places[s.what / width]) != null) {
-                        try suspects.append(a, x.index);
-                        continue;
+            while (queue.pop()) |v| {
+                for (readers[offsets[v]..offsets[v + 1]]) |x| {
+                    const at = flat(g, x);
+                    if (r.red.isSet(at)) continue;
+                    if (x.kind == .step) {
+                        if (seen.isSet(x.index)) continue;
+                        seen.set(x.index);
+                        const s = g.steps[x.index];
+                        if (s.digest != 0 and r.definition(r.places[s.what / width]) != null) {
+                            try suspects.append(a, x.index);
+                            continue;
+                        }
                     }
+                    r.red.set(at);
+                    try queue.append(a, @intCast(at));
+                    try out.append(a, @intCast(at));
                 }
-                r.red.set(at);
-                try queue.append(a, @intCast(at));
-                try out.append(a, @intCast(at));
-            };
+            }
             if (suspects.items.len == 0) break;
             const same = try a.alloc(bool, suspects.items.len);
             var again: Again = .{ .r = r, .walks = walks, .steps = suspects.items, .same = same };
             team.each(same.len, &again, Again.one);
             if (again.failed.load(.monotonic)) return error.OutOfMemory;
             r.compared += same.len;
-            for (suspects.items, same) |i, yes| if (!yes) {
-                const at = flat(g, .{ .kind = .step, .index = @intCast(i) });
-                r.red.set(at);
-                try queue.append(a, @intCast(at));
-            };
+            for (suspects.items, same) |i, yes| {
+                if (!yes) {
+                    const at = flat(g, .{ .kind = .step, .index = @intCast(i) });
+                    r.red.set(at);
+                    try queue.append(a, @intCast(at));
+                }
+            }
             suspects.clearRetainingCapacity();
         }
         return out.items;
@@ -636,10 +777,14 @@ pub const Reuse = struct {
             const d = s.r.db.definitions[s.r.facts.below + s.r.places[step.what / width]];
             const w = &s.walks[lane];
             s.same[i] = false;
-            switch (@as(cache.Topic, @fromBackingInt(@as(@typeInfo(cache.Topic).@"enum".tag_type, @intCast(step.what % width))))) {
+            switch (@as(
+                cache.Topic,
+                @fromBackingInt(@as(@typeInfo(cache.Topic).@"enum".tag_type, @intCast(step.what % width))),
+            )) {
                 inline else => |topic| {
                     w.q.current = d.owner();
-                    ask(w.q, d, topic) catch |err| return if (err == error.OutOfMemory) s.failed.store(true, .monotonic);
+                    ask(w.q, d, topic) catch |err|
+                        return if (err == error.OutOfMemory) s.failed.store(true, .monotonic);
                     const now = w.of(topic, d) catch return s.failed.store(true, .monotonic);
                     s.same[i] = now == step.digest;
                 },
@@ -648,26 +793,38 @@ pub const Reuse = struct {
     };
 
     /// Keeps the questions of this run that found nothing wrong, and the old ones that hold. `lanes` are finished.
-    pub fn save(r: *Reuse, a: A, lanes: []const *const Reads, workers: []const *Database.Worker, team: Team) !?[]align(16) const u8 {
+    pub fn save(
+        r: *Reuse,
+        a: A,
+        lanes: []const *const Reads,
+        workers: []const *Database.Worker,
+        team: Team,
+    ) !?[]align(16) const u8 {
         for (lanes) |l| if (l.broken) return null;
         if (r.unchanged(lanes)) return null;
-        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
         var k: Keep = try .init(arena.allocator(), &.{r}, lanes);
-        for (lanes, 0..) |l, lane| for (l.units.items) |u| {
-            const at = u.position * 4 + @backingInt(u.ask);
-            if (r.holds.isSet(at)) return error.CheckedTwice;
-            r.holds.set(at);
-            try k.unit(u.position, u.ask, try k.now(lane, u.from));
-        };
+        for (lanes, 0..) |l, lane| {
+            for (l.units.items) |u| {
+                const at = u.position * 4 + @backingInt(u.ask);
+                if (r.holds.isSet(at)) return error.CheckedTwice;
+                r.holds.set(at);
+                try k.unit(u.position, u.ask, try k.now(lane, u.from));
+            }
+        }
         const g = &r.old;
-        for (g.units, 0..) |u, i| if (r.places.len != 0 and !r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
-            const at = r.places[u.what / 4];
-            if (at != gone) try k.unit(at, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(0, u.from));
-        };
+        for (g.units, 0..) |u, i| {
+            if (r.places.len != 0 and !r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
+                const at = r.places[u.what / 4];
+                if (at != gone) try k.unit(at, @fromBackingInt(@as(u2, @intCast(u.what % 4))), try k.before(0, u.from));
+            }
+        }
         for (r.made.items) |p| try k.piece(p.name, try k.now(0, p.from), p.text);
         for (g.pieces, 0..) |p, i| {
-            if (if (r.taken) |*t| !t.isSet(i) else r.red.isSet(flat(g, .{ .kind = .piece, .index = @intCast(i) }))) continue;
+            if (if (r.taken) |*t| !t.isSet(i) else r.red.isSet(flat(g, .{ .kind = .piece, .index = @intCast(i) }))) {
+                continue;
+            }
             try k.piece(p.name, try k.before(0, p.from), g.text[p.start..][0..p.len]);
         }
         try k.drain();
@@ -676,44 +833,64 @@ pub const Reuse = struct {
     }
 
     /// An answer of `beside`: one that a lane made, or an old one by its number.
-    pub const Beside = struct { name: u128, from: union(enum) { made: struct { lane: usize, ref: reads.Ref }, held: struct { of: usize, unit: u32 } } };
-    /// A graph of `list`, of which some are in `olds`. Clears those of `keep` that read something which went wrong or that nobody recorded: they would never hold.
-    pub fn saveBeside(r: *Reuse, a: A, olds: []const *const Reuse, list: []const Beside, keep: []bool, lanes: []const *const Reads, workers: []const *Database.Worker, team: Team) !?[]align(16) const u8 {
+    pub const Beside = struct {
+        name: u128,
+        from: union(enum) { made: struct { lane: usize, ref: reads.Ref }, held: struct { of: usize, unit: u32 } },
+    };
+
+    /// A graph of `list`, of which some are in `olds`. Clears those of `keep` that read something which went wrong or
+    /// that nobody recorded: they would never hold.
+    pub fn saveBeside(
+        r: *Reuse,
+        a: A,
+        olds: []const *const Reuse,
+        list: []const Beside,
+        keep: []bool,
+        lanes: []const *const Reads,
+        workers: []const *Database.Worker,
+        team: Team,
+    ) !?[]align(16) const u8 {
         for (lanes) |l| if (l.broken) return null;
-        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        var arena: heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
         var k: Keep = try .init(arena.allocator(), olds, lanes);
-        for (list, keep) |x, yes| if (yes) {
-            const from = switch (x.from) {
-                .made => |m| try k.now(m.lane, m.ref),
-                .held => |h| try k.before(h.of, olds[h.of].old.units[h.unit].from),
-            };
-            try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
-            try k.names.append(k.a, x.name);
-            try k.positions.append(k.a, gone);
-        };
+        for (list, keep) |x, yes| {
+            if (yes) {
+                const from = switch (x.from) {
+                    .made => |m| try k.now(m.lane, m.ref),
+                    .held => |h| try k.before(h.of, olds[h.of].old.units[h.unit].from),
+                };
+                try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
+                try k.names.append(k.a, x.name);
+                try k.positions.append(k.a, gone);
+            }
+        }
         try k.drain();
         const g = k.graph();
         var by: Turned = try .of(k.a, &g);
-        var bad: std.DynamicBitSetUnmanaged = try .initEmpty(k.a, by.offsets.len);
+        var bad: DynamicBitSetUnmanaged = try .initEmpty(k.a, by.offsets.len);
         var queue: List(u32) = .empty;
         try queue.append(k.a, 0);
-        while (queue.pop()) |v| for (by.readers[by.offsets[v]..by.offsets[v + 1]]) |x| {
-            const at = flat(&g, x);
-            if (bad.isSet(at)) continue;
-            bad.set(at);
-            try queue.append(k.a, @intCast(at));
-        };
+        while (queue.pop()) |v| {
+            for (by.readers[by.offsets[v]..by.offsets[v + 1]]) |x| {
+                const at = flat(&g, x);
+                if (bad.isSet(at)) continue;
+                bad.set(at);
+                try queue.append(k.a, @intCast(at));
+            }
+        }
         var n: usize = 0;
         var i: usize = 0;
-        for (keep) |*yes| if (yes.*) {
-            yes.* = !bad.isSet(flat(&g, .{ .kind = .unit, .index = @intCast(i) }));
+        for (keep) |*yes| {
             if (yes.*) {
-                k.units.items[n] = k.units.items[i];
-                n += 1;
+                yes.* = !bad.isSet(flat(&g, .{ .kind = .unit, .index = @intCast(i) }));
+                if (yes.*) {
+                    k.units.items[n] = k.units.items[i];
+                    n += 1;
+                }
+                i += 1;
             }
-            i += 1;
-        };
+        }
         if (n != i) {
             k.units.shrinkRetainingCapacity(n);
             by = try .of(k.a, &k.graph());
@@ -721,7 +898,14 @@ pub const Reuse = struct {
         return try r.written(a, &k, by, workers, team);
     }
 
-    fn written(r: *Reuse, a: A, k: *Keep, by: Turned, workers: []const *Database.Worker, team: Team) ![]align(16) const u8 {
+    fn written(
+        r: *Reuse,
+        a: A,
+        k: *Keep,
+        by: Turned,
+        workers: []const *Database.Worker,
+        team: Team,
+    ) ![]align(16) const u8 {
         // Digests of the new answers.
         const walks = try k.a.alloc(Answers, workers.len);
         for (walks, workers) |*w, q| w.* = .init(q.a, r, q);
@@ -748,6 +932,7 @@ pub const Reuse = struct {
         k: *Keep,
         walks: []Answers,
         failed: std.atomic.Value(bool) = .init(false),
+
         fn one(s: *Digesting, lane: usize, i: usize) void {
             const f = s.k.fresh.items[i];
             const topic = f.slot % width;
@@ -755,7 +940,8 @@ pub const Reuse = struct {
             if (topic == cache.Table.width) return;
             const d = s.r.db.definitions[s.r.facts.below + f.slot / width];
             switch (@as(cache.Topic, @fromBackingInt(@as(@typeInfo(cache.Topic).@"enum".tag_type, @intCast(topic))))) {
-                inline else => |t| s.k.steps.items[f.step].digest = s.walks[lane].of(t, d) catch return s.failed.store(true, .monotonic),
+                inline else => |t| s.k.steps.items[f.step].digest = s.walks[lane].of(t, d) catch
+                    return s.failed.store(true, .monotonic),
             }
         }
     };
@@ -778,13 +964,16 @@ const Answers = struct {
 
     const Names = struct {
         facts: *const Facts,
+
         pub fn definition(n: Names, d: Def) error{OutOfMemory}!u128 {
             return if (d == Def.none) 0 else n.facts.name(d);
         }
     };
+
     fn init(a: A, r: *const Reuse, q: *Database.Worker) Answers {
         return .{ .q = q, .walk = .{ .a = a, .ts = q.types, .text = q.db.symbols, .names = .{ .facts = &r.facts } } };
     }
+
     /// Zero for an answer that cannot be compared.
     fn of(w: *Answers, comptime topic: cache.Topic, d: Def) A.Error!u128 {
         if (cache.Answer(topic) == @import("types/query.zig").Stored) return 0;
@@ -829,7 +1018,7 @@ const Keep = struct {
     /// By slot: the lane that made the answer, and the place in its `steps`.
     made: []Made,
 
-    const none = std.math.maxInt(u32);
+    const none = math.maxInt(u32);
     const Old = struct { r: *const Reuse, node: []u32, bucket: []u32 };
     const Before = struct { of: u32, at: u32 };
     const Made = struct { lane: u32 = none, at: u32 = 0 };
@@ -846,6 +1035,7 @@ const Keep = struct {
         @memset(out, none);
         return out;
     }
+
     /// All of `olds` are about the same crates.
     fn init(a: A, olds: []const *const Reuse, lanes: []const *const Reads) A.Error!Keep {
         const r = olds[0];
@@ -872,7 +1062,13 @@ const Keep = struct {
             .olds = try a.alloc(Old, olds.len),
             .made = made,
         };
-        for (k.olds, olds) |*to, from| to.* = .{ .r = from, .node = try blank(a, from.old.nodes.len), .bucket = try blank(a, from.old.buckets.len) };
+        for (k.olds, olds) |*to, from| {
+            to.* = .{
+                .r = from,
+                .node = try blank(a, from.old.nodes.len),
+                .bucket = try blank(a, from.old.buckets.len),
+            };
+        }
         // Most edits leave a graph of about the old size.
         const old = &r.old;
         try k.names.ensureTotalCapacity(a, old.names.len + old.names.len / 8);
@@ -887,14 +1083,18 @@ const Keep = struct {
         try k.facts.append(a, .{ .digest = 0, .what = none });
         return k;
     }
+
     /// Without who reads what.
     fn graph(k: *const Keep) Graph {
         var out: Graph = .{};
-        inline for (comptime std.meta.fieldNames(Graph)) |column| if (@hasField(Keep, column)) {
-            @field(out, column) = @field(k, column).items;
-        };
+        inline for (comptime meta.fieldNames(Graph)) |column| {
+            if (@hasField(Keep, column)) {
+                @field(out, column) = @field(k, column).items;
+            }
+        }
         return out;
     }
+
     fn name(k: *Keep, position: usize) A.Error!u32 {
         const at = &k.name_at[position];
         if (at.* == none) {
@@ -904,23 +1104,35 @@ const Keep = struct {
         }
         return at.*;
     }
+
     fn unit(k: *Keep, position: usize, question: reads.Ask, from: Vertex) A.Error!void {
         try k.units.append(k.a, .{ .what = try k.name(position) * 4 + @backingInt(question), .from = from });
     }
+
     fn piece(k: *Keep, called: u128, from: Vertex, text: []const u8) A.Error!void {
-        if (k.text.items.len + text.len > std.math.maxInt(u32)) return error.OutOfMemory;
-        try k.pieces.append(k.a, .{ .name = called, .from = from, .start = @intCast(k.text.items.len), .len = @intCast(text.len) });
+        if (k.text.items.len + text.len > math.maxInt(u32)) return error.OutOfMemory;
+        try k.pieces.append(k.a, .{
+            .name = called,
+            .from = from,
+            .start = @intCast(k.text.items.len),
+            .len = @intCast(text.len),
+        });
         try k.text.appendSlice(k.a, text);
     }
+
     fn fact(k: *Keep, position: usize, part: usize) A.Error!Vertex {
         const i = position * facts_mod.parts + part;
         const at = &k.fact_at[i];
         if (at.* == none) {
             at.* = @intCast(k.facts.items.len);
-            try k.facts.append(k.a, .{ .digest = k.r.facts.digests[i], .what = @intCast(try k.name(position) * 4 + part) });
+            try k.facts.append(k.a, .{
+                .digest = k.r.facts.digests[i],
+                .what = @intCast(try k.name(position) * 4 + part),
+            });
         }
         return .{ .kind = .fact, .index = @intCast(at.*) };
     }
+
     fn bucket(k: *Keep, at: *u32, called: u128) A.Error!Vertex {
         if (at.* == none) {
             const slot = try k.bucket_at.getOrPut(k.a, called);
@@ -932,7 +1144,8 @@ const Keep = struct {
         }
         return .{ .kind = .bucket, .index = @intCast(at.*) };
     }
-    fn node(k: *Keep, at: *u32, work: anytype, comptime tag: std.meta.Tag(Work)) A.Error!Vertex {
+
+    fn node(k: *Keep, at: *u32, work: anytype, comptime tag: meta.Tag(Work)) A.Error!Vertex {
         if (at.* == none) {
             at.* = @intCast(k.nodes.items.len);
             try k.nodes.append(k.a, .{ .start = 0, .len = 0 });
@@ -942,6 +1155,7 @@ const Keep = struct {
         }
         return .{ .kind = .node, .index = @intCast(at.*) };
     }
+
     /// An answer that this run made is taken before an old one, which can hold and still have read other things.
     fn step(k: *Keep, slot: u32, old: ?Before) A.Error!Vertex {
         const at = &k.step_at[slot];
@@ -950,23 +1164,42 @@ const Keep = struct {
             // Nobody made it or its maker met a fault, so the question that led here says that too.
             if (!fresh and old == null) return .faulty;
             at.* = @intCast(k.steps.items.len);
-            try k.steps.append(k.a, .{ .digest = if (fresh) 0 else k.olds[old.?.of].r.old.steps[old.?.at].digest, .what = @intCast(try k.name(slot / width) * width + slot % width), .from = .nothing });
+            try k.steps.append(k.a, .{
+                .digest = if (fresh) 0 else k.olds[old.?.of].r.old.steps[old.?.at].digest,
+                .what = @intCast(try k.name(slot / width) * width + slot % width),
+                .from = .nothing,
+            });
             if (fresh) try k.fresh.append(k.a, .{ .slot = slot, .step = at.* });
-            try k.work.append(k.a, if (fresh) .{ .step = .{ .slot = slot, .to = at.* } } else .{ .old_step = .{ .of = old.?.of, .from = old.?.at, .to = at.* } });
+            try k.work.append(
+                k.a,
+                if (fresh)
+                    .{ .step = .{ .slot = slot, .to = at.* } }
+                else
+                    .{ .old_step = .{ .of = old.?.of, .from = old.?.at, .to = at.* } },
+            );
         }
         return .{ .kind = .step, .index = @intCast(at.*) };
     }
+
     /// Something that `lane` read.
     fn now(k: *Keep, lane: usize, ref: reads.Ref) A.Error!Vertex {
         if (ref == reads.Ref.none) return .nothing;
         if (ref == reads.Ref.faulty) return .faulty;
         return switch (ref.kind) {
-            .node => k.node(&k.lane_node[lane][ref.index], @as(@FieldType(Work, "node"), .{ .lane = @intCast(lane), .from = ref.index, .to = 0 }), .node),
+            .node => k.node(
+                &k.lane_node[lane][ref.index],
+                @as(@FieldType(Work, "node"), .{ .lane = @intCast(lane), .from = ref.index, .to = 0 }),
+                .node,
+            ),
             .step => k.step(ref.index, null),
             .fact => k.fact((ref.index - 1) / facts_mod.parts, (ref.index - 1) % facts_mod.parts),
-            .bucket => k.bucket(&k.lane_bucket[lane][ref.index], k.r.facts.bucketName(k.lanes[lane].buckets.keys()[ref.index])),
+            .bucket => k.bucket(
+                &k.lane_bucket[lane][ref.index],
+                k.r.facts.bucketName(k.lanes[lane].buckets.keys()[ref.index]),
+            ),
         };
     }
+
     /// Something of the old graph that holds, so that all it read is still there.
     fn before(k: *Keep, n: usize, v: Vertex) (A.Error || error{StaleRead})!Vertex {
         if (v == Vertex.nothing) return v;
@@ -980,15 +1213,23 @@ const Keep = struct {
                 return k.fact(places[what / 4], what % 4);
             },
             .bucket => return k.bucket(&old.bucket[v.index], g.buckets[v.index].name),
-            .node => return k.node(&old.node[v.index], @as(@FieldType(Work, "old_node"), .{ .of = @intCast(n), .from = v.index, .to = 0 }), .old_node),
+            .node => return k.node(
+                &old.node[v.index],
+                @as(@FieldType(Work, "old_node"), .{ .of = @intCast(n), .from = v.index, .to = 0 }),
+                .old_node,
+            ),
             .step => {
                 const what = g.steps[v.index].what;
                 if (places[what / width] == Reuse.gone) return error.StaleRead;
-                return k.step(@intCast(places[what / width] * width + what % width), .{ .of = @intCast(n), .at = v.index });
+                return k.step(@intCast(places[what / width] * width + what % width), .{
+                    .of = @intCast(n),
+                    .at = v.index,
+                });
             },
             .unit, .piece => return error.StaleRead,
         }
     }
+
     fn drain(k: *Keep) !void {
         while (k.work.pop()) |w| switch (w) {
             .node => |x| {
@@ -1017,6 +1258,6 @@ const Keep = struct {
                 k.steps.items[x.to].from = from;
             },
         };
-        if (k.edges.items.len > std.math.maxInt(u29) or k.nodes.items.len >= std.math.maxInt(u29)) return error.OutOfMemory;
+        if (k.edges.items.len > math.maxInt(u29) or k.nodes.items.len >= math.maxInt(u29)) return error.OutOfMemory;
     }
 };

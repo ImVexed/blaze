@@ -11,6 +11,7 @@ const S = []const u8;
 const ImageId = constants.ImageId;
 const Crate = @import("../names/crate.zig").Crate;
 const input = @import("../names/builtin/input.zig");
+const mem = std.mem;
 const Key = struct { file: ImageId, line: u32, column: u32 };
 
 pub const Locations = struct {
@@ -37,10 +38,12 @@ pub const Locations = struct {
     pub fn at(self: *Locations, queue: anytype, site: constants.Site, called: bool) !void {
         return self.once(queue, site, called, false);
     }
+
     /// For the declaration of a function that the compiler makes a caller for.
     pub fn declared(self: *Locations, queue: anytype, d: ids.Def) !void {
         return self.once(queue, @import("dispatch.zig").definitionSite(queue.q, d), false, true);
     }
+
     fn once(self: *Locations, queue: anytype, site: constants.Site, called: bool, definition: bool) !void {
         if (queue.asks) |asks| try asks.add(.{ .site = .{ .site = site, .called = called } });
         if (queue.pool.locations.get(site)) |known| return queue.pool.touch(known);
@@ -50,9 +53,20 @@ pub const Locations = struct {
         const where = there.text.noted(there.byte);
         const image = try self.record(queue, home.options.printed, there.text.file, where.line, where.column);
         try queue.pool.locate(site, image);
-        if (queue.asks != null or queue.out.kept == null or site.crate < if (queue.q.db.base) |b| b.crates.unkept.len else 0) return;
+        if (queue.asks != null or
+            queue.out.kept == null or
+            site.crate < if (queue.q.db.base) |b| b.crates.unkept.len else 0)
+        {
+            return;
+        }
         const by = if (queue.preparing) |i| queue.ts.get(queue.jobs.items[i].key).fn_def.def else ids.Def.none;
-        try self.own.append(queue.a, .{ .site = site, .called = called, .definition = definition, .by = by, .image = image });
+        try self.own.append(queue.a, .{
+            .site = site,
+            .called = called,
+            .definition = definition,
+            .by = by,
+            .image = image,
+        });
     }
 
     /// `at` for a constant, whose value can follow from the line.
@@ -65,6 +79,7 @@ pub const Locations = struct {
     fn position(queue: anytype, site: constants.Site, called: bool) !input.Position {
         return in(queue.q.db.crates.unkept[site.crate], site, called);
     }
+
     /// The same for whoever has only the crate.
     pub fn in(home: *const Crate, site: constants.Site, called: bool) !input.Position {
         return input.position(home, site.origin.place.buffer, try reported(home, site.origin, called));
@@ -80,7 +95,11 @@ pub const Locations = struct {
     }
 
     /// The token that stands for an expression.
-    fn reported(home: *const Crate, origin: @FieldType(constants.Site, "origin"), called: bool) error{MissingBracket}!u32 {
+    fn reported(
+        home: *const Crate,
+        origin: @FieldType(constants.Site, "origin"),
+        called: bool,
+    ) error{MissingBracket}!u32 {
         const place = origin.place;
         const tree = home.ast(place.buffer);
         const v = home.view(place.buffer);
@@ -93,7 +112,13 @@ pub const Locations = struct {
                 const open = try before(v, @backingInt(tree.token(x.index)), .l_bracket);
                 break :blk .{ if (called) open else first, open };
             },
-            .expr_call => |x| .{ first, if (x.args.len != 0) try before(v, @backingInt(tree.token(tree.list(x.args)[0])), .l_paren) else try after(v, first, .l_paren) },
+            .expr_call => |x| .{
+                first,
+                if (x.args.len != 0)
+                    try before(v, @backingInt(tree.token(tree.list(x.args)[0])), .l_paren)
+                else
+                    try after(v, first, .l_paren),
+            },
             inline .expr_binary, .expr_assign_op => |x| .{ first, @backingInt(x.op_token) },
             // A block is found by its brace, and one that makes a coroutine starts at the words before it.
             .block => |x| blk: {
@@ -125,10 +150,24 @@ pub const Locations = struct {
         return error.MissingBracket;
     }
 
-    fn record(self: *Locations, queue: anytype, printed: ?@import("../names/crate.zig").Printed, file: S, line: u32, column: u32) !ImageId {
+    fn record(
+        self: *Locations,
+        queue: anytype,
+        printed: ?@import("../names/crate.zig").Printed,
+        file: S,
+        line: u32,
+        column: u32,
+    ) !ImageId {
         const name = self.files.get(file) orelse blk: {
             // The library may read the byte after the name, so it is there. The length leaves it out.
-            const held = try queue.pool.plain(try std.mem.concat(queue.scratch, u8, &.{ if (printed) |p| try p.file(queue.scratch, file) else file, "\x00" }), 1);
+            const held = try queue.pool.plain(
+                try mem.concat(
+                    queue.scratch,
+                    u8,
+                    &.{ if (printed) |p| try p.file(queue.scratch, file) else file, "\x00" },
+                ),
+                1,
+            );
             try self.files.put(queue.a, file, held);
             break :blk held;
         };
@@ -142,9 +181,9 @@ pub const Locations = struct {
         const word = queue.ts.word();
         var room: [size(8)]u8 = @splat(0);
         const bytes = room[0..size(word)];
-        std.mem.writeInt(u32, bytes[offsets[0] + word ..][0..4], @intCast(queue.pool.image(name).bytes.len - 1), .little);
-        std.mem.writeInt(u32, bytes[offsets[1]..][0..4], line, .little);
-        std.mem.writeInt(u32, bytes[offsets[2]..][0..4], column, .little);
+        mem.writeInt(u32, bytes[offsets[0] + word ..][0..4], @intCast(queue.pool.image(name).bytes.len - 1), .little);
+        mem.writeInt(u32, bytes[offsets[1]..][0..4], line, .little);
+        mem.writeInt(u32, bytes[offsets[2]..][0..4], column, .little);
         const d = try queue.pool.holding(bytes, word, &.{.{ .offset = offsets[0], .target = name }});
         try queue.pool.place(d, false);
         try self.made.put(queue.a, key, d);
@@ -166,11 +205,15 @@ pub const Locations = struct {
         const word = ts.word();
         const widths = [_]u32{ 2 * @as(u32, word), 4, 4 };
         const fields = (try queue.q.adt(def)).variants[0].fields;
-        if (info.size != size(word) or info.alignment != word or fields.len != info.offsets.len) return error.GapLocationLayout;
+        if (info.size != size(word) or info.alignment != word or fields.len != info.offsets.len) {
+            return error.GapLocationLayout;
+        }
         var result: [3]u32 = undefined;
         for (names, widths, &result) |name, width, *offset| {
             offset.* = for (fields, info.offsets) |f, o| {
-                if (std.mem.eql(u8, queue.q.text(queue.q.name(f)), name)) break std.math.cast(u32, o) orelse return error.GapLocationLayout;
+                if (mem.eql(u8, queue.q.text(queue.q.name(f)), name)) {
+                    break std.math.cast(u32, o) orelse return error.GapLocationLayout;
+                }
             } else return error.GapLocationLayout;
             if (offset.* % @min(width, word) != 0 or offset.* + width > size(word)) return error.GapLocationLayout;
         }

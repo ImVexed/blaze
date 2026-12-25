@@ -13,16 +13,22 @@ const os_fast = @import("../fast/os_fast.zig");
 const below = @import("../rust/paths.zig").below;
 
 pub const Reach = @import("../rust/package/reach.zig").Reach;
+const StringArrayHashMapUnmanaged = std.StringArrayHashMapUnmanaged;
+const heap = std.heap;
+const mem = std.mem;
 
 /// What the sources of each unit may name.
 pub fn reaches(a: A, io: Io, units: []const @import("../rust/package/units.zig").Unit) ![]const Reach {
     const out = try a.alloc(Reach, units.len);
     for (units, out, 0..) |u, *to, i| {
-        if (i != 0 and std.mem.eql(u8, units[i - 1].package.dir, u.package.dir)) {
+        if (i != 0 and mem.eql(u8, units[i - 1].package.dir, u.package.dir)) {
             to.* = out[i - 1];
             continue;
         }
-        to.* = .{ .dirs = try a.dupe(S, &.{try Io.Dir.cwd().realPathFileAlloc(io, u.package.dir, a)}), .workspace = u.package.workspace };
+        to.* = .{
+            .dirs = try a.dupe(S, &.{try Io.Dir.cwd().realPathFileAlloc(io, u.package.dir, a)}),
+            .workspace = u.package.workspace,
+        };
     }
     return out;
 }
@@ -39,7 +45,7 @@ pub const Reader = struct {
     witness: ?*Witness = null,
 
     /// The files below `dir` that a build read.
-    pub const Seen = struct { a: A, dir: S, lock: Io.Mutex = .init, files: std.StringArrayHashMapUnmanaged(void) = .empty };
+    pub const Seen = struct { a: A, dir: S, lock: Io.Mutex = .init, files: StringArrayHashMapUnmanaged(void) = .empty };
 
     pub fn contains(self: Reader, file: []const u8) bool {
         return if (self.around(file)) |_| true else |_| false;
@@ -59,7 +65,7 @@ pub const Reader = struct {
 
     /// Whether the path as it is written may be read.
     fn named(self: Reader, a: A, file: []const u8) !void {
-        if (std.mem.indexOfScalar(u8, file, 0) != null or !path.isAbsolute(file)) return error.InvalidPath;
+        if (mem.indexOfScalar(u8, file, 0) != null or !path.isAbsolute(file)) return error.InvalidPath;
         const clean = try path.resolveAlloc(a, &.{file});
         defer a.free(clean);
         _ = try self.around(clean);
@@ -78,9 +84,11 @@ pub const Reader = struct {
         const root = try self.around(real);
         var dir = try Io.Dir.cwd().openDir(self.io, root, .{ .follow_symlinks = false });
         defer dir.close(self.io);
-        var parts = std.mem.tokenizeScalar(u8, real[root.len..], path.sep);
+        var parts = mem.tokenizeScalar(u8, real[root.len..], path.sep);
         while (parts.next()) |name| {
-            if (parts.peek() == null) return dir.openFile(self.io, name, .{ .follow_symlinks = false }) catch |err| moved(err);
+            if (parts.peek() == null) {
+                return dir.openFile(self.io, name, .{ .follow_symlinks = false }) catch |err| moved(err);
+            }
             const next = dir.openDir(self.io, name, .{ .follow_symlinks = false }) catch |err| return moved(err);
             dir.close(self.io);
             dir = next;
@@ -89,7 +97,10 @@ pub const Reader = struct {
     }
 
     fn moved(err: anyerror) anyerror {
-        return if (err == error.SymLinkLoop or err == error.NotDir or err == error.FileNotFound) error.SourceChanged else err;
+        return if (err == error.SymLinkLoop or err == error.NotDir or err == error.FileNotFound)
+            error.SourceChanged
+        else
+            err;
     }
 
     /// Reads a file of a crate that is not known: the path and the place have to be in the reach of one package.
@@ -129,8 +140,8 @@ pub const Reader = struct {
         }
         var it = try cwd.openFile(self.io, file, .{});
         defer it.close(self.io);
-        // The system knows where an open file lies, which is far cheaper than following its path, and nobody can change it
-        // between the check and the read.
+        // The system knows where an open file lies, which is far cheaper than following its path, and nobody can change
+        // it between the check and the read.
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const inside = self.contains(buf[0..try it.realPath(self.io, &buf)]);
         if (self.seen != null or !inside) {
@@ -141,11 +152,13 @@ pub const Reader = struct {
                 it.close(self.io);
                 it = found;
             }
-            if (self.seen) |seen| if (below(seen.dir, real) != null) {
-                try seen.lock.lock(self.io);
-                defer seen.lock.unlock(self.io);
-                if (!seen.files.contains(real)) try seen.files.put(seen.a, try seen.a.dupe(u8, real), {});
-            };
+            if (self.seen) |seen| {
+                if (below(seen.dir, real) != null) {
+                    try seen.lock.lock(self.io);
+                    defer seen.lock.unlock(self.io);
+                    if (!seen.files.contains(real)) try seen.files.put(seen.a, try seen.a.dupe(u8, real), {});
+                }
+            }
         }
         const stat = try it.stat(self.io);
         if (stat.kind != .file) return error.NotRegularFile;
@@ -167,7 +180,13 @@ pub fn again(a: A, file: S) anyerror!S {
     defer a.free(clean);
     const real = try Io.Dir.cwd().realPathFileAlloc(io, file, a);
     defer a.free(real);
-    const self: Reader = .{ .io = io, .roots = &.{ path.dirname(clean) orelse return error.InvalidPath, path.dirname(real) orelse return error.InvalidPath } };
+    const self: Reader = .{
+        .io = io,
+        .roots = &.{
+            path.dirname(clean) orelse return error.InvalidPath,
+            path.dirname(real) orelse return error.InvalidPath,
+        },
+    };
     return self.bytes(a, file);
 }
 
@@ -177,9 +196,9 @@ pub const Witness = struct {
     io: Io,
     lock: Io.Mutex = .init,
     /// By the path that was asked for. Null where nothing was.
-    files: std.StringArrayHashMapUnmanaged(?Identity) = .empty,
+    files: StringArrayHashMapUnmanaged(?Identity) = .empty,
     /// Directories of packages that a macro could read all of, by what was in them. See `host/cache.zig`.
-    trees: std.StringArrayHashMapUnmanaged([32]u8) = .empty,
+    trees: StringArrayHashMapUnmanaged([32]u8) = .empty,
     /// Something was refused for a reason that a later look cannot confirm.
     unsure: bool = false,
 
@@ -229,17 +248,19 @@ pub const Witness = struct {
     /// `is` is what the package in `dir` was before a macro could read it.
     pub fn tree(w: *Witness, dir: S, is: [32]u8) !void {
         const slot = try w.trees.getOrPut(w.a, dir);
-        if (!slot.found_existing) slot.value_ptr.* = is else if (!std.mem.eql(u8, slot.value_ptr, &is)) w.unsure = true;
+        if (!slot.found_existing) slot.value_ptr.* = is else if (!mem.eql(u8, slot.value_ptr, &is)) w.unsure = true;
     }
 
     /// What the macros of a plan could read, after its crates are built.
     pub fn macros(w: *Witness, plan: *const Front.Plan) !void {
         const all = plan.macros orelse return;
-        for (plan.units, plan.needed, 0..) |*u, needed, i| if (needed) {
-            const read = all.read(i);
-            if (read.changed) w.unsure = true;
-            if (read.package) |is| try w.tree(u.package.dir, is);
-        };
+        for (plan.units, plan.needed, 0..) |*u, needed, i| {
+            if (needed) {
+                const read = all.read(i);
+                if (read.changed) w.unsure = true;
+                if (read.package) |is| try w.tree(u.package.dir, is);
+            }
+        }
     }
 
     fn holds(io: Io, file: S, is: ?Identity) bool {
@@ -251,7 +272,7 @@ pub const Witness = struct {
     /// Marks what changed in `all`. A directory with several of them is read once, instead of a look at each. That also
     /// tells which directories in it are missing, and so all files that were looked for in those.
     pub fn compare(a: A, io: Io, all: []Known, team: Team) !void {
-        var dirs: std.StringArrayHashMapUnmanaged(Dir) = .empty;
+        var dirs: StringArrayHashMapUnmanaged(Dir) = .empty;
         var names: Names = .empty;
         const next = try a.alloc(u32, all.len);
         // Of files, and then of directories.
@@ -271,7 +292,15 @@ pub const Witness = struct {
             dirs.values()[up].count += 1;
             expect(&names, seen, dir.up, path.basename(name), all.len + i);
         }
-        const x: Looking = .{ .io = io, .all = all, .next = next, .seen = seen, .dirs = dirs.keys(), .lists = dirs.values(), .names = &names };
+        const x: Looking = .{
+            .io = io,
+            .all = all,
+            .next = next,
+            .seen = seen,
+            .dirs = dirs.keys(),
+            .lists = dirs.values(),
+            .names = &names,
+        };
         team.each(dirs.count(), x, Looking.list);
         team.each(dirs.count(), x, Looking.one);
     }
@@ -303,6 +332,7 @@ pub const Witness = struct {
             for (x.name) |b| h = (h ^ std.ascii.toLower(b)) *% 0x9e3779b97f4a7c15;
             return h ^ h >> 32;
         }
+
         pub fn eql(_: @This(), x: Name, y: Name) bool {
             return x.dir == y.dir and std.ascii.eqlIgnoreCase(x.name, y.name);
         }
@@ -341,7 +371,7 @@ pub const Witness = struct {
                     return;
                 }
                 const row = s.x.all[i];
-                const is: ?Identity = if (entry.kind == .file and std.mem.eql(u8, entry.name, path.basename(row.file))) .{
+                const is: ?Identity = if (entry.kind == .file and mem.eql(u8, entry.name, path.basename(row.file))) .{
                     .size = entry.size,
                     .inode = @intCast(entry.inode orelse 0),
                     .mtime = @bitCast(entry.mtime_ns),
@@ -391,9 +421,11 @@ threadlocal var current: ?Reader = null;
 /// Readies a thread of `Plan.all`.
 const Entry = struct {
     reader: Reader,
+
     pub fn enter(e: Entry, unit: usize) void {
         current = e.reader.of(unit);
     }
+
     pub fn leave(_: Entry) void {
         current = null;
     }
@@ -455,7 +487,7 @@ test "rust.names reads only below the given roots" {
     try tmp.dir.createDirPath(t.io, "inside");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "inside/lib.rs", .data = "mod a;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "outside", .data = "" });
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const base = try tmp.dir.realPathFileAlloc(t.io, "inside", a);
@@ -471,15 +503,24 @@ test "rust.names a file that changes between the check and the read is refused" 
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "ws/app");
     try tmp.dir.createDirPath(t.io, "ws/shared");
     try tmp.dir.createDirPath(t.io, "away");
-    for ([_][2]S{ .{ "ws/shared/a", "ours" }, .{ "ws/shared/b", "ours" }, .{ "away/a", "secret" } }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    for ([_][2]S{ .{ "ws/shared/a", "ours" }, .{ "ws/shared/b", "ours" }, .{ "away/a", "secret" } }) |file| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    }
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const reader: Reader = .{ .io = t.io, .roots = &.{}, .reach = .{ .dirs = &.{try path.join(a, &.{ root, "ws", "app" })}, .workspace = try path.join(a, &.{ root, "ws" }) } };
+    const reader: Reader = .{
+        .io = t.io,
+        .roots = &.{},
+        .reach = .{
+            .dirs = &.{try path.join(a, &.{ root, "ws", "app" })},
+            .workspace = try path.join(a, &.{ root, "ws" }),
+        },
+    };
     const file = try path.join(a, &.{ root, "ws", "shared", "a" });
     // Where the check ends. What `plain` opens then is where the check said, or nothing.
     const real = try reader.canonical(a, file);
@@ -504,7 +545,7 @@ test "rust.names a file read again without its crate has to be in the reach of o
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]S{ "ws/app", "away" }) |dir| try tmp.dir.createDirPath(t.io, dir);
@@ -515,7 +556,9 @@ test "rust.names a file read again without its crate has to be in the reach of o
         .{ .dirs = &.{try path.join(a, &.{ root, "ws", "app" })}, .workspace = try path.join(a, &.{ root, "ws" }) },
         .{ .dirs = &.{try path.join(a, &.{ root, "away" })} },
     } };
-    for ([_]S{ "ws/a", "ws/app/a", "away/a" }) |file| try t.expectEqualStrings(file, try reader.ofAny(a, try path.join(a, &.{ root, file })));
+    for ([_]S{ "ws/a", "ws/app/a", "away/a" }) |file| {
+        try t.expectEqualStrings(file, try reader.ofAny(a, try path.join(a, &.{ root, file })));
+    }
     // Its text would be that of a file which this package may not name.
     try t.expectError(error.OutsideSourceRoot, reader.ofAny(a, try path.join(a, &.{ root, "away", "link" })));
 }
@@ -543,25 +586,50 @@ test "rust.check reading directories tells the same changes as a look at each fi
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try tmp.dir.createDirPath(t.io, "many/inner");
     try tmp.dir.createDirPath(t.io, "few");
     try tmp.dir.createDirPath(t.io, "odd");
-    const there = [_]S{ "many/a.rs", "many/b.rs", "many/c.rs", "many/Large.rs", "few/a.rs", "odd/a.rs", "odd/\u{e9}.rs", "odd/b.rs" };
+    const there = [_]S{
+        "many/a.rs",     "many/b.rs", "many/c.rs", "many/Large.rs", "few/a.rs", "odd/a.rs",
+        "odd/\u{e9}.rs", "odd/b.rs",
+    };
     for (there) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f, .data = f });
     // Where case tells names apart, `LARGE.rs` is a file that nobody asked for.
-    const folds = if (tmp.dir.access(t.io, "many/LARGE.rs", .{})) true else |err| if (err == error.FileNotFound) false else return err;
-    const missing = [_]S{ "many/new.rs", "many/large.rs", "many/inner.rs", "many/inner/mod.rs", "gone/a.rs", "gone/b.rs", "gone/c.rs", "gone/d.rs", "many/a.rs/x.rs", "odd/e\u{301}.rs", "odd/c.rs", "many/inner", "many/lone/mod.rs", "many/lone/deep/mod.rs", "odd/lone/mod.rs", "few/lone/mod.rs" };
+    const folds = if (tmp.dir.access(t.io, "many/LARGE.rs", .{}))
+        true
+    else |err| if (err == error.FileNotFound)
+        false
+    else
+        return err;
+    const missing = [_]S{
+        "many/new.rs",      "many/large.rs",         "many/inner.rs",   "many/inner/mod.rs",
+        "gone/a.rs",        "gone/b.rs",             "gone/c.rs",       "gone/d.rs",
+        "many/a.rs/x.rs",   "odd/e\u{301}.rs",       "odd/c.rs",        "many/inner",
+        "many/lone/mod.rs", "many/lone/deep/mod.rs", "odd/lone/mod.rs", "few/lone/mod.rs",
+    };
     var all: std.ArrayList(Witness.Known) = .empty;
     for (there ++ missing) |f| {
         const file = try path.join(a, &.{ root, f });
         try all.append(a, .{ .file = file, .is = try Witness.look(t.io, file) });
     }
     const Step = union(enum) { none, write: S, remove: S, make: S, replace: S };
-    for ([_]Step{ .none, .{ .write = "many/a.rs" }, .{ .write = "many/new.rs" }, .{ .write = "many/LARGE.rs" }, .{ .remove = "many/b.rs" }, .{ .write = "few/a.rs" }, .{ .make = "gone" }, .{ .write = "gone/c.rs" }, .{ .write = "gone/d.rs" }, .{ .remove = "odd/\u{e9}.rs" }, .{ .write = "odd/c.rs" }, .{ .write = "many/inner/mod.rs" }, .{ .replace = "many/c.rs" }, .{ .make = "many/LONE" }, .{ .write = "many/LONE/mod.rs" }, .{ .make = "many/lone/deep" }, .{ .write = "many/lone/deep/mod.rs" }, .{ .make = "odd/lone" }, .{ .write = "odd/lone/mod.rs" }, .{ .make = "few/lone" }, .{ .write = "few/lone/mod.rs" } }) |step| {
+    for ([_]Step{
+        .none,                                 .{ .write = "many/a.rs" },
+        .{ .write = "many/new.rs" },           .{ .write = "many/LARGE.rs" },
+        .{ .remove = "many/b.rs" },            .{ .write = "few/a.rs" },
+        .{ .make = "gone" },                   .{ .write = "gone/c.rs" },
+        .{ .write = "gone/d.rs" },             .{ .remove = "odd/\u{e9}.rs" },
+        .{ .write = "odd/c.rs" },              .{ .write = "many/inner/mod.rs" },
+        .{ .replace = "many/c.rs" },           .{ .make = "many/LONE" },
+        .{ .write = "many/LONE/mod.rs" },      .{ .make = "many/lone/deep" },
+        .{ .write = "many/lone/deep/mod.rs" }, .{ .make = "odd/lone" },
+        .{ .write = "odd/lone/mod.rs" },       .{ .make = "few/lone" },
+        .{ .write = "few/lone/mod.rs" },
+    }) |step| {
         errdefer std.debug.print("{any}\n", .{step});
         switch (step) {
             .none => {},
@@ -586,7 +654,7 @@ test "rust.check reading directories tells the same changes as a look at each fi
         const asked = switch (step) {
             .none, .make => false,
             .write, .remove, .replace => |f| folds or for (there ++ missing) |name| {
-                if (std.mem.eql(u8, name, f)) break true;
+                if (mem.eql(u8, name, f)) break true;
             } else false,
         };
         try t.expectEqual(asked, changed != 0);

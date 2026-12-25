@@ -18,7 +18,10 @@ pub fn sum(team: Team, bytes: []const u8) u64 {
             w.sums[i] = Hash.hash(i, rest[0..@min(w.size, rest.len)]);
         }
     };
-    var work: Work = .{ .bytes = bytes, .size = @max(least, std.math.divCeil(usize, bytes.len, most) catch unreachable) };
+    var work: Work = .{
+        .bytes = bytes,
+        .size = @max(least, std.math.divCeil(usize, bytes.len, most) catch unreachable),
+    };
     const n = std.math.divCeil(usize, bytes.len, work.size) catch unreachable;
     if (n <= 1) work.one(0, 0) else team.few(n, &work, Work.one);
     return Hash.hash(bytes.len, std.mem.sliceAsBytes(work.sums[0..@max(1, n)]));
@@ -31,7 +34,9 @@ test "fast.blocks the sum is the same for one thread and for many, and says wher
     const bytes = try t.allocator.alloc(u8, 3 * least + 5);
     defer t.allocator.free(bytes);
     for (bytes, 0..) |*x, i| x.* = @truncate(i *% 31);
-    for ([_]usize{ 0, 1, least, least + 1, bytes.len }) |n| try t.expectEqual(sum(.{}, bytes[0..n]), sum(.{ .pool = pool }, bytes[0..n]));
+    for ([_]usize{ 0, 1, least, least + 1, bytes.len }) |n| {
+        try t.expectEqual(sum(.{}, bytes[0..n]), sum(.{ .pool = pool }, bytes[0..n]));
+    }
     const before = sum(.{}, bytes);
     for ([_]usize{ 0, least, bytes.len - 1 }) |at| {
         bytes[at] ^= 1;

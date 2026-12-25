@@ -3,6 +3,8 @@
 const std = @import("std");
 const ssa = @import("mod.zig");
 const Hash = std.hash.Wyhash;
+const mem = std.mem;
+const meta = std.meta;
 
 pub fn of(x: anytype) u64 {
     var h: Hash = .init(0);
@@ -13,7 +15,9 @@ pub fn of(x: anytype) u64 {
 /// The data of a module: everything but its functions.
 pub fn data(m: *const ssa.Module) u64 {
     var h: Hash = .init(0);
-    inline for (comptime std.meta.fieldNames(ssa.Module)) |name| if (comptime !std.mem.eql(u8, name, "functions") and !std.mem.eql(u8, name, "extern_sym_map")) add(&h, @field(m, name));
+    inline for (comptime meta.fieldNames(ssa.Module)) |name| {
+        if (comptime !mem.eql(u8, name, "functions") and !mem.eql(u8, name, "extern_sym_map")) add(&h, @field(m, name));
+    }
     return h.final();
 }
 
@@ -24,11 +28,14 @@ pub fn add(h: anytype, x: anytype) void {
     if (V == @FieldType(ssa.Module, "traces")) return;
     switch (@typeInfo(V)) {
         .void => {},
-        .bool, .int, .float, .@"enum" => std.hash.autoHash(h, if (@typeInfo(V) == .float) @as(@Int(.unsigned, @bitSizeOf(V)), @bitCast(x)) else x),
+        .bool, .int, .float, .@"enum" => std.hash.autoHash(
+            h,
+            if (@typeInfo(V) == .float) @as(@Int(.unsigned, @bitSizeOf(V)), @bitCast(x)) else x,
+        ),
         .pointer => |p| switch (p.size) {
             .slice => {
                 add(h, x.len);
-                if (comptime std.meta.hasUniqueRepresentation(p.child)) return h.update(std.mem.sliceAsBytes(x));
+                if (comptime meta.hasUniqueRepresentation(p.child)) return h.update(mem.sliceAsBytes(x));
                 for (x) |item| add(h, item);
             },
             .one => add(h, x.*),
@@ -39,11 +46,11 @@ pub fn add(h: anytype, x: anytype) void {
             if (x) |inner| add(h, inner);
         },
         .array => |p| {
-            if (comptime std.meta.hasUniqueRepresentation(p.child)) return h.update(std.mem.asBytes(&x));
+            if (comptime meta.hasUniqueRepresentation(p.child)) return h.update(mem.asBytes(&x));
             for (x) |item| add(h, item);
         },
         .@"union" => {
-            add(h, std.meta.activeTag(x));
+            add(h, meta.activeTag(x));
             switch (x) {
                 inline else => |inner| add(h, inner),
             }
@@ -53,7 +60,7 @@ pub fn add(h: anytype, x: anytype) void {
             // Room to grow says nothing.
             if (@hasField(V, "items") and @hasField(V, "capacity")) return add(h, x.items);
             if (V == Instructions) return instructions(h, x, false);
-            inline for (comptime std.meta.fieldNames(V)) |name| add(h, @field(x, name));
+            inline for (comptime meta.fieldNames(V)) |name| add(h, @field(x, name));
         },
         else => @compileError("no digest of " ++ @typeName(V)),
     }
@@ -63,9 +70,9 @@ const Instructions = @FieldType(ssa.Function, "insts");
 
 /// All but which functions the calls name, for the native store.
 pub fn nativeBody(h: anytype, f: ssa.Function) void {
-    inline for (comptime std.meta.fieldNames(ssa.Function)) |name| {
-        if (comptime std.mem.eql(u8, name, "name")) continue;
-        if (comptime std.mem.eql(u8, name, "insts")) {
+    inline for (comptime meta.fieldNames(ssa.Function)) |name| {
+        if (comptime mem.eql(u8, name, "name")) continue;
+        if (comptime mem.eql(u8, name, "insts")) {
             instructions(h, f.insts, true);
         } else add(h, @field(f, name));
     }
@@ -73,14 +80,14 @@ pub fn nativeBody(h: anytype, f: ssa.Function) void {
 
 /// All of a function but the numbers that its module gave to what it uses. Whoever asks adds what those stand for.
 pub fn placeless(h: anytype, f: ssa.Function) void {
-    inline for (comptime std.meta.fieldNames(ssa.Function)) |name| {
-        if (comptime std.mem.eql(u8, name, "name")) continue;
-        if (comptime !std.mem.eql(u8, name, "insts")) {
+    inline for (comptime meta.fieldNames(ssa.Function)) |name| {
+        if (comptime mem.eql(u8, name, "name")) continue;
+        if (comptime !mem.eql(u8, name, "insts")) {
             add(h, @field(f, name));
             continue;
         }
         add(h, f.insts.len);
-        inline for (comptime std.enums.values(std.meta.FieldEnum(ssa.Inst))) |field| {
+        inline for (comptime std.enums.values(meta.FieldEnum(ssa.Inst))) |field| {
             const column = f.insts.items(field);
             if (comptime field != .lhs and field != .aux) {
                 add(h, @as([]const @FieldType(ssa.Inst, @tagName(field)), column));
@@ -95,10 +102,10 @@ pub fn placeless(h: anytype, f: ssa.Function) void {
                     else => false,
                 };
                 if (!numbered) continue;
-                h.update(std.mem.sliceAsBytes(column[start..i]));
+                h.update(mem.sliceAsBytes(column[start..i]));
                 start = i + 1;
             }
-            h.update(std.mem.sliceAsBytes(column[start..]));
+            h.update(mem.sliceAsBytes(column[start..]));
         }
     }
 }
@@ -106,17 +113,17 @@ pub fn placeless(h: anytype, f: ssa.Function) void {
 fn instructions(h: anytype, x: Instructions, comptime relocate: bool) void {
     const columns = x.slice();
     add(h, x.len);
-    inline for (comptime std.enums.values(std.meta.FieldEnum(ssa.Inst))) |field| {
+    inline for (comptime std.enums.values(meta.FieldEnum(ssa.Inst))) |field| {
         if (comptime relocate and field == .aux) {
             // The op column fixes the boundaries. Hash contiguous runs without copying.
             const aux = columns.items(.aux);
             var start: usize = 0;
             for (columns.items(.op), 0..) |op, i| {
                 if (op != .call) continue;
-                h.update(std.mem.sliceAsBytes(aux[start..i]));
+                h.update(mem.sliceAsBytes(aux[start..i]));
                 start = i + 1;
             }
-            h.update(std.mem.sliceAsBytes(aux[start..]));
+            h.update(mem.sliceAsBytes(aux[start..]));
             continue;
         }
         const T = @FieldType(ssa.Inst, @tagName(field));

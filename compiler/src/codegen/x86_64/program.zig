@@ -1,6 +1,7 @@
-//! The code of a program in flat lists: what the linker places, and what the next build of the same program starts from.
-//! Functions with the same body share their code, and each has its own list of callees. All references are lasting numbers
-//! and places (see `ssa.numbers`), so nothing here depends on where the front end or the linker puts anything.
+//! The code of a program in flat lists: what the linker places, and what the next build of the same program starts
+//! from. Functions with the same body share their code, and each has its own list of callees. All references are
+//! lasting numbers and places (see `ssa.numbers`), so nothing here depends on where the front end or the linker puts
+//! anything.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const common = @import("../common.zig");
@@ -16,8 +17,10 @@ const Bodies = @import("../bodies.zig").Bodies;
 const module = @import("module.zig");
 const FunctionCode = module.FunctionCode;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const math = std.math;
 
-pub const none = std.math.maxInt(u32);
+pub const none = math.maxInt(u32);
 
 pub const Ref = packed struct(u64) {
     /// Of the first byte that the linker fills, in the code. Zero among `Group.names`.
@@ -33,12 +36,14 @@ pub const Ref = packed struct(u64) {
         const x = numbers orelse return r.value;
         return other(x.now, r.kind, r.value);
     }
+
     fn lasting(r: Ref, numbers: ?*const Both) Ref {
         const x = numbers orelse return r;
         var out = r;
         out.value = other(&x.lasting, r.kind, r.value).?;
         return out;
     }
+
     fn other(x: *const ssa.Numbers, kind: Kind, value: u32) ?u32 {
         const list = switch (kind) {
             .call => return value,
@@ -72,17 +77,20 @@ pub fn Table(comptime T: type) type {
     return struct {
         const Self = @This();
         base: []const T = &.{},
-        own: std.ArrayList(T) = .empty,
+        own: ArrayList(T) = .empty,
 
         pub fn len(t: *const Self) usize {
             return t.base.len + t.own.items.len;
         }
+
         pub fn from(t: *const Self, i: u32) []const T {
             return if (i < t.base.len) t.base[i..] else t.own.items[i - t.base.len ..];
         }
+
         pub fn of(t: *const Self, r: Range) []const T {
             return if (r.from == r.to) &.{} else t.from(r.from)[0 .. r.to - r.from];
         }
+
         pub fn add(t: *Self, a: A, items: []const T) Error!Range {
             const start = try number(t.len());
             const end = try number(t.len() + items.len);
@@ -91,7 +99,9 @@ pub fn Table(comptime T: type) type {
         }
     };
 }
+
 pub const Error = error{ OutOfMemory, BranchOutOfRange };
+
 fn number(n: usize) Error!u32 {
     return if (n < none) @intCast(n) else error.BranchOutOfRange;
 }
@@ -119,6 +129,7 @@ pub const Known = extern struct {
     fn attributes(f: *const ssa.Function) [2]u32 {
         return @bitCast(@as(u64, @bitCast(f.attrs)));
     }
+
     fn heapOf(f: *const ssa.Function) u16 {
         return switch (f.system_heap) {
             .unknown => 0,
@@ -170,14 +181,29 @@ pub const Program = struct {
 
     /// The code of a build that made all. `m` has the functions as they were compiled, but not compiled C.
     /// `original` is only there if the program is to be kept.
-    pub fn of(a: A, team: Team, m: *const ssa.Module, original: ?Original, bodies: Bodies, results: []const FunctionCode, numbers: ?*const Both) Error!Program {
+    pub fn of(
+        a: A,
+        team: Team,
+        m: *const ssa.Module,
+        original: ?Original,
+        bodies: Bodies,
+        results: []const FunctionCode,
+        numbers: ?*const Both,
+    ) Error!Program {
         const count = m.functions.items.len;
         const all = if (numbers) |x| x.now.functions.len else count;
         var p: Program = .{ .numbers = numbers, .group = try a.alloc(u32, all), .calls = try a.alloc(u32, all) };
         if (all != count) for ([_][]u32{ p.group, p.calls }) |list| @memset(list, none);
         const groups = try p.groups.own.addManyAsSlice(a, results.len);
         try p.lay(a, m, bodies, results, groups);
-        const copy: Copy = .{ .groups = groups, .results = results, .code = p.code.own.items, .refs = p.refs.own.items, .landings = p.landings.own.items, .numbers = numbers };
+        const copy: Copy = .{
+            .groups = groups,
+            .results = results,
+            .code = p.code.own.items,
+            .refs = p.refs.own.items,
+            .landings = p.landings.own.items,
+            .numbers = numbers,
+        };
         team.each(groups.len, &copy, Copy.group);
 
         const work: Work = .{ .p = &p, .groups = groups, .m = m, .original = original, .bodies = bodies };
@@ -186,7 +212,12 @@ pub const Program = struct {
             defer names.deinit();
             try names.run(&work, Work.names);
             try names.join(a, &p.names.own);
-            for (groups, 0..) |*g, i| g.names = .{ .from = try number(names.start(i) + g.names.from), .to = try number(names.start(i) + g.names.to) };
+            for (groups, 0..) |*g, i| {
+                g.names = .{
+                    .from = try number(names.start(i) + g.names.from),
+                    .to = try number(names.start(i) + g.names.to),
+                };
+            }
         }
         var called: Gather(u32) = try .init(a, team, count);
         defer called.deinit();
@@ -200,7 +231,14 @@ pub const Program = struct {
     }
 
     /// Where each group lies in the lists, and what is no list in it. Those of compiled C stay empty.
-    fn lay(p: *Program, a: A, m: *const ssa.Module, bodies: Bodies, results: []const FunctionCode, groups: []Group) Error!void {
+    fn lay(
+        p: *Program,
+        a: A,
+        m: *const ssa.Module,
+        bodies: Bodies,
+        results: []const FunctionCode,
+        groups: []Group,
+    ) Error!void {
         // Few functions have a frame that no other has.
         var frames: std.AutoHashMapUnmanaged(u64, u32) = .empty;
         defer frames.deinit(a);
@@ -210,7 +248,7 @@ pub const Program = struct {
         for (groups, results, bodies.first) |*g, *r, first| {
             g.* = .{};
             if (m.functions.items[first].machine != null) continue;
-            if (r.bytes.items.len > std.math.maxInt(@FieldType(Ref, "at"))) return error.BranchOutOfRange;
+            if (r.bytes.items.len > math.maxInt(@FieldType(Ref, "at"))) return error.BranchOutOfRange;
             g.frame = r.frame catch unreachable;
             g.code.from = try number(code);
             g.refs.from = try number(refs);
@@ -246,11 +284,11 @@ pub const Program = struct {
     pub fn tell(p: *Program, a: A, i: u32, f: *const ssa.Function, original: Original) Error!void {
         var lane: Lane = .{};
         defer lane.deinit();
-        var called: std.ArrayList(u32) = .empty;
+        var called: ArrayList(u32) = .empty;
         defer called.deinit(general);
         try lane.lists(&called, f, original, p, i);
         p.calls[p.at(i)] = (try p.called.add(a, called.items)).from;
-        var names: std.ArrayList(Ref) = .empty;
+        var names: ArrayList(Ref) = .empty;
         defer names.deinit(general);
         try nameAll(&names, f, p.numbers);
         p.group[p.at(i)] = (try p.groups.add(a, &.{.{ .names = try p.names.add(a, names.items) }})).from;
@@ -258,14 +296,16 @@ pub const Program = struct {
 
     /// Gives function `i` code of its own.
     pub fn put(p: *Program, a: A, i: usize, machine: bool, r: *const FunctionCode) Error!void {
-        if (r.bytes.items.len > std.math.maxInt(@FieldType(Ref, "at"))) return error.BranchOutOfRange;
+        if (r.bytes.items.len > math.maxInt(@FieldType(Ref, "at"))) return error.BranchOutOfRange;
         const group = &p.group[p.at(i)];
         if (group.* == none) group.* = (try p.groups.add(a, &.{.{}})).from;
         const g = &p.groups.own.items[group.* - p.groups.base.len];
         g.machine = @intFromBool(machine);
         const refs = try a.alloc(Ref, r.refs.items.len);
         defer a.free(refs);
-        for (refs, r.refs.items) |*to, from| to.* = if (machine) reference(from, true) else reference(from, false).lasting(p.numbers);
+        for (refs, r.refs.items) |*to, from| {
+            to.* = if (machine) reference(from, true) else reference(from, false).lasting(p.numbers);
+        }
         g.code = try p.code.add(a, r.bytes.items);
         g.refs = try p.refs.add(a, refs);
         g.landings = try p.landings.add(a, r.landings.items);
@@ -299,17 +339,24 @@ fn reference(from: module.Relocation, machine: bool) Ref {
 }
 
 /// Adds all that the instructions name besides callees, most of it once.
-fn nameAll(out: *std.ArrayList(Ref), f: *const ssa.Function, numbers: ?*const Both) A.Error!void {
+fn nameAll(out: *ArrayList(Ref), f: *const ssa.Function, numbers: ?*const Both) A.Error!void {
     const from = out.items.len;
     for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.aux)) |op, lhs, aux| {
-        const new: Ref = if (op == .fn_ptr) .{ .kind = .function, .value = aux } else if (opt.reached.named(op)) |what| .{ .value = lhs, .kind = switch (what) {
-            .constant => .constant,
-            .global => .global,
-            .import => .import,
-            .thread => .thread,
-        } } else continue;
+        const new: Ref = if (op == .fn_ptr)
+            .{ .kind = .function, .value = aux }
+        else if (opt.reached.named(op)) |what|
+            .{ .value = lhs, .kind = switch (what) {
+                .constant => .constant,
+                .global => .global,
+                .import => .import,
+                .thread => .thread,
+            } }
+        else
+            continue;
         const old = out.items[from..];
-        if (std.mem.findScalar(u64, @ptrCast(old[old.len -| 16..]), @bitCast(new)) == null) try out.append(general, new);
+        if (std.mem.findScalar(u64, @ptrCast(old[old.len -| 16..]), @bitCast(new)) == null) {
+            try out.append(general, new);
+        }
     }
     for (out.items[from..]) |*x| x.* = x.lasting(numbers);
 }
@@ -329,7 +376,9 @@ const Copy = struct {
         // Those of compiled C are empty.
         @memcpy(c.code[g.code.from..g.code.to], r.bytes.items[0 .. g.code.to - g.code.from]);
         @memcpy(c.landings[g.landings.from..g.landings.to], r.landings.items[0 .. g.landings.to - g.landings.from]);
-        for (c.refs[g.refs.from..g.refs.to], r.refs.items[0 .. g.refs.to - g.refs.from]) |*to, from| to.* = reference(from, false).lasting(c.numbers);
+        for (c.refs[g.refs.from..g.refs.to], r.refs.items[0 .. g.refs.to - g.refs.from]) |*to, from| {
+            to.* = reference(from, false).lasting(c.numbers);
+        }
     }
 };
 
@@ -340,13 +389,13 @@ const Work = struct {
     original: ?Original,
     bodies: Bodies,
 
-    fn names(w: *const Work, _: *Lane, out: *std.ArrayList(Ref), i: usize) A.Error!void {
+    fn names(w: *const Work, _: *Lane, out: *ArrayList(Ref), i: usize) A.Error!void {
         const from = out.items.len;
         try nameAll(out, &w.m.functions.items[w.bodies.first[i]], w.p.numbers);
         w.groups[i].names = .{ .from = @intCast(from), .to = @intCast(out.items.len) };
     }
 
-    fn called(w: *const Work, lane: *Lane, out: *std.ArrayList(u32), i: usize) A.Error!void {
+    fn called(w: *const Work, lane: *Lane, out: *ArrayList(u32), i: usize) A.Error!void {
         const f = &w.m.functions.items[i];
         const group = w.bodies.group[i];
         const has = group != Bodies.none and f.machine == null;
@@ -366,7 +415,14 @@ pub const Lane = struct {
     }
 
     /// Appends the lists of `Program.called` for function `i`.
-    fn lists(lane: *Lane, out: *std.ArrayList(u32), f: *const ssa.Function, original: ?Original, p: *const Program, i: u32) A.Error!void {
+    fn lists(
+        lane: *Lane,
+        out: *ArrayList(u32),
+        f: *const ssa.Function,
+        original: ?Original,
+        p: *const Program,
+        i: u32,
+    ) A.Error!void {
         try lane.callees.read(general, f);
         const start = out.items.len;
         try out.append(general, 0);
@@ -393,7 +449,7 @@ pub fn Gather(comptime T: type) type {
     return struct {
         const Self = @This();
         const together = 1024;
-        const List = std.ArrayList(T);
+        const List = ArrayList(T);
         a: A,
         team: Team,
         count: usize,
@@ -403,13 +459,21 @@ pub fn Gather(comptime T: type) type {
         lanes: []Lane,
 
         pub fn init(a: A, team: Team, count: usize) A.Error!Self {
-            const n = std.math.divCeil(usize, count, together) catch unreachable;
-            const g: Self = .{ .a = a, .team = team, .count = count, .parts = try a.alloc(List, n), .starts = try a.alloc(usize, n), .lanes = try a.alloc(Lane, team.size()) };
+            const n = math.divCeil(usize, count, together) catch unreachable;
+            const g: Self = .{
+                .a = a,
+                .team = team,
+                .count = count,
+                .parts = try a.alloc(List, n),
+                .starts = try a.alloc(usize, n),
+                .lanes = try a.alloc(Lane, team.size()),
+            };
             @memset(g.parts, .empty);
             @memset(g.starts, 0);
             @memset(g.lanes, .{});
             return g;
         }
+
         pub fn deinit(g: *Self) void {
             for (g.parts) |*part| part.deinit(general);
             for (g.lanes) |*lane| lane.deinit();
@@ -418,7 +482,11 @@ pub fn Gather(comptime T: type) type {
             g.a.free(g.lanes);
         }
 
-        pub fn run(g: *Self, ctx: anytype, comptime one: fn (@TypeOf(ctx), *Lane, *List, usize) A.Error!void) A.Error!void {
+        pub fn run(
+            g: *Self,
+            ctx: anytype,
+            comptime one: fn (@TypeOf(ctx), *Lane, *List, usize) A.Error!void,
+        ) A.Error!void {
             const Job = struct {
                 g: *Self,
                 ctx: @TypeOf(ctx),
@@ -427,7 +495,8 @@ pub fn Gather(comptime T: type) type {
                 fn part(job: *@This(), lane: usize, at: usize) void {
                     const start_ = at * together;
                     for (start_..@min(start_ + together, job.g.count)) |i|
-                        one(job.ctx, &job.g.lanes[lane], &job.g.parts[at], i) catch return job.failed.store(true, .monotonic);
+                        one(job.ctx, &job.g.lanes[lane], &job.g.parts[at], i) catch
+                            return job.failed.store(true, .monotonic);
                 }
             };
             var job: Job = .{ .g = g, .ctx = ctx };
@@ -450,6 +519,7 @@ pub fn Gather(comptime T: type) type {
             const Job = struct {
                 g: *const Self,
                 all: []T,
+
                 fn copy(job: *const @This(), _: usize, at: usize) void {
                     const part = job.g.parts[at].items;
                     @memcpy(job.all[job.g.starts[at]..][0..part.len], part);

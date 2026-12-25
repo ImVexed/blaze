@@ -1,9 +1,9 @@
 //! The crates of the program itself, as the last whole check without a fault read them, in one file that the next check
-//! or build maps. Edited bodies and new functions go into them (`names/splice.zig`), and nothing else of theirs is read again.
-//! After any other edit they are read from their sources as if this file was not there.
-//! It lies on the names of the library and of the dependencies, so only their files are in its key. It holds no terms and
-//! no answers. So the images of what builds found out about these can get other bytes, and it does not need them: a first
-//! build leaves one too.
+//! or build maps. Edited bodies and new functions go into them (`names/splice.zig`), and nothing else of theirs is read
+//! again. After any other edit they are read from their sources as if this file was not there. It lies on the names of
+//! the library and of the dependencies, so only their files are in its key. It holds no terms and no answers. So the
+//! images of what builds found out about these can get other bytes, and it does not need them: a first build leaves one
+//! too.
 const std = @import("std");
 const dense = @import("../store/dense.zig");
 const heap_image = @import("../store/heap_image.zig");
@@ -30,6 +30,13 @@ const sources = @import("sources");
 const Place = library_names.Place;
 const A = std.mem.Allocator;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const Io = std.Io;
+const debug = std.debug;
+const fmt = std.fmt;
+const fs = std.fs;
+const heap = std.heap;
+const meta = std.meta;
 
 /// A file that the check read, or did not find.
 const File = struct { path: S, is: ?files.Witness.Identity };
@@ -44,7 +51,8 @@ pub const Root = struct {
     base: reuse.Base,
     written: splice.Written,
 };
-/// Symbols keep their numbers in a row of images of the library (`library_image.Root.row`), and there these have a place.
+/// Symbols keep their numbers in a row of images of the library (`library_image.Root.row`), and there these have a
+/// place.
 const On = struct {
     /// The image that they came from, or null where there was none.
     above: ?u64,
@@ -52,11 +60,13 @@ const On = struct {
     in: u64,
 };
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 4);
+
 /// So many bodies that differ from an image of `bodies` cost more than a new one: each edit asks for all of them again,
 /// and a new one asks for all bodies once. A small image is soon made, but not for each of a few edits.
 fn most(bodies: usize) usize {
     return @max(32, bodies / 4);
 }
+
 /// How many new methods the index has room for before it copies all.
 const methods_ahead = 32;
 
@@ -68,8 +78,8 @@ pub const Program = struct {
     /// Why nobody knows it.
     against: Settled.Against = .{},
     witness: *files.Witness,
-    /// How many of the files of `witness` are of what lies below, which has a key, and how many the crates are read from. A
-    /// build looks for more after them.
+    /// How many of the files of `witness` are of what lies below, which has a key, and how many the crates are read
+    /// from. A build looks for more after them.
     below: usize = 0,
     read: ?usize = null,
     /// Why the crates are read from their sources.
@@ -82,12 +92,17 @@ pub const Program = struct {
     refused: ?anyerror = null,
     own: verdicts.Own = .{},
     /// See `instances.Shelf`.
-    maps: std.ArrayList(publication.Mapping) = .empty,
+    maps: ArrayList(publication.Mapping) = .empty,
 
     pub const Left = struct { front: session.Session, db: *const session.Database, report: check.Report, lanes: usize };
 
-    pub fn format(p: *const Program, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (p.own.edit) |e| return w.print("put {d} edited function{s} into the crates of an earlier build", .{ e.edited.len, if (e.edited.len == 1) "" else "s" });
+    pub fn format(p: *const Program, w: *Io.Writer) Io.Writer.Error!void {
+        if (p.own.edit) |e| {
+            return w.print("put {d} edited function{s} into the crates of an earlier build", .{
+                e.edited.len,
+                if (e.edited.len == 1) "" else "s",
+            });
+        }
         try w.writeAll("read all of the package: ");
         if (p.compared == null) try p.against.format(w) else try w.writeAll(p.whole);
     }
@@ -113,7 +128,10 @@ pub const Program = struct {
         h.update("program 2");
         h.update(&sources.library);
         h.update(&p.key);
-        const under: [2]u64 = .{ lower.identity(), if (l.dependencies) |d| (d.names orelse return null).identity() else 0 };
+        const under: [2]u64 = .{
+            lower.identity(),
+            if (l.dependencies) |d| (d.names orelse return null).identity() else 0,
+        };
         h.update(dense.one(&under));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
@@ -122,7 +140,16 @@ pub const Program = struct {
     }
 
     /// Gives `plan` and `front` all crates that they still lack. False where those have to be read.
-    pub fn put(p: *Program, a: A, backing: A, l: *Library, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !bool {
+    pub fn put(
+        p: *Program,
+        a: A,
+        backing: A,
+        l: *Library,
+        plan: *session.Plan,
+        front: *session.Session,
+        reader: files.Reader,
+        lanes: usize,
+    ) !bool {
         p.below = p.witness.files.count();
         const compared = p.compared orelse return false;
         p.whole = "the names of the library or the dependencies have no image";
@@ -160,7 +187,17 @@ pub const Program = struct {
         return true;
     }
 
-    fn edit(p: *Program, compared: Settled.Compared, a: A, backing: A, root: *Root, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !void {
+    fn edit(
+        p: *Program,
+        compared: Settled.Compared,
+        a: A,
+        backing: A,
+        root: *Root,
+        plan: *session.Plan,
+        front: *session.Session,
+        reader: files.Reader,
+        lanes: usize,
+    ) !void {
         const db = root.db;
         const lower = front.base.?;
         const own = db.crates.unkept[lower.crates.unkept.len..];
@@ -171,12 +208,14 @@ pub const Program = struct {
         var others = compared.edited.count();
         for (root.files) |file| {
             others -= @intFromBool(compared.edited.contains(file.path));
-            const row = compared.files.get(file.path) orelse return no("the last build read other files than the one that left the image");
+            const row = compared.files.get(file.path) orelse
+                return no("the last build read other files than the one that left the image");
             const is: ?files.Witness.Identity = if (row.kind == .missing) null else row.is;
-            if (!compared.edited.contains(file.path) and std.meta.eql(is, file.is)) continue;
+            if (!compared.edited.contains(file.path) and meta.eql(is, file.is)) continue;
             if (!row.kind.editable()) return no("a file changed that is no source");
             // Whoever checks it reads it again and says why it cannot be read.
-            const text = again.ofAny(a, file.path) catch |err| return if (err == error.OutOfMemory) err else no("an edited file cannot be read");
+            const text = again.ofAny(a, file.path) catch |err|
+                return if (err == error.OutOfMemory) err else no("an edited file cannot be read");
             try texts.put(a, file.path, text);
         }
         if (others != 0) return no("the last build read other files than the one that left the image");
@@ -188,81 +227,135 @@ pub const Program = struct {
         db.above = &@import("../rust/mono/mod.zig").above;
         try db.memo.staff(@intCast(lanes));
         root.global.mount(lower.types.global);
-        var edited: std.ArrayList(session.Def) = .empty;
-        var added: std.ArrayList(session.Def) = .empty;
-        var gone: std.ArrayList(session.Def) = .empty;
-        var around: std.ArrayList(session.Def) = .empty;
+        var edited: ArrayList(session.Def) = .empty;
+        var added: ArrayList(session.Def) = .empty;
+        var gone: ArrayList(session.Def) = .empty;
+        var around: ArrayList(session.Def) = .empty;
         var found: usize = 0;
         const built = try a.dupe(?*const names.Crate, plan.built);
         const units = try a.alloc(usize, own.len);
         var at: usize = 0;
-        for (built, plan.needed, 0..) |*to, needed, i| if (needed and to.* == null) {
-            if (at == own.len) return error.InvalidCrateOrder;
-            to.* = own[at];
-            units[at] = i;
-            at += 1;
-        };
-        if (at != own.len) return error.InvalidCrateOrder;
-        if (texts.count() != 0) for (own, units) |c, unit| {
-            const crate = @constCast(c);
-            var all: std.ArrayList(splice.File) = .empty;
-            var it = crate.texts.iterator();
-            while (it.next()) |e| if (texts.get(e.value_ptr.file)) |src| try all.append(a, .{ .buffer = e.key_ptr.*, .src = src });
-            if (all.items.len != 0) {
-                const out = try splice.into(a, &scratch, crate, own, root.written, try plan.answering(a, built, unit), all.items);
-                found += all.items.len;
-                try edited.appendSlice(a, out.functions);
-                if (edited.items.len > most(root.base.bodies)) return no("too many functions changed since the image was written");
-                for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
-                for (out.added) |d| {
-                    if (d.index >= db.room(d.crate)) return no("too many definitions are new since the image was written");
-                    db.definitions[db.offsets[d.crate] + d.index] = d;
-                }
-                try added.appendSlice(a, out.added);
-                try gone.appendSlice(a, out.gone);
-                try around.appendSlice(a, out.around);
-                for (out.nested) |d| if (c.row(d).kind != .constructor) {
-                    _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = c.row(d).place }, d);
-                };
+        for (built, plan.needed, 0..) |*to, needed, i| {
+            if (needed and to.* == null) {
+                if (at == own.len) return error.InvalidCrateOrder;
+                to.* = own[at];
+                units[at] = i;
+                at += 1;
             }
-        };
+        }
+        if (at != own.len) return error.InvalidCrateOrder;
+        if (texts.count() != 0) {
+            for (own, units) |c, unit| {
+                const crate = @constCast(c);
+                var all: ArrayList(splice.File) = .empty;
+                var it = crate.texts.iterator();
+                while (it.next()) |e| {
+                    if (texts.get(e.value_ptr.file)) |src| try all.append(a, .{ .buffer = e.key_ptr.*, .src = src });
+                }
+                if (all.items.len != 0) {
+                    const out = try splice.into(
+                        a,
+                        &scratch,
+                        crate,
+                        own,
+                        root.written,
+                        try plan.answering(a, built, unit),
+                        all.items,
+                    );
+                    found += all.items.len;
+                    try edited.appendSlice(a, out.functions);
+                    if (edited.items.len > most(root.base.bodies)) {
+                        return no("too many functions changed since the image was written");
+                    }
+                    for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
+                    for (out.added) |d| {
+                        if (d.index >= db.room(d.crate)) {
+                            return no("too many definitions are new since the image was written");
+                        }
+                        db.definitions[db.offsets[d.crate] + d.index] = d;
+                    }
+                    try added.appendSlice(a, out.added);
+                    try gone.appendSlice(a, out.gone);
+                    try around.appendSlice(a, out.around);
+                    for (out.nested) |d| {
+                        if (c.row(d).kind != .constructor) {
+                            _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = c.row(d).place }, d);
+                        }
+                    }
+                }
+            }
+        }
         if (texts.count() != 0 and found == 0) return no("no crate has the edited files as a source");
-        var methods: std.ArrayList(@import("../rust/items/index.zig").New) = .empty;
+        var methods: ArrayList(@import("../rust/items/index.zig").New) = .empty;
         var new: std.AutoHashMapUnmanaged(session.Def, void) = .empty;
         for (added.items) |d| try new.put(a, d, {});
         for (added.items) |d| {
             const row = db.crates.unkept[d.crate].row(d);
-            if (row.kind == .assoc_fn and !new.contains(row.parent)) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
+            if (row.kind == .assoc_fn and !new.contains(row.parent)) {
+                try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
+            }
         }
         const asked = try a.create(reads.Reads);
         asked.* = .{ .a = a, .offsets = db.offsets, .below = lower.definitions.len, .width = reuse.width };
         const named = try db.index.extend(a, methods.items) orelse return no("there is no room for more methods");
-        const sought = try std.mem.concat(a, std.meta.Elem(@TypeOf(named)), &.{ named, try renewed(a, backing, db, asked, gone.items, added.items) });
+        const sought = try std.mem.concat(
+            a,
+            meta.Elem(@TypeOf(named)),
+            &.{ named, try renewed(a, backing, db, asked, gone.items, added.items) },
+        );
         // Nothing fails from here on but for memory.
-        for (root.files) |file| if (!texts.contains(file.path)) {
-            const row = compared.files.get(file.path).?;
-            try p.witness.files.put(p.witness.a, file.path, if (row.kind == .missing) null else row.is);
-        };
+        for (root.files) |file| {
+            if (!texts.contains(file.path)) {
+                const row = compared.files.get(file.path).?;
+                try p.witness.files.put(p.witness.a, file.path, if (row.kind == .missing) null else row.is);
+            }
+        }
         for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
         // What an edited crate asks its macros now comes on top.
         for (compared.trees.keys(), compared.trees.values()) |dir, is| try p.witness.tree(dir, is);
         @memcpy(plan.built, built);
         try front.crates.appendSlice(front.a, own);
         front.global = root.global;
-        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items, .around = around.items, .sought = sought, .reads = asked };
+        p.own.edit = .{
+            .base = &root.base,
+            .edited = edited.items,
+            .added = added.items,
+            .gone = gone.items,
+            .around = around.items,
+            .sought = sought,
+            .reads = asked,
+        };
     }
 
-    /// What the index says else now, for impls and traits in bodies. An impl whose header has a fault says so in a new crate.
-    fn renewed(a: A, backing: A, db: *session.Database, asked: *reads.Reads, gone: []const session.Def, added: []const session.Def) ![]const @import("../rust/items/index.zig").Key {
+    /// What the index says else now, for impls and traits in bodies. An impl whose header has a fault says so in a new
+    /// crate.
+    fn renewed(
+        a: A,
+        backing: A,
+        db: *session.Database,
+        asked: *reads.Reads,
+        gone: []const session.Def,
+        added: []const session.Def,
+    ) ![]const @import("../rust/items/index.zig").Key {
         // The key of the index for these is of all of them at once.
-        for ([_][]const session.Def{ gone, added }) |list| for (list) |d| if (facts.provides(db.crates.unkept[d.crate], d)) return no("a function that defines a symbol came or went");
+        for ([_][]const session.Def{ gone, added }) |list| {
+            for (list) |d| {
+                if (facts.provides(db.crates.unkept[d.crate], d)) {
+                    return no("a function that defines a symbol came or went");
+                }
+            }
+        }
         var q = db.worker(a, 0);
         q.query_scratch = backing;
         q.reads = asked;
         defer asked.finish();
         defer @import("../rust/body/mod.zig").stored.release(&q);
-        const keys = db.index.renew(&q, gone, added) catch |err| return if (err == error.OutOfMemory) err else no("an impl in an edited body has a fault");
-        return if (q.faults.items.len != 0) no("an impl in an edited body has a fault") else keys orelse no("an impl in an edited body changes how impls are found");
+        const keys = db.index.renew(&q, gone, added) catch |err|
+            return if (err == error.OutOfMemory) err else no("an impl in an edited body has a fault");
+        return if (q.faults.items.len != 0)
+            no("an impl in an edited body has a fault")
+        else
+            keys orelse no("an impl in an edited body changes how impls are found");
     }
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
@@ -271,7 +364,16 @@ pub const Program = struct {
     }
 
     /// After a check that found and skipped nothing. `db` is what it asked.
-    pub fn keep(p: *const Program, a: A, backing: A, l: *Library, front: *session.Session, db: *const session.Database, report: *const check.Report, lanes: usize) !void {
+    pub fn keep(
+        p: *const Program,
+        a: A,
+        backing: A,
+        l: *Library,
+        front: *session.Session,
+        db: *const session.Database,
+        report: *const check.Report,
+        lanes: usize,
+    ) !void {
         if (!p.wanted(l) or p.witness.unsure) return;
         const place = p.placeOf(l, lanes) orelse return;
         const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
@@ -294,35 +396,56 @@ pub const Program = struct {
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const read = p.read orelse p.witness.files.count();
         const list = try a.alloc(File, read - p.below);
-        for (list, p.witness.files.keys()[p.below..read], p.witness.files.values()[p.below..read]) |*to, file, is| to.* = .{ .path = file, .is = is };
+        for (list, p.witness.files.keys()[p.below..read], p.witness.files.values()[p.below..read]) |*to, file, is| {
+            to.* = .{ .path = file, .is = is };
+        }
         const row = l.row();
         const on: On = .{ .above = if (row.len == 0) null else row[row.len - 1], .in = l.upcoming(place.io) };
-        const root: Root = .{ .symbols = .{ .it = front.symbols }, .on = on, .global = front.global.?, .db = fresh, .files = list, .base = base, .written = try .of(a, own) };
+        const root: Root = .{
+            .symbols = .{ .it = front.symbols },
+            .on = on,
+            .global = front.global.?,
+            .db = fresh,
+            .files = list,
+            .base = base,
+            .written = try .of(a, own),
+        };
         var strange: ?anyerror = null;
-        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{} };
+        const below = [_]S{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{} };
         _ = try place.save(Image, library_image.Above{ .bodies = true }, &strange, &below, backing, &root, 0);
     }
 };
 
 /// What stands in the three files of a program, and how many functions are edited, or null for one that is read again.
 const Step = struct { lib: S, part: S, main: S = "fn main() {}", edited: ?usize, faults: ?bool = null };
+
 /// `own` are the bodies that an edited function has inside it at most.
 /// Each step says the same as a check from nothing.
 fn compareSteps(own: usize, steps: []const Step) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
     defer rig.pool.deinit();
     for (steps, 0..) |step, n| {
-        for ([_][2]S{ .{ "app/src/lib.rs", step.lib }, .{ "app/src/part.rs", step.part }, .{ "app/src/main.rs", step.main } }) |f|
+        for ([_][2]S{
+            .{ "app/src/lib.rs", step.lib },
+            .{ "app/src/part.rs", step.part },
+            .{ "app/src/main.rs", step.main },
+        }) |f|
             try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         const whole = try rig.check(a, false);
         const kept_ = try rig.check(a, true);
-        errdefer std.debug.print("step {d}: {?t}, {?d}, {d} bodies\n{s}\n", .{ n, kept_.refused, kept_.edited, kept_.bodies, kept_.text });
+        errdefer debug.print("step {d}: {?t}, {?d}, {d} bodies\n{s}\n", .{
+            n,
+            kept_.refused,
+            kept_.edited,
+            kept_.bodies,
+            kept_.text,
+        });
         try t.expect(kept_.refused == null);
         try t.expectEqual(step.edited, kept_.edited);
         if (step.faults) |yes| try t.expectEqual(yes, whole.faults);
@@ -349,13 +472,22 @@ const Rig = struct {
     ;
     const Maker = struct {
         dir: S,
+
         pub fn read(m: @This(), memory: A) !library_names.Read {
             var made = try @import("../rust/front.zig").Names.init(memory, &.{});
             const before = files.enter(.{ .io = t.io, .roots = &.{m.dir} });
             defer _ = files.enter(before);
-            _ = try made.add(.{ .id = @fromBackingInt(0), .symbols = made.symbols, .edition = .rust2021, .name = "core", .file = try std.fs.path.join(memory, &.{ m.dir, "lib.rs" }), .read = files.Reader.read });
+            _ = try made.add(.{
+                .id = @fromBackingInt(0),
+                .symbols = made.symbols,
+                .edition = .rust2021,
+                .name = "core",
+                .file = try fs.path.join(memory, &.{ m.dir, "lib.rs" }),
+                .read = files.Reader.read,
+            });
             return .{ .front = made, .plan = null };
         }
+
         pub fn current(_: @This(), _: Uses) !bool {
             return true;
         }
@@ -368,20 +500,51 @@ const Rig = struct {
     /// By file and row, the body that `mono.Product.standing` said to be there, in lasting numbers.
     stood: *std.AutoHashMapUnmanaged(struct { [32]u8, u32 }, u64),
 
-    fn init(a: A, dir: std.Io.Dir, jobs: u16) !Rig {
+    fn init(a: A, dir: Io.Dir, jobs: u16) !Rig {
         for ([_]S{ "core", "app/src", "src/dep-1.0.0/src", "home" }) |name| try dir.createDirPath(t.io, name);
         try dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core });
-        try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../src/dep-1.0.0'}\n" });
-        try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+        try dir.writeFile(t.io, .{
+            .sub_path = "app/Cargo.toml",
+            .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../src/dep-1.0.0'}\n",
+        });
+        try dir.writeFile(t.io, .{
+            .sub_path = "src/dep-1.0.0/Cargo.toml",
+            .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n",
+        });
         // From an image of its own.
-        try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/src/lib.rs", .data = "pub fn one()->i32 {1} pub fn two()->i32 {one()}" });
-        const stood = try a.create(std.meta.Child(@FieldType(Rig, "stood")));
+        try dir.writeFile(t.io, .{
+            .sub_path = "src/dep-1.0.0/src/lib.rs",
+            .data = "pub fn one()->i32 {1} pub fn two()->i32 {one()}",
+        });
+        const stood = try a.create(meta.Child(@FieldType(Rig, "stood")));
         stood.* = .empty;
-        return .{ .stood = stood, .root = try dir.realPathFileAlloc(t.io, ".", a), .pool = try WorkPool.init(t.allocator, t.io, jobs), .lanes = jobs };
+        return .{
+            .stood = stood,
+            .root = try dir.realPathFileAlloc(t.io, ".", a),
+            .pool = try WorkPool.init(t.allocator, t.io, jobs),
+            .lanes = jobs,
+        };
     }
 
     /// `edited` is null for a check that did not use the image, and `bodies` is how many it asked for.
-    const Said = struct { text: S, faults: bool = true, edited: ?usize = null, refused: ?anyerror = null, bodies: usize = 0, instructions: u64 = 0, whole: S = "", code: S = "", data: S = "", stands: bool = false, made: usize = 0, second: usize = 0, lost: u32 = 0, walked: ?S = null, grown: bool = false, grew: bool = false };
+    const Said = struct {
+        text: S,
+        faults: bool = true,
+        edited: ?usize = null,
+        refused: ?anyerror = null,
+        bodies: usize = 0,
+        instructions: u64 = 0,
+        whole: S = "",
+        code: S = "",
+        data: S = "",
+        stands: bool = false,
+        made: usize = 0,
+        second: usize = 0,
+        lost: u32 = 0,
+        walked: ?S = null,
+        grown: bool = false,
+        grew: bool = false,
+    };
 
     /// What is left for the next check, and what an earlier one left, only when `keeping`.
     fn check(rig: Rig, a: A, keeping: bool) !Said {
@@ -391,29 +554,45 @@ const Rig = struct {
     /// With `building`, also the code of `start` in the program, by the instances of the last build when `keeping`.
     fn run(rig: Rig, a: A, keeping: bool, building: bool) !Said {
         const meter = @import("../fast/meter.zig").Meter.start(.process);
-        var held = std.heap.ArenaAllocator.init(t.allocator);
+        var held = heap.ArenaAllocator.init(t.allocator);
         defer held.deinit();
         const mem = held.allocator();
-        const dir = try std.fs.path.join(mem, &.{ rig.root, "core" });
-        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ rig.root, "home" }), dir, .own, "");
+        const dir = try fs.path.join(mem, &.{ rig.root, "core" });
+        const place: Place = try .of(mem, t.io, try fs.path.join(mem, &.{ rig.root, "home" }), dir, .own, "");
         var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, rig.lanes);
         defer l.close();
-        var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
-        const app = try std.fs.path.join(mem, &.{ rig.root, rig.app });
-        var options: project.Options = .{ .dir = app, .goal = .targets, .backing = t.allocator, .pool = rig.pool, .kept = .{ .library = &l, .published = cache.src_dir } };
+        var cache: graph.Cache = .{
+            .until = null,
+            .a = mem,
+            .io = t.io,
+            .src_dir = try fs.path.join(mem, &.{ rig.root, "src" }),
+            .index_dir = rig.root,
+        };
+        const app = try fs.path.join(mem, &.{ rig.root, rig.app });
+        var options: project.Options = .{
+            .dir = app,
+            .goal = .targets,
+            .backing = t.allocator,
+            .pool = rig.pool,
+            .kept = .{ .library = &l, .published = cache.src_dir },
+        };
         const ready: project.Ready = try .of(mem, &cache, null, options);
         var witness: files.Witness = .{ .a = mem, .io = t.io };
         var record: Settled = .of(t.io, rig.root, @splat(0), @splat(0), &ready, app, null, "");
-        const compared: ?Settled.Compared = if (keeping) switch (try record.holds(mem, rig.root, ready.reader(t.io), .{ .pool = rig.pool })) {
-            .no, .yes => null,
-            .edited => |x| x,
-        } else null;
+        const compared: ?Settled.Compared = if (keeping)
+            switch (try record.holds(mem, rig.root, ready.reader(t.io), .{ .pool = rig.pool })) {
+                .no, .yes => null,
+                .edited => |x| x,
+            }
+        else
+            null;
         // Its own record, as in a build.
         const lines: ?@import("settled.zig").Programs = if (building) .{} else null;
         var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
         defer program.close();
         if (keeping) options.program = &program;
-        var p = ready.open(mem, &l, t.io, options, &witness) catch |err| return .{ .text = @errorName(err), .refused = program.refused };
+        var p = ready.open(mem, &l, t.io, options, &witness) catch |err|
+            return .{ .text = @errorName(err), .refused = program.refused };
         defer p.release();
         const db = program.db orelse blk: {
             const db = try mem.create(session.Database);
@@ -422,15 +601,41 @@ const Rig = struct {
         };
         // Each can wait for an answer of another.
         try t.expectEqual(rig.lanes, db.memo.waiting.items.len);
-        const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null;
-        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, if (building) .graph else .flow, null, null);
-        var out: std.Io.Writer.Allocating = .init(a);
+        const at: ?verdicts.At = if (keeping)
+            .{ .home = rig.root, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} }
+        else
+            null;
+        const report = try verdicts.judge(
+            mem,
+            t.allocator,
+            t.io,
+            db,
+            try p.crates(mem),
+            &p.plan,
+            p.keys,
+            at,
+            if (keeping) &program.own else null,
+            .{ .pool = rig.pool },
+            if (building) .graph else .flow,
+            null,
+            null,
+        );
+        var out: Io.Writer.Allocating = .init(a);
         try @import("report.zig").write(mem, &out.writer, rig.root, "app", report);
         const bodies = db.memo.bodies.load(.monotonic);
         program.checked();
-        var said: Said = .{ .text = out.written(), .faults = report.status() != 0, .edited = if (program.own.edit) |e| e.edited.len else null, .refused = program.refused, .bodies = bodies, .instructions = meter.spent() };
+        var said: Said = .{
+            .text = out.written(),
+            .faults = report.status() != 0,
+            .edited = if (program.own.edit) |e| e.edited.len else null,
+            .refused = program.refused,
+            .bodies = bodies,
+            .instructions = meter.spent(),
+        };
         said.whole = try a.dupe(u8, program.whole);
-        if (building and report.status() == 0) try rig.make(a, mem, db, p.plan.built[p.plan.built.len - 1].?, if (keeping) &program else null, &said);
+        if (building and report.status() == 0) {
+            try rig.make(a, mem, db, p.plan.built[p.plan.built.len - 1].?, if (keeping) &program else null, &said);
+        }
         if (keeping) {
             if (report.status() == 0) {
                 var front = p.front;
@@ -444,9 +649,9 @@ const Rig = struct {
 
     /// All that a program has beside the bodies of its functions.
     fn dataOf(a: A, product: *const mono.Product) !S {
-        var out: std.Io.Writer.Allocating = .init(a);
+        var out: Io.Writer.Allocating = .init(a);
         const w = &out.writer;
-        inline for (comptime std.meta.fieldNames(@TypeOf(product.module))) |name| {
+        inline for (comptime meta.fieldNames(@TypeOf(product.module))) |name| {
             if (comptime for ([_]S{ "functions", "extern_sym_map", "traces" }) |x| {
                 if (std.mem.eql(u8, x, name)) break true;
             } else false) continue;
@@ -466,32 +671,59 @@ const Rig = struct {
         const known = try k.known();
         try t.expectEqual(whole.count(), known.buckets.count());
         var it = whole.iterator();
-        while (it.next()) |e| try t.expectEqual(e.value_ptr.*, known.buckets.get(e.key_ptr.*) orelse return error.TestUnexpectedResult);
-        try t.expectEqualSlices(@import("../rust/said.zig").Said, try @import("../rust/said.zig").each(a, f, team), known.said);
+        while (it.next()) |e| {
+            try t.expectEqual(e.value_ptr.*, known.buckets.get(e.key_ptr.*) orelse return error.TestUnexpectedResult);
+        }
+        try t.expectEqualSlices(
+            @import("../rust/said.zig").Said,
+            try @import("../rust/said.zig").each(a, f, team),
+            known.said,
+        );
     }
 
     fn make(rig: Rig, a: A, mem: A, db: *session.Database, root: *const names.Crate, by: ?*Program, said: *Said) !void {
-        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }} };
-        var shelf: ?@import("instances.zig").Shelf = if (by) |x| .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps } else null;
-        const place = if (shelf) |*s| (try s.open(mem, t.allocator, db, root, &product, @splat(0), .{ .pool = rig.pool })).? else null;
-        const kept_ = if (place) |x| x.kept else try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{ .pool = rig.pool });
+        var product: mono.Product = .{ .roots = &.{.{
+            .name = "start",
+            .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } },
+        }} };
+        var shelf: ?@import("instances.zig").Shelf = if (by) |x|
+            .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps }
+        else
+            null;
+        const place = if (shelf) |*s|
+            (try s.open(mem, t.allocator, db, root, &product, @splat(0), .{ .pool = rig.pool })).?
+        else
+            null;
+        const kept_ = if (place) |x|
+            x.kept
+        else
+            try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), @splat(&.{}), .{
+                .pool = rig.pool,
+            });
         defer if (place == null) kept_.close();
         said.stands = kept_.proof != null;
         try expectKnown(mem, kept_, .{ .pool = rig.pool });
         product.kept = try kept_.keeper();
-        errdefer std.debug.print("fault {?s}\n", .{product.fault});
+        errdefer debug.print("fault {?s}\n", .{product.fault});
         try mono.fromDatabase(mem, db, root, rig.pool, &product, null);
         product.kept = null;
-        if (product.linked) |*l| if (l.notes == .none and kept_.followed == null) {
-            std.debug.print("notes: {s}\n", .{l.notes.none});
-            return error.TestUnexpectedResult;
-        };
+        if (product.linked) |*l| {
+            if (l.notes == .none and kept_.followed == null) {
+                debug.print("notes: {s}\n", .{l.notes.none});
+                return error.TestUnexpectedResult;
+            }
+        }
         said.data = try dataOf(a, &product);
-        said.code = try a.dupe(u8, (try @import("../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items);
+        said.code = try a.dupe(
+            u8,
+            (try @import("../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items,
+        );
         if (place) |x| {
             // An instance finds what it read by name, so nothing that is gone has one.
             const called = &x.kept.reuse.facts;
-            for (called.names, db.definitions[called.below..]) |name, d| try t.expect(d != @TypeOf(d).none or name == 0);
+            for (called.names, db.definitions[called.below..]) |name, d| {
+                try t.expect(d != @TypeOf(d).none or name == 0);
+            }
             said.lost = x.kept.lost;
             said.walked = if (x.kept.followed == null) x.kept.walked else null;
             said.grown = x.kept.next != null;
@@ -499,7 +731,7 @@ const Rig = struct {
                 .made => said.made += 1,
                 .held => |at| said.second += at.file,
             };
-            try std.meta.Child(@TypeOf(shelf)).close(x, mem, &product);
+            try meta.Child(@TypeOf(shelf)).close(x, mem, &product);
             try rig.native(a, mem, &product);
         }
     }
@@ -509,23 +741,47 @@ const Rig = struct {
         const build = @import("../codegen/native.zig");
         const m = &product.module;
         if (product.standing) |x| {
-            const own: ssa.Numbers = .{ .functions = &.{}, .symbols = &.{}, .threads = &.{}, .rodata = .{}, .globals = .{} };
-            const both: ssa.numbers.Both = try .init(mem, x.numbers orelse &own, m.functions.items.len, m.extern_syms.items.len, m.threads.offsets.len);
-            const back: @import("../rust/mono/renumber.zig").Map = .{ .numbers = both.lasting, .pieces = &.{}, .places = &.{}, .askers = &.{}, .ends = @splat(0), .first = @splat(0) };
-            for (x.rows, 0..) |row, i| if (row != std.math.maxInt(u32)) {
-                var body = try m.functions.items[if (x.numbers) |n| n.functions[i] else i].clone(mem);
-                if (x.numbers != null) try back.body(&body);
-                // These come later, from the definition of the function.
-                body.attrs = .{};
-                body.system_heap = .unknown;
-                const digest = ssa.digest.of(&body);
-                const slot = try rig.stood.getOrPutValue(a, .{ x.file, row }, digest);
-                try t.expectEqual(slot.value_ptr.*, digest);
+            const own: ssa.Numbers = .{
+                .functions = &.{},
+                .symbols = &.{},
+                .threads = &.{},
+                .rodata = .{},
+                .globals = .{},
             };
+            const both: ssa.numbers.Both = try .init(
+                mem,
+                x.numbers orelse &own,
+                m.functions.items.len,
+                m.extern_syms.items.len,
+                m.threads.offsets.len,
+            );
+            const back: @import("../rust/mono/renumber.zig").Map = .{
+                .numbers = both.lasting,
+                .pieces = &.{},
+                .places = &.{},
+                .askers = &.{},
+                .ends = @splat(0),
+                .first = @splat(0),
+            };
+            for (x.rows, 0..) |row, i| {
+                if (row != std.math.maxInt(u32)) {
+                    var body = try m.functions.items[if (x.numbers) |n| n.functions[i] else i].clone(mem);
+                    if (x.numbers != null) try back.body(&body);
+                    // These come later, from the definition of the function.
+                    body.attrs = .{};
+                    body.system_heap = .unknown;
+                    const digest = ssa.digest.of(&body);
+                    const slot = try rig.stood.getOrPutValue(a, .{ x.file, row }, digest);
+                    try t.expectEqual(slot.value_ptr.*, digest);
+                }
+            }
         }
         var hits: usize = 0;
         const target = @import("../codegen/executable.zig").Target.host orelse return;
-        const own = try build.build(mem, t.io, rig.root, target, m, &hits, .{ .name = "app", .origin = if (product.standing) |x| .{ .file = x.file, .rows = x.rows, .numbers = x.numbers } else null });
+        const own = try build.build(mem, t.io, rig.root, target, m, &hits, .{
+            .name = "app",
+            .origin = if (product.standing) |x| .{ .file = x.file, .rows = x.rows, .numbers = x.numbers } else null,
+        });
         const fresh = try build.emit(mem, target, m, .build);
         try t.expectEqualSlices(u8, try fresh.link(mem, 0, "app"), try own.link(mem, 0, "app"));
     }
@@ -533,8 +789,10 @@ const Rig = struct {
 
 test "rust.reuse a check of edited bodies in the image of a program says the same as one from nothing" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = "mod part; pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} }\npub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn some()->impl Of {";
-    const tail = "}\npub fn uses()->i32 {some().of()} pub fn takes(x:&'static i32)->&'static i32 {x}\npub fn last()->i32 {";
+    const head =
+        "mod part; pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} }\npub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn some()->impl Of {";
+    const tail =
+        "}\npub fn uses()->i32 {some().of()} pub fn takes(x:&'static i32)->&'static i32 {x}\npub fn last()->i32 {";
     const part = "pub fn inner()->i32 {crate::uses()}";
     const same = head ++ "One(1)" ++ tail ++ "3}";
     const main = "use app::Of; fn main() { let _x=app::some().of(); }";
@@ -549,24 +807,56 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .edited = 1 },
         // Closures and constants more than the image has, and fewer.
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| x))}", .edited = 1 },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { 1 })) ; let a=[1; 2]; with(|z| 1)}", .edited = 1 },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { true })) ; let a=[1; 2]; with(|z| z.no)}", .edited = 1 },
+        .{
+            .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { 1 })) ; let a=[1; 2]; with(|z| 1)}",
+            .edited = 1,
+        },
+        .{
+            .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { true })) ; let a=[1; 2]; with(|z| z.no)}",
+            .edited = 1,
+        },
         .{ .lib = head ++ "One(1)" ++ tail ++ "3}", .edited = 0 },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .part = "pub fn inner()->i32 { let f=|x:i32| x; f(crate::with(f))}", .edited = 2 },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| y))}", .part = "pub fn inner()->i32 { 7}", .edited = 2 },
+        .{
+            .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}",
+            .part = "pub fn inner()->i32 { let f=|x:i32| x; f(crate::with(f))}",
+            .edited = 2,
+        },
+        .{
+            .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| y))}",
+            .part = "pub fn inner()->i32 { 7}",
+            .edited = 2,
+        },
         // Faults, with where they are.
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y|\n  true))}", .edited = 1 },
-        // A refusal that names a closure which comes before those of the image: it cannot say the number of a definition.
+        // A refusal that names a closure which comes before those of the image: it cannot say the number of a
+        // definition.
         .{ .lib = head ++ "let _n: i32 = |z: i32| z; One(1)" ++ tail ++ "with(|x| 2)}", .edited = 2 },
         // A name that is not there.
         .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .edited = 1 },
         // And a wrong type in a crate that uses this one, which nobody looks at then.
-        .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .main = "use app::Of; fn main() { let _x: bool=app::some().of(); }", .edited = 2 },
-        .{ .lib = head ++ "One(1)" ++ tail ++ "let z=3; let _y=takes(&z); with(|x| with(|y| 1))}", .main = "use app::Of; fn main() { let _x: bool=app::some().of(); }", .edited = 2 },
+        .{
+            .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}",
+            .main = "use app::Of; fn main() { let _x: bool=app::some().of(); }",
+            .edited = 2,
+        },
+        .{
+            .lib = head ++ "One(1)" ++ tail ++ "let z=3; let _y=takes(&z); with(|x| with(|y| 1))}",
+            .main = "use app::Of; fn main() { let _x: bool=app::some().of(); }",
+            .edited = 2,
+        },
         // The type behind `impl Of` is what others read of this body.
-        .{ .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "One(1)" ++ tail ++ "3}", .edited = null },
-        .{ .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "Two" ++ tail ++ "3}", .edited = 1 },
-        .{ .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "3" ++ tail ++ "3}", .edited = 1 },
+        .{
+            .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "One(1)" ++ tail ++ "3}",
+            .edited = null,
+        },
+        .{
+            .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "Two" ++ tail ++ "3}",
+            .edited = 1,
+        },
+        .{
+            .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "3" ++ tail ++ "3}",
+            .edited = 1,
+        },
         // More than bodies.
         .{ .lib = same ++ " pub fn new()->i32 {uses()}", .edited = null },
         .{ .lib = same ++ " pub fn new()->i32 {part::inner()}", .edited = 1 },
@@ -597,10 +887,19 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
     ;
     const part = "use super::*; pub fn inner()->i32 {with(|x| x)}";
     const lib = head ++ "x.of()" ++ tail ++ "part::inner()}";
-    const main = "fn main() {} fn start(x:i32)->i32 { app::both(app::total(app::Wide(app::One(x))), app::both(app::moved(), app::last())) }";
-    // `made` are the instances that neither file has. One that is made goes to the second file, more write the first again.
-    // `second` are those that the second file gave. An impl more is something that all have read who looked for one.
-    const rows = [_]struct { lib: S = lib, part: S = part, main: S = main, edited: ?usize, made: usize, second: usize = 0 }{
+    const main =
+        "fn main() {} fn start(x:i32)->i32 { app::both(app::total(app::Wide(app::One(x))), app::both(app::moved(), app::last())) }";
+    // `made` are the instances that neither file has. One that is made goes to the second file, more write the first
+    // again. `second` are those that the second file gave. An impl more is something that all have read who looked for
+    // one.
+    const rows = [_]struct {
+        lib: S = lib,
+        part: S = part,
+        main: S = main,
+        edited: ?usize,
+        made: usize,
+        second: usize = 0,
+    }{
         .{ .edited = null, .made = 12 },
         .{ .lib = head ++ "x.or()" ++ tail ++ "part::inner()}", .edited = 1, .made = 2 },
         // The image has the first text.
@@ -613,48 +912,128 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
         .{ .edited = 0, .made = 3 },
         // A static, a constant and a table.
         .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .edited = 1, .made = 1 },
-        .{ .lib = head ++ "both(FAR, { let d:&dyn Of=&One(4); d.of() })" ++ tail ++ "part::inner()}", .edited = 1, .made = 1 },
+        .{
+            .lib = head ++ "both(FAR, { let d:&dyn Of=&One(4); d.of() })" ++ tail ++ "part::inner()}",
+            .edited = 1,
+            .made = 1,
+        },
         // Closures: another body, one before the old one, and none.
         .{ .part = "use super::*; pub fn inner()->i32 {with(|_x| 8)}", .edited = 1, .made = 3 },
         .{ .part = "use super::*; pub fn inner()->i32 {both(with(|_x| 9), with(|x| x))}", .edited = 1, .made = 6 },
         .{ .part = "use super::*; pub fn inner()->i32 {9}", .edited = 1, .made = 1 },
         .{ .edited = 0, .made = 3 },
         // New functions, one of them generic, and gone again.
-        .{ .part = part ++ " pub fn fresh<T:Of>(x:T)->i32 {both(1, x.of())}", .lib = head ++ "part::fresh(x)" ++ tail ++ "part::inner()}", .edited = 2, .made = 2 },
-        .{ .part = part ++ " pub fn fresh<T:Of>(x:T)->i32 {both(2, x.of())}", .lib = head ++ "part::fresh(x)" ++ tail ++ "part::inner()}", .edited = 2, .made = 1 },
+        .{
+            .part = part ++ " pub fn fresh<T:Of>(x:T)->i32 {both(1, x.of())}",
+            .lib = head ++ "part::fresh(x)" ++ tail ++ "part::inner()}",
+            .edited = 2,
+            .made = 2,
+        },
+        .{
+            .part = part ++ " pub fn fresh<T:Of>(x:T)->i32 {both(2, x.of())}",
+            .lib = head ++ "part::fresh(x)" ++ tail ++ "part::inner()}",
+            .edited = 2,
+            .made = 1,
+        },
         .{ .edited = 0, .made = 1 },
         // An item in a body.
-        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {6} } spare(In)}", .edited = 1, .made = 3, .second = 1 },
-        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {7} } spare(In)}", .edited = 1, .made = 1 },
+        .{
+            .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {6} } spare(In)}",
+            .edited = 1,
+            .made = 3,
+            .second = 1,
+        },
+        .{
+            .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {7} } spare(In)}",
+            .edited = 1,
+            .made = 1,
+        },
         // One in the image, and one in its place that is called the same.
-        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {8} } spare(In)} pub struct New;", .edited = null, .made = 3 },
-        .{ .lib = head ++ "x.of()" ++ tail ++ "struct In; impl Of for In { fn of(&self)->i32 {9} } spare(In)} pub struct New;", .edited = 1, .made = 1 },
+        .{
+            .lib = head ++
+                "x.of()" ++
+                tail ++
+                "struct In; impl Of for In { fn of(&self)->i32 {8} } spare(In)} pub struct New;",
+            .edited = null,
+            .made = 3,
+        },
+        .{
+            .lib = head ++
+                "x.of()" ++
+                tail ++
+                "struct In; impl Of for In { fn of(&self)->i32 {9} } spare(In)} pub struct New;",
+            .edited = 1,
+            .made = 1,
+        },
         .{ .lib = head ++ "x.of()" ++ tail ++ "part::inner()} pub struct New;", .edited = 1, .made = 5 },
         // More than bodies: a type and its impl, a method of the impl, and neither.
-        .{ .lib = head ++ "x.of()" ++ tail ++ "spare(More)} pub struct More; impl Of for More { fn of(&self)->i32 {1} }", .edited = null, .made = 3 },
-        .{ .lib = head ++ "x.of()" ++ tail ++ "More.or()} pub struct More; impl Of for More { fn of(&self)->i32 {1} fn or(&self)->i32 {2} }", .edited = null, .made = 2 },
+        .{
+            .lib = head ++
+                "x.of()" ++
+                tail ++
+                "spare(More)} pub struct More; impl Of for More { fn of(&self)->i32 {1} }",
+            .edited = null,
+            .made = 3,
+        },
+        .{
+            .lib = head ++
+                "x.of()" ++
+                tail ++
+                "More.or()} pub struct More; impl Of for More { fn of(&self)->i32 {1} fn or(&self)->i32 {2} }",
+            .edited = null,
+            .made = 2,
+        },
         .{ .edited = null, .made = 5 },
         .{ .main = "fn main() {} fn start(x:i32)->i32 { app::total(app::One(x)) }", .edited = null, .made = 2 },
         .{ .edited = 1, .made = 11 },
         // The second file gets one instance after the other, and the first one all of them.
         .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .edited = 2, .made = 1 },
-        .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .part = "use super::*; pub fn inner()->i32 {9}", .edited = 3, .made = 1, .second = 1 },
-        .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .part = "use super::*; pub fn inner()->i32 {both(with(|_x| 9), with(|x| x))}", .edited = 3, .made = 6, .second = 1 },
-        .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .part = "use super::*; pub fn inner()->i32 {9}", .edited = 3, .made = 1 },
+        .{
+            .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}",
+            .part = "use super::*; pub fn inner()->i32 {9}",
+            .edited = 3,
+            .made = 1,
+            .second = 1,
+        },
+        .{
+            .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}",
+            .part = "use super::*; pub fn inner()->i32 {both(with(|_x| 9), with(|x| x))}",
+            .edited = 3,
+            .made = 6,
+            .second = 1,
+        },
+        .{
+            .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}",
+            .part = "use super::*; pub fn inner()->i32 {9}",
+            .edited = 3,
+            .made = 1,
+        },
     };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
     defer rig.pool.deinit();
     for (rows, 0..) |row, n| {
-        for ([_][2]S{ .{ "app/src/lib.rs", row.lib }, .{ "app/src/part.rs", row.part }, .{ "app/src/main.rs", row.main } }) |f|
+        for ([_][2]S{
+            .{ "app/src/lib.rs", row.lib },
+            .{ "app/src/part.rs", row.part },
+            .{ "app/src/main.rs", row.main },
+        }) |f|
             try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         const whole = try rig.run(a, false, true);
         const kept_ = try rig.run(a, true, true);
-        errdefer std.debug.print("step {d}: {?t}, {?d} edited, {d} made, {d} lost, {s}\n{s}\n", .{ n, kept_.refused, kept_.edited, kept_.made, kept_.lost, kept_.whole, kept_.text });
+        errdefer debug.print("step {d}: {?t}, {?d} edited, {d} made, {d} lost, {s}\n{s}\n", .{
+            n,
+            kept_.refused,
+            kept_.edited,
+            kept_.made,
+            kept_.lost,
+            kept_.whole,
+            kept_.text,
+        });
         try t.expect(!whole.faults and kept_.refused == null);
         try t.expectEqualStrings(whole.text, kept_.text);
         try t.expectEqualSlices(u8, whole.code, kept_.code);
@@ -671,7 +1050,7 @@ test "rust.reuse an image stays when a build finds out more about the library, a
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
@@ -679,9 +1058,18 @@ test "rust.reuse an image stays when a build finds out more about the library, a
     var second = rig;
     second.app = "other";
     try tmp.dir.createDirPath(t.io, "other/src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "other/Cargo.toml", .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "other/src/main.rs", .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "other/Cargo.toml",
+        .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "other/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }",
+    });
     const taken = "another program gave names to the library since its image was written";
     const Row = struct { lib: S, edited: ?usize, whole: S = "", grew: bool, by: enum { first, second } = .first };
     for ([_]Row{
@@ -693,15 +1081,34 @@ test "rust.reuse an image stays when a build finds out more about the library, a
         .{ .lib = "pub fn f(x:i32)->i32 {let the_last=x; the_last}", .edited = 1, .grew = false },
         // The image of these has names that the library lacks when the other program gives it more.
         .{ .lib = "pub struct More; pub fn f(x:i32)->i32 {let the_last=x; the_last}", .edited = null, .grew = false },
-        .{ .lib = "pub fn f(strange:i32)->i32 {let names=|here:i32| here; core::same(names(strange))}", .edited = null, .grew = true, .by = .second },
-        .{ .lib = "pub struct More; pub fn f(x:i32)->i32 {let one_more=x; one_more}", .edited = null, .whole = taken, .grew = false },
+        .{
+            .lib = "pub fn f(strange:i32)->i32 {let names=|here:i32| here; core::same(names(strange))}",
+            .edited = null,
+            .grew = true,
+            .by = .second,
+        },
+        .{
+            .lib = "pub struct More; pub fn f(x:i32)->i32 {let one_more=x; one_more}",
+            .edited = null,
+            .whole = taken,
+            .grew = false,
+        },
         .{ .lib = "pub struct More; pub fn f(x:i32)->i32 {let the_last=x; the_last}", .edited = 1, .grew = false },
     }, 0..) |row, n| {
         const by = if (row.by == .first) rig else second;
-        try tmp.dir.writeFile(t.io, .{ .sub_path = if (row.by == .first) "app/src/lib.rs" else "other/src/lib.rs", .data = row.lib });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = if (row.by == .first) "app/src/lib.rs" else "other/src/lib.rs",
+            .data = row.lib,
+        });
         const whole = try by.run(a, false, true);
         const said = try by.run(a, true, true);
-        errdefer std.debug.print("step {d}: {?d} edited, {s}, {any}\n{s}\n", .{ n, said.edited, said.whole, said.grew, said.text });
+        errdefer debug.print("step {d}: {?d} edited, {s}, {any}\n{s}\n", .{
+            n,
+            said.edited,
+            said.whole,
+            said.grew,
+            said.text,
+        });
         try t.expect(!said.faults and said.refused == null);
         try t.expectEqualStrings(whole.text, said.text);
         try t.expectEqualStrings(whole.code, said.code);
@@ -730,19 +1137,36 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         \\many!(m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m30 m31 m32 m33 m34 m35 m36 m37 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m58 m59 m60 m61 m62 m63 m64 m65 m66 m67 m68 m69 m70 m71);
         \\
     ;
-    const Lib = struct { a: S = "x", b: S = "both(0, here())", c: S = "both(0, with(|_y| 5))", d: S = "pair!()", rest: S = "" };
+    const Lib = struct {
+        a: S = "x",
+        b: S = "both(0, here())",
+        c: S = "both(0, with(|_y| 5))",
+        d: S = "pair!()",
+        rest: S = "",
+    };
     const line = "pub const W:i32=caller_location().line as i32; pub static V:i32=W; pub static P:&i32=&V;";
     const unput = "#[cfg_attr(any(), allow(unused))] let _z = 1; ";
     const late = "#[track_caller] pub fn late()->i32 {here()}";
     const mac = @import("builtin").os.tag == .macos;
-    const bounds = "#[link_section=\"" ++ (if (mac) "__DATA," else "") ++ "mine\"] #[used] pub static M:i32=3; extern \"C\" { #[link_name=\"" ++ (if (mac) "\\x01section$start$__DATA$" else "__start_") ++ "mine\"] static START:i32; }";
+    const bounds = "#[link_section=\"" ++
+        (if (mac) "__DATA," else "") ++
+        "mine\"] #[used] pub static M:i32=3; extern \"C\" { #[link_name=\"" ++
+        (if (mac) "\\x01section$start$__DATA$" else "__start_") ++
+        "mine\"] static START:i32; }";
     const other = "more than the bodies of functions changed";
     const gone = "a function of the last program names something that is gone";
     const older = "the instances are of another program";
     const closed = "the program has a table or a shim of a closure that is another one now";
-    // Why the build did not follow the last program, or null. `grown`: an edited function asks for something else than it
-    // did. What differs from the usual text is in the row.
-    const rows = [_]struct { lib: Lib = .{}, part: S = "both(1, super::here())", other: [2]S = .{ "", "" }, walked: ?S = null, grown: bool = false, made: ?usize = null }{
+    // Why the build did not follow the last program, or null. `grown`: an edited function asks for something else than
+    // it did. What differs from the usual text is in the row.
+    const rows = [_]struct {
+        lib: Lib = .{},
+        part: S = "both(1, super::here())",
+        other: [2]S = .{ "", "" },
+        walked: ?S = null,
+        grown: bool = false,
+        made: ?usize = null,
+    }{
         .{ .walked = "nobody kept the last program" },
         .{ .lib = .{ .a = "both(x, 1)" }, .grown = true },
         .{ .lib = .{ .a = "both(x, 2)" } },
@@ -756,7 +1180,8 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         // Back to what the first file has.
         .{ .lib = .{ .a = "both(3, x)" } },
         .{ .lib = .{ .a = "both(x, 1)" } },
-        // A function that was not there moves the numbers of all behind it. Those that nobody edits are in the first file.
+        // A function that was not there moves the numbers of all behind it. Those that nobody edits are in the first
+        // file.
         .{ .lib = .{ .a = "both(0, spare(x))" }, .grown = true },
         // What the first file has of it asks for what it did then.
         .{ .grown = true },
@@ -776,12 +1201,54 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .lib = .{ .a = "both(1, N)" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)" } },
         // More of them at once, and in the other order. What nobody asks for any more goes, and can come back.
-        .{ .lib = .{ .a = "both(text(\"one\"), text(\"two\"))", .b = "both(TICK, dynamic(&Two(1)))", .c = "both(STEP, with(|_y| 5))" }, .walked = "a thread-local is new" },
-        .{ .lib = .{ .a = "both(text(\"two\"), text(\"one\"))", .b = "both(dynamic(&One(1)), TICK)", .c = "both(STEP, with(|_y| 5))" }, .grown = true },
-        .{ .lib = .{ .a = "both(text(\"two\"), 1)", .b = "both(TOCK, dynamic(&Two(1)))", .c = "both(STEP, with(|_y| 5))" }, .walked = "a thread-local is new" },
-        .{ .lib = .{ .a = "both(text(\"three\"), spare(STEP))", .b = "both(TOCK, dynamic(&One(1)))", .c = "both(0, with(|_y| 5))" }, .grown = true },
-        .{ .lib = .{ .a = "let f: fn(i32)->i32 = spare; both(f(1), kept(x))", .b = "both(HELD.0.0, TOCK)", .c = "both(0, with(|_y| 5))" }, .grown = true },
-        .{ .lib = .{ .a = "let f: fn(i32)->i32 = m1; both(f(1), kept(x))", .b = "both(HELD.0.0, 2)", .c = "both(0, with(|_y| 5))" }, .grown = true },
+        .{
+            .lib = .{
+                .a = "both(text(\"one\"), text(\"two\"))",
+                .b = "both(TICK, dynamic(&Two(1)))",
+                .c = "both(STEP, with(|_y| 5))",
+            },
+            .walked = "a thread-local is new",
+        },
+        .{
+            .lib = .{
+                .a = "both(text(\"two\"), text(\"one\"))",
+                .b = "both(dynamic(&One(1)), TICK)",
+                .c = "both(STEP, with(|_y| 5))",
+            },
+            .grown = true,
+        },
+        .{
+            .lib = .{
+                .a = "both(text(\"two\"), 1)",
+                .b = "both(TOCK, dynamic(&Two(1)))",
+                .c = "both(STEP, with(|_y| 5))",
+            },
+            .walked = "a thread-local is new",
+        },
+        .{
+            .lib = .{
+                .a = "both(text(\"three\"), spare(STEP))",
+                .b = "both(TOCK, dynamic(&One(1)))",
+                .c = "both(0, with(|_y| 5))",
+            },
+            .grown = true,
+        },
+        .{
+            .lib = .{
+                .a = "let f: fn(i32)->i32 = spare; both(f(1), kept(x))",
+                .b = "both(HELD.0.0, TOCK)",
+                .c = "both(0, with(|_y| 5))",
+            },
+            .grown = true,
+        },
+        .{
+            .lib = .{
+                .a = "let f: fn(i32)->i32 = m1; both(f(1), kept(x))",
+                .b = "both(HELD.0.0, 2)",
+                .c = "both(0, with(|_y| 5))",
+            },
+            .grown = true,
+        },
         .{ .lib = .{ .a = "both(2, N)", .b = "both(HELD.0.0, 1)" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)" }, .grown = true },
         // Around a closure, and in it.
@@ -791,16 +1258,29 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))" } },
         // A new closure is behind all others until a body that nobody can put in has the build read everything.
         .{ .lib = .{ .a = "both(2, N)", .d = unput ++ "both(1, with(|_y| 1))" }, .walked = other },
-        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))", .d = "both(1, with(|_y| 1))" }, .walked = other },
-        .{ .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))", .d = unput ++ "both(1, with(|_y| 1))" } },
+        .{
+            .lib = .{ .a = "both(2, N)", .c = "both(with(|_y| 7), with(|_y| 5))", .d = "both(1, with(|_y| 1))" },
+            .walked = other,
+        },
+        .{ .lib = .{
+            .a = "both(2, N)",
+            .c = "both(with(|_y| 7), with(|_y| 5))",
+            .d = unput ++ "both(1, with(|_y| 1))",
+        } },
         .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
         // A table of a closure has the size of what it captures.
         .{ .lib = .{ .a = "both(2, N)", .c = "let k = 5; object(&|_y| k)" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; object(&|_y| k)" } },
         .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; object(&move |_y| k)" }, .walked = closed },
         // Also one that captures another closure.
-        .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = move |_y: i32| k; object(&move |y| g(y))" }, .walked = other },
-        .{ .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = |_y: i32| k; object(&move |y| g(y))" }, .walked = closed },
+        .{
+            .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = move |_y: i32| k; object(&move |y| g(y))" },
+            .walked = other,
+        },
+        .{
+            .lib = .{ .a = "both(2, N)", .c = "let k = 6; let g = |_y: i32| k; object(&move |y| g(y))" },
+            .walked = closed,
+        },
         .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
         // A pointer to a closure.
         .{ .lib = .{ .a = "both(2, N)", .c = "let f: fn(i32)->i32 = |y| y; f(3)" }, .walked = gone },
@@ -809,8 +1289,14 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         // A constant that the body has a pointer to, and one that it works out.
         .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = &5; both(with(|_y| 5), *r)" }, .grown = true },
         .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = &6; both(with(|_y| 5), *r)" }, .grown = true },
-        .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &7 }; both(with(|_y| 5), *r)" }, .walked = other },
-        .{ .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &8 }; both(with(|_y| 5), *r)" }, .grown = true },
+        .{
+            .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &7 }; both(with(|_y| 5), *r)" },
+            .walked = other,
+        },
+        .{
+            .lib = .{ .a = "both(2, N)", .c = "let r: &'static i32 = const { &8 }; both(with(|_y| 5), *r)" },
+            .grown = true,
+        },
         .{ .lib = .{ .a = "both(2, N)" }, .walked = other },
         // Two calls report the place of one macro, then each its own, and the other way round.
         .{ .lib = .{ .a = "both(2, N)", .d = "both(here(), here())" }, .grown = true },
@@ -820,7 +1306,12 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .part = "both(2, super::here())", .lib = .{ .a = "both(2, N)" } },
         .{ .part = "\nboth(3, super::here())", .lib = .{ .a = "both(3, N)" } },
         // A generic function, and one of an impl. A crate with features can have impls that constants use.
-        .{ .other = .{ "{f(1)}", "{both(1, f(1))}" }, .part = "both(3, super::here())", .lib = .{ .a = "both(3, N)" }, .grown = true },
+        .{
+            .other = .{ "{f(1)}", "{both(1, f(1))}" },
+            .part = "both(3, super::here())",
+            .lib = .{ .a = "both(3, N)" },
+            .grown = true,
+        },
         .{ .other = .{ "{f(1)}", "{both(2, f(1))}" }, .part = "both(3, super::here())", .lib = .{ .a = "both(3, N)" } },
         .{ .other = .{ "{f(1)}", "{f(1)}" }, .lib = .{ .a = "both(3, N)" }, .grown = true },
         .{ .other = .{ "both(self.0, 2)", "both(self.0, 3)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
@@ -828,9 +1319,13 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .other = .{ "STEP:i32=3", "STEP:i32=4" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
         .{ .other = .{ "N:i32=7", "N:i32=8" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
         .{ .other = .{ "spare(x:i32)", "spare(x:i32, _y:i32)" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
-        .{ .other = .{ "impl Of for One {", "impl Of for i32 { fn of(&self)->i32 {1} } impl Of for One {" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
-        // Nobody keeps a function with a value that follows from a line, or the program with it, and an edit above that line can
-        // change a static.
+        .{
+            .other = .{ "impl Of for One {", "impl Of for i32 { fn of(&self)->i32 {1} } impl Of for One {" },
+            .lib = .{ .a = "both(3, N)" },
+            .walked = other,
+        },
+        // Nobody keeps a function with a value that follows from a line, or the program with it, and an edit above that
+        // line can change a static.
         .{ .lib = .{ .a = "both(3, N)", .b = "both(3, W)", .rest = line }, .walked = other },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, W)", .rest = line } },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, V)", .rest = line } },
@@ -842,47 +1337,79 @@ test "rust.reuse a build follows the last program where only bodies were edited"
         .{ .lib = .{ .a = "both(4, N)", .rest = line ++ " #[used] pub static U:i32=W;" }, .walked = older },
         // The same definitions in another order.
         .{ .lib = .{ .a = "both(3, N)" }, .walked = older },
-        .{ .other = .{ "pub static STEP:i32=3; pub static FAR:[i32;2]=[4,5];", "pub static FAR:[i32;2]=[4,5]; pub static STEP:i32=3;" }, .lib = .{ .a = "both(3, N)" }, .walked = other },
+        .{
+            .other = .{
+                "pub static STEP:i32=3; pub static FAR:[i32;2]=[4,5];",
+                "pub static FAR:[i32;2]=[4,5]; pub static STEP:i32=3;",
+            },
+            .lib = .{ .a = "both(3, N)" },
+            .walked = other,
+        },
         // A pointer to a function that wants to know its caller gives the place where the function is declared.
         .{ .lib = .{ .a = "both(3, N)", .b = "let f: fn()->i32 = late; f()", .rest = late }, .walked = other },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "let f: fn()->i32 = late; f()", .rest = late } },
         // A function that asks for the ends of a section is in no file.
         .{ .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 2) })", .rest = bounds }, .walked = other },
-        .{ .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds }, .walked = "the program makes an edited function for itself" },
+        .{
+            .lib = .{ .a = "both(4, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds },
+            .walked = "the program makes an edited function for itself",
+        },
         .{ .lib = .{ .a = "both(5, N)", .b = "both(1, unsafe { both(START, 3) })", .rest = bounds } },
         // So many that the build writes the first file again, and then on from there.
         .{ .lib = .{ .a = "both(3, N)" }, .walked = other },
-        .{ .other = .{ "{both(x, x)}", "{both(x, 1)}" }, .lib = .{ .a = "both(3, N)" }, .walked = "too many functions changed" },
+        .{
+            .other = .{ "{both(x, x)}", "{both(x, 1)}" },
+            .lib = .{ .a = "both(3, N)" },
+            .walked = "too many functions changed",
+        },
         .{ .other = .{ "{both(x, x)}", "{both(x, 1)}" }, .lib = .{ .a = "both(4, N)" } },
         // More than a body.
         .{ .lib = .{ .rest = "pub fn unused()->i32 {1}" }, .walked = other },
     };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
     defer rig.pool.deinit();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::a(x), app::both(app::b(), app::both(app::c(), app::both(app::d(), app::both(app::all(), app::part()))))) }" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::a(x), app::both(app::b(), app::both(app::c(), app::both(app::d(), app::both(app::all(), app::part()))))) }",
+    });
     var last: Rig.Said = .{ .text = "" };
     for (rows, 0..) |row, n| {
         const x = row.lib;
-        const own = if (row.other[0].len == 0) items else try std.mem.replaceOwned(u8, a, items, row.other[0], row.other[1]);
-        const lib = try std.fmt.allocPrint(a, "{s}pub fn a(x:i32)->i32 {{{s}}}\npub fn b()->i32 {{{s}}} pub fn c()->i32 {{{s}}}\npub fn d()->i32 {{{s}}} pub fn part()->i32 {{both(part::inner(), both(any(One(1)), any(Two(1))))}} {s}", .{ own, x.a, x.b, x.c, x.d, x.rest });
+        const own = if (row.other[0].len == 0)
+            items
+        else
+            try std.mem.replaceOwned(u8, a, items, row.other[0], row.other[1]);
+        const lib = try fmt.allocPrint(
+            a,
+            "{s}pub fn a(x:i32)->i32 {{{s}}}\npub fn b()->i32 {{{s}}} pub fn c()->i32 {{{s}}}\npub fn d()->i32 {{{s}}} pub fn part()->i32 {{both(part::inner(), both(any(One(1)), any(Two(1))))}} {s}",
+            .{ own, x.a, x.b, x.c, x.d, x.rest },
+        );
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/part.rs", .data = try std.fmt.allocPrint(a, "use super::*; pub fn inner()->i32 {{{s}}}", .{row.part}) });
-        errdefer std.debug.print("step {d}\n", .{n});
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/part.rs",
+            .data = try fmt.allocPrint(a, "use super::*; pub fn inner()->i32 {{{s}}}", .{row.part}),
+        });
+        errdefer debug.print("step {d}\n", .{n});
         const whole = try rig.run(a, false, true);
         const again = try rig.run(a, true, true);
-        errdefer std.debug.print("{?d} edited, {d} made, {d} lost, {s}\n{s}{s}\n", .{ again.edited, again.made, again.lost, again.walked orelse "followed", whole.text, again.text });
+        errdefer debug.print("{?d} edited, {d} made, {d} lost, {s}\n{s}{s}\n", .{
+            again.edited,                   again.made, again.lost,
+            again.walked orelse "followed", whole.text, again.text,
+        });
         try t.expect(!whole.faults and !again.faults);
         try t.expectEqualSlices(u8, whole.code, again.code);
         try t.expectEqualStrings(whole.data, again.data);
         try t.expectEqualStrings(row.walked orelse "followed", again.walked orelse "followed");
         try t.expectEqual(row.grown, again.grown);
         if (row.made) |made| try t.expectEqual(made, again.made);
-        if (again.stands) try t.expect(std.mem.eql(u8, last.code, again.code) and std.mem.eql(u8, last.data, again.data));
+        if (again.stands) {
+            try t.expect(std.mem.eql(u8, last.code, again.code) and std.mem.eql(u8, last.data, again.data));
+        }
         last = again;
     }
 }
@@ -904,15 +1431,50 @@ test "rust.reuse a build follows the last program whatever the order of the edit
         \\
     ;
     // No definition is new in any of them, and all thread-locals are there from the start.
-    const values = [_]S{ "1", "2", "x", "STEP", "{ let [l, _] = FAR; l }", "*NEAR", "N", "TICK", "*TOCK", "HELD.0", "HELD.1.0", "deep(x)", "deeper(2)", "here()", "\nhere()", "pair!()", "m3(x)", "m70(4)", "call(m5)", "call(deep)", "call(deeper)", "any(One(x))", "any(Two(1))", "dynamic(&One(2))", "dynamic(&Two(x))", "text(\"one\")", "text(\"two\")", "text(\"deep\")", "{ let r: &'static i32 = &5; *r }", "{ let r: &'static i32 = &6; *r }", "{ let r: &'static (i32, i32) = &(4, 5); r.1 }" };
+    const values = [_]S{
+        "1",
+        "2",
+        "x",
+        "STEP",
+        "{ let [l, _] = FAR; l }",
+        "*NEAR",
+        "N",
+        "TICK",
+        "*TOCK",
+        "HELD.0",
+        "HELD.1.0",
+        "deep(x)",
+        "deeper(2)",
+        "here()",
+        "\nhere()",
+        "pair!()",
+        "m3(x)",
+        "m70(4)",
+        "call(m5)",
+        "call(deep)",
+        "call(deeper)",
+        "any(One(x))",
+        "any(Two(1))",
+        "dynamic(&One(2))",
+        "dynamic(&Two(x))",
+        "text(\"one\")",
+        "text(\"two\")",
+        "text(\"deep\")",
+        "{ let r: &'static i32 = &5; *r }",
+        "{ let r: &'static i32 = &6; *r }",
+        "{ let r: &'static (i32, i32) = &(4, 5); r.1 }",
+    };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
     defer rig.pool.deinit();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::f0(x), app::both(app::f1(x), app::both(app::f2(x), app::both(app::ticks(), app::both(app::all(), app::f3(x)))))) }" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::both(app::f0(x), app::both(app::f1(x), app::both(app::f2(x), app::both(app::ticks(), app::both(app::all(), app::f3(x)))))) }",
+    });
     var random = std.Random.DefaultPrng.init(17);
     const r = random.random();
     var picked: [4][3]S = @splat(.{ "1", "x", "1" });
@@ -921,24 +1483,31 @@ test "rust.reuse a build follows the last program whatever the order of the edit
     for (0..60) |n| {
         // Some builds have several edits, and some undo one.
         const before = picked;
-        for (0..r.uintLessThan(usize, 4)) |_| picked[r.uintLessThan(usize, 4)][r.uintLessThan(usize, 3)] = values[r.uintLessThan(usize, values.len)];
-        var lib: std.Io.Writer.Allocating = .init(a);
+        for (0..r.uintLessThan(usize, 4)) |_| {
+            picked[r.uintLessThan(usize, 4)][r.uintLessThan(usize, 3)] = values[r.uintLessThan(usize, values.len)];
+        }
+        var lib: Io.Writer.Allocating = .init(a);
         try lib.writer.writeAll(items);
-        for (picked, 0..) |x, i| try lib.writer.print("pub fn f{d}(x:i32)->i32 {{both({s}, both({s}, {s}))}}\n", .{ i, x[0], x[1], x[2] });
+        for (picked, 0..) |x, i| {
+            try lib.writer.print("pub fn f{d}(x:i32)->i32 {{both({s}, both({s}, {s}))}}\n", .{ i, x[0], x[1], x[2] });
+        }
         if (r.boolean() and n != 0) picked[0] = before[0];
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.written() });
-        errdefer std.debug.print("step {d}\n{s}\n", .{ n, lib.written()[items.len..] });
+        errdefer debug.print("step {d}\n{s}\n", .{ n, lib.written()[items.len..] });
         const whole = try rig.run(a, false, true);
         const again = try rig.run(a, true, true);
-        errdefer std.debug.print("{s}\n{s}{s}\n", .{ again.walked orelse "followed", whole.text, again.text });
+        errdefer debug.print("{s}\n{s}{s}\n", .{ again.walked orelse "followed", whole.text, again.text });
         try t.expect(!whole.faults and !again.faults);
         try t.expectEqualSlices(u8, whole.code, again.code);
         try t.expectEqualStrings(whole.data, again.data);
-        // The files have what the last program has. What an earlier one had can come back in a vtable, which has no key for it.
-        if (again.walked) |why| if (n != 0) {
-            try t.expectEqualStrings("a function that nobody asked for is in no file", why);
-            forgotten += 1;
-        };
+        // The files have what the last program has. What an earlier one had can come back in a vtable, which has no key
+        // for it.
+        if (again.walked) |why| {
+            if (n != 0) {
+                try t.expectEqualStrings("a function that nobody asked for is in no file", why);
+                forgotten += 1;
+            }
+        }
         // Each function that a build made is in the files of the next one.
         try t.expectEqual(0, again.lost);
         grown += @intFromBool(again.grown);
@@ -951,7 +1520,7 @@ test "rust.reuse a check says the same when the names of the dependencies cannot
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
@@ -964,13 +1533,19 @@ test "rust.reuse a check says the same when the names of the dependencies cannot
     defer home.close(t.io);
     var file: ?S = null;
     var walker = try home.walk(a);
-    while (try walker.next(t.io)) |entry| if (std.mem.endsWith(u8, entry.path, ".below")) {
-        file = try a.dupe(u8, entry.path);
-    };
+    while (try walker.next(t.io)) |entry| {
+        if (std.mem.endsWith(u8, entry.path, ".below")) {
+            file = try a.dupe(u8, entry.path);
+        }
+    }
     // No file can go where a directory is.
     try home.deleteFile(t.io, file orelse return error.NoNames);
     try home.createDirPath(t.io, file.?);
-    for ([_]S{ "pub fn f()->i32 {dep::two()}", "pub fn f()->i32 {true}", "pub fn f()->i32 {dep::one()} pub fn g() {}" }) |text| {
+    for ([_]S{
+        "pub fn f()->i32 {dep::two()}",
+        "pub fn f()->i32 {true}",
+        "pub fn f()->i32 {dep::one()} pub fn g() {}",
+    }) |text| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });
         const whole = try rig.check(a, false);
         const kept_ = try rig.check(a, true);
@@ -981,7 +1556,8 @@ test "rust.reuse a check says the same when the names of the dependencies cannot
 
 test "rust.reuse a check of new functions in the image of a program says the same as one from nothing" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = "mod part; pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub struct One(pub i32);\nmacro_rules! late { ()=>{2} }\npub mod inside { pub fn deep()->i32 {4} }\npub fn first(x:i32)->i32 {";
+    const head =
+        "mod part; pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub struct One(pub i32);\nmacro_rules! late { ()=>{2} }\npub mod inside { pub fn deep()->i32 {4} }\npub fn first(x:i32)->i32 {";
     const tail = "}\npub fn last()->i32 {3}";
     const lib = head ++ "x" ++ tail;
     const part = "use super::*; pub fn inner()->i32 {last()}";
@@ -990,15 +1566,35 @@ test "rust.reuse a check of new functions in the image of a program says the sam
         .{ .lib = lib, .part = part, .edited = 1 },
         // At the end, at the start and between, with what a function can have.
         .{ .lib = lib ++ " pub fn more(y:i32)->i32 {y}", .part = part, .edited = 2 },
-        .{ .lib = lib ++ "\n/// Said.\npub(crate) const fn more<'q,T:Of,const N:i32>(_y:&'q T)->i32 {N}", .part = part, .edited = 2 },
+        .{
+            .lib = lib ++ "\n/// Said.\npub(crate) const fn more<'q,T:Of,const N:i32>(_y:&'q T)->i32 {N}",
+            .part = part,
+            .edited = 2,
+        },
         .{ .lib = "fn more(y:impl Of)->impl Of {let k=|z:i32| z; k(y.of())}" ++ lib, .part = part, .edited = 2 },
-        .{ .lib = head ++ "more(x)}\nfn more(y:i32)->i32 {late!()}\nfn fewer()->i32 {more(1)" ++ tail, .part = part, .edited = 3 },
+        .{
+            .lib = head ++ "more(x)}\nfn more(y:i32)->i32 {late!()}\nfn fewer()->i32 {more(1)" ++ tail,
+            .part = part,
+            .edited = 3,
+        },
         // Seen through `use super::*`, by a new function of another file.
-        .{ .lib = lib ++ "\nfn more()->i32 {part::again()}", .part = part ++ " pub fn again()->i32 {more()}", .edited = 3 },
+        .{
+            .lib = lib ++ "\nfn more()->i32 {part::again()}",
+            .part = part ++ " pub fn again()->i32 {more()}",
+            .edited = 3,
+        },
         .{ .lib = lib, .part = "use super::*; fn more()->i32 {last()} pub fn inner()->i32 {more()}", .edited = 3 },
-        .{ .lib = "mod part; pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub struct One(pub i32);\nmacro_rules! late { ()=>{2} }\npub mod inside { pub fn deep()->i32 {4} fn more()->i32 {late!()} }\npub fn first(x:i32)->i32 {inside::more()" ++ tail, .part = part, .edited = 2 },
+        .{
+            .lib = "mod part; pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub struct One(pub i32);\nmacro_rules! late { ()=>{2} }\npub mod inside { pub fn deep()->i32 {4} fn more()->i32 {late!()} }\npub fn first(x:i32)->i32 {inside::more()" ++ tail,
+            .part = part,
+            .edited = 2,
+        },
         // Faults: a type, a name, a trait that is not there, one that nobody can see, and a macro that comes later.
-        .{ .lib = head ++ "true}\nfn more()->i32 {false" ++ tail, .part = "use super::*; pub fn inner()->i32 {One(1)}", .edited = 3 },
+        .{
+            .lib = head ++ "true}\nfn more()->i32 {false" ++ tail,
+            .part = "use super::*; pub fn inner()->i32 {One(1)}",
+            .edited = 3,
+        },
         .{ .lib = head ++ "more()}\nfn more()->Nowhere {nothing()" ++ tail, .part = part, .edited = 2 },
         .{ .lib = head ++ "more(One(1))}\nfn more<T:Of>(y:T)->i32 {y.of()" ++ tail, .part = part, .edited = 2 },
         .{ .lib = head ++ "part::more()" ++ tail, .part = part ++ " fn more()->i32 {1}", .edited = 2 },
@@ -1013,38 +1609,89 @@ test "rust.reuse a check of new functions in the image of a program says the sam
         // A crate above takes all names.
         .{ .lib = lib, .part = part, .main = "use app::*; fn main() {}", .edited = null },
         .{ .lib = lib ++ " fn more()->i32 {1}", .part = part, .main = "use app::*; fn main() {}", .edited = 1 },
-        .{ .lib = lib ++ " pub fn more()->i32 {1}", .part = part, .main = "use app::*; fn main() {let _y=more();}", .edited = null },
+        .{
+            .lib = lib ++ " pub fn more()->i32 {1}",
+            .part = part,
+            .main = "use app::*; fn main() {let _y=more();}",
+            .edited = null,
+        },
     };
     try compareSteps(4, &steps);
     // In an impl, with what is around it, called through a pointer and before an impl of a trait.
     const own = "mod part; pub struct One<T>(pub T); impl<T> One<T> { pub const N:i32=1; pub fn get(&self)->i32 {1}";
-    const rest = " } pub trait Of { fn of(&self)->i32; fn or(&self)->i32 {1} } impl<T> Of for One<T> { fn of(&self)->i32 {1} } macro_rules! late { ()=>{2} } pub struct Two; impl Two { fn two(self)->i32 {";
+    const rest =
+        " } pub trait Of { fn of(&self)->i32; fn or(&self)->i32 {1} } impl<T> Of for One<T> { fn of(&self)->i32 {1} } macro_rules! late { ()=>{2} } pub struct Two; impl Two { fn two(self)->i32 {";
     try compareSteps(4, &.{
-        .{ .lib = own ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
-        .{ .lib = own ++ rest ++ "One(1).get()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 1 },
-        .{ .lib = own ++ " fn more(self)->T {self.0}" ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 2 },
-        .{ .lib = own ++ " pub fn more<'q>(&'q self)->&'q T where T:Of {let k=|| &self.0; k()}" ++ rest ++ "Self::later()+*One(1).more()} fn later()->i32 {late!()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {One(One(3)).more().get()}", .edited = 4 },
-        .{ .lib = own ++ " fn more(&self)->Self {Self(self.0)}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.more().get()}", .edited = 2 },
-        .{ .lib = own ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 1 },
-        .{ .lib = own ++ " fn more(&self)->i32 {2} fn more(&self)->i32 {2}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 2 },
+        .{
+            .lib = own ++ rest ++ "1} }",
+            .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}",
+            .edited = null,
+        },
+        .{
+            .lib = own ++ rest ++ "One(1).get()} }",
+            .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}",
+            .edited = 1,
+        },
+        .{
+            .lib = own ++ " fn more(self)->T {self.0}" ++ rest ++ "One(1).more()} }",
+            .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}",
+            .edited = 2,
+        },
+        .{
+            .lib = own ++
+                " pub fn more<'q>(&'q self)->&'q T where T:Of {let k=|| &self.0; k()}" ++
+                rest ++
+                "Self::later()+*One(1).more()} fn later()->i32 {late!()} }",
+            .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {One(One(3)).more().get()}",
+            .edited = 4,
+        },
+        .{
+            .lib = own ++ " fn more(&self)->Self {Self(self.0)}" ++ rest ++ "1} }",
+            .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.more().get()}",
+            .edited = 2,
+        },
+        .{
+            .lib = own ++ rest ++ "One(1).more()} }",
+            .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}",
+            .edited = 1,
+        },
+        .{
+            .lib = own ++ " fn more(&self)->i32 {2} fn more(&self)->i32 {2}" ++ rest ++ "1} }",
+            .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}",
+            .edited = 2,
+        },
         // A method of a trait has the name, and the new one hides it.
-        .{ .lib = own ++ " pub fn or(&self)->i32 {2}" ++ rest ++ "One(1).or()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+        .{
+            .lib = own ++ " pub fn or(&self)->i32 {2}" ++ rest ++ "One(1).or()} }",
+            .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}",
+            .edited = null,
+        },
     });
     // Before and after items that are not there for this system, and before and after a macro and a call.
-    const off = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } none!{} ";
+    const off =
+        "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } none!{} ";
     try compareSteps(4, &.{
         .{ .lib = lib, .part = "", .edited = null },
         .{ .lib = lib, .part = off ++ "#[cfg(no)] mod tests {}", .edited = null },
-        .{ .lib = lib, .part = "fn more()->i32 {late!()} " ++ off ++ "#[cfg(no)] mod tests {}\nfn again()->i32 {more()+own!()}", .edited = 2 },
+        .{
+            .lib = lib,
+            .part = "fn more()->i32 {late!()} " ++ off ++ "#[cfg(no)] mod tests {}\nfn again()->i32 {more()+own!()}",
+            .edited = 2,
+        },
         .{ .lib = lib, .part = off ++ "fn more()->i32 {own!()} #[cfg(no)] mod tests {}", .edited = 1 },
         .{ .lib = lib, .part = "fn more()->i32 {own!()} " ++ off ++ "#[cfg(no)] mod tests {}", .edited = 1 },
-        .{ .lib = lib, .part = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} fn more()->i32 {own!()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } fn again()->i32 {own!()} none!{} #[cfg(no)] mod tests {}", .edited = 2 },
+        .{
+            .lib = lib,
+            .part = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} fn more()->i32 {own!()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } fn again()->i32 {own!()} none!{} #[cfg(no)] mod tests {}",
+            .edited = 2,
+        },
     });
 }
 
 test "rust.reuse a constant that reads its own line is evaluated again when that line moves" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = "#![feature(lang_items,intrinsics)] mod part; #[lang=\"panic_location\"] pub struct Location<'a> {filename:&'a str,pub line:u32,col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;\n";
+    const head =
+        "#![feature(lang_items,intrinsics)] mod part; #[lang=\"panic_location\"] pub struct Location<'a> {filename:&'a str,pub line:u32,col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;\n";
     // Line 2 of the first, and what needs it to be that.
     const line = "pub const LINE:usize=caller_location().line as usize;";
     const own = head ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}";
@@ -1052,21 +1699,39 @@ test "rust.reuse a constant that reads its own line is evaluated again when that
     try compareSteps(4, &.{
         .{ .lib = own, .part = "", .edited = null, .faults = false },
         .{ .lib = own, .part = "", .edited = null, .faults = false },
-        .{ .lib = head ++ "// said\n" ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}", .part = "", .edited = null, .faults = true },
+        .{
+            .lib = head ++ "// said\n" ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}",
+            .part = "",
+            .edited = null,
+            .faults = true,
+        },
         .{ .lib = own, .part = "", .edited = null, .faults = false },
         .{ .lib = "// said\n" ++ own, .part = "", .edited = null, .faults = true },
         // Only the crate above is wrong then.
         .{ .lib = head ++ line, .part = "", .main = other, .edited = null, .faults = false },
         .{ .lib = head ++ "\n" ++ line, .part = "", .main = other, .edited = null, .faults = true },
         .{ .lib = head ++ line ++ " // said", .part = "", .main = other, .edited = null, .faults = false },
-        .{ .lib = head ++ line ++ " // said\n\n", .part = "pub fn g()->i32 {1}", .main = other, .edited = null, .faults = false },
-        .{ .lib = head ++ "\n" ++ line ++ " // said\n\n", .part = "pub fn g()->i32 {2}", .main = other, .edited = null, .faults = true },
+        .{
+            .lib = head ++ line ++ " // said\n\n",
+            .part = "pub fn g()->i32 {1}",
+            .main = other,
+            .edited = null,
+            .faults = false,
+        },
+        .{
+            .lib = head ++ "\n" ++ line ++ " // said\n\n",
+            .part = "pub fn g()->i32 {2}",
+            .main = other,
+            .edited = null,
+            .faults = true,
+        },
     });
 }
 
 test "rust.reuse a body is edited too when a line that it names moves" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} #[rustc_builtin_macro(column)] macro_rules! across {()=>{}} macro_rules! here {()=>{at!()}} mod part;\n";
+    const head =
+        "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} #[rustc_builtin_macro(column)] macro_rules! across {()=>{}} macro_rules! here {()=>{at!()}} mod part;\n";
     const own = "pub fn before()->i32 {1}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {2}";
     const part = "pub fn wide()->[i32;29] {[1;across!() as usize]} pub fn next()->i32 {3}";
     const same = head ++ own;
@@ -1074,16 +1739,39 @@ test "rust.reuse a body is edited too when a line that it names moves" {
         .{ .lib = same, .part = "pub fn wide()->i32 {3}", .edited = null, .faults = false },
         .{ .lib = same, .part = part, .edited = null, .faults = false },
         // Nothing moves.
-        .{ .lib = head ++ "pub fn before()->i32 {5}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {\n6}", .part = part, .edited = 2, .faults = false },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {5}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {\n6}",
+            .part = part,
+            .edited = 2,
+            .faults = false,
+        },
         .{ .lib = same ++ "\n// said", .part = part, .edited = 0, .faults = false },
         // An edit moves it, and so does what is no token.
-        .{ .lib = head ++ "pub fn before()->i32 {\n5}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {2}", .part = part, .edited = 2, .faults = true },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {\n5}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 2,
+            .faults = true,
+        },
         .{ .lib = head ++ "// said\n" ++ own, .part = part, .edited = 1, .faults = true },
-        .{ .lib = head ++ "pub fn second()->[i32;3] {[1;here!() as usize]}", .part = part, .edited = null, .faults = true },
+        .{
+            .lib = head ++ "pub fn second()->[i32;3] {[1;here!() as usize]}",
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
         .{ .lib = head ++ "fn new()->i32 {4}\n" ++ own, .part = part, .edited = 2, .faults = true },
         .{ .lib = same, .part = "  " ++ part, .edited = 1, .faults = true },
         // Two moves that say the same in the end.
-        .{ .lib = head ++ "pub fn before()->i32 {1} pub fn second()->[i32;3] {\n[1;here!() as usize]}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {1} pub fn second()->[i32;3] {\n[1;here!() as usize]}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 1,
+            .faults = false,
+        },
         // What the record says of an unedited file holds for the next check.
         .{ .lib = head ++ "\n" ++ own, .part = part, .edited = 1, .faults = true },
         // Not in a body.
@@ -1094,53 +1782,167 @@ test "rust.reuse a body is edited too when a line that it names moves" {
 
 test "rust.reuse a body with items of its own is edited in the image of a program" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} macro_rules! say {($n:expr)=>{{use crate::part::Of as _; static HERE:[i32;3]=[$n;at!() as usize]; const N:i32=$n; fn own<T:crate::part::Of>(t:&T)->i32 {t.of()} own(&N); (|v:i32| v)(N.of())}}} mod part; pub struct One;\n";
-    const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub mod deep { pub trait More { fn more(&self)->i32; } impl More for i32 { fn more(&self)->i32 {2} } pub fn seven()->i32 {7} }";
+    const head =
+        "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} macro_rules! say {($n:expr)=>{{use crate::part::Of as _; static HERE:[i32;3]=[$n;at!() as usize]; const N:i32=$n; fn own<T:crate::part::Of>(t:&T)->i32 {t.of()} own(&N); (|v:i32| v)(N.of())}}} mod part; pub struct One;\n";
+    const part =
+        "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub mod deep { pub trait More { fn more(&self)->i32; } impl More for i32 { fn more(&self)->i32 {2} } pub fn seven()->i32 {7} }";
     const own = "pub fn before()->i32 {1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}";
     const same = head ++ own;
     try compareSteps(16, &.{
         .{ .lib = head, .part = part, .edited = null, .faults = false },
         .{ .lib = same, .part = part, .edited = 3, .faults = false },
         // Others in place of them, more, and none.
-        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2); let f=|x:i32| {static A:i32=3; x}; f(say!(1))}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {3}\npub fn after()->i32 {const N:i32=2; N}", .part = part, .edited = 3, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {use part::deep::*; 5.more()}\npub fn said()->i32 {use part::deep::seven; fn own()->i32 {use seven as eight; eight()} own()}\npub fn after()->i32 {macro_rules! two {()=>{2}} two!()}", .part = part, .edited = 3, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {{const N:i32=1; N}; {const N:i32=2; {const N:i32=3; N}; N}}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = false },
+        .{
+            .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 3,
+            .faults = false,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2); let f=|x:i32| {static A:i32=3; x}; f(say!(1))}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 3,
+            .faults = false,
+        },
+        .{
+            .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {3}\npub fn after()->i32 {const N:i32=2; N}",
+            .part = part,
+            .edited = 3,
+            .faults = false,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {use part::deep::*; 5.more()}\npub fn said()->i32 {use part::deep::seven; fn own()->i32 {use seven as eight; eight()} own()}\npub fn after()->i32 {macro_rules! two {()=>{2}} two!()}",
+            .part = part,
+            .edited = 3,
+            .faults = false,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {{const N:i32=1; N}; {const N:i32=2; {const N:i32=3; N}; N}}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 3,
+            .faults = false,
+        },
         // A line moves: the function says what it did, and its static does not.
         .{ .lib = head ++ "\n" ++ own, .part = part, .edited = 3, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {\n4}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
+        .{
+            .lib = head ++ "pub fn before()->i32 {\n4}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 3,
+            .faults = true,
+        },
         // Faults in an item, about its type, in what it imports, and of a name that is there twice.
-        .{ .lib = head ++ "pub fn before()->i32 {static X:i32=true; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {static X:bool=true; X}\npub fn said()->i32 {say!(true)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {use part::nothing; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {5.more()}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {use part::deep::More; 1}", .part = part, .edited = 3, .faults = true },
-        .{ .lib = head ++ "pub fn before()->i32 {const N:i32=1; const N:i32=1; N}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 3, .faults = true },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {static X:i32=true; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 3,
+            .faults = true,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {static X:bool=true; X}\npub fn said()->i32 {say!(true)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 3,
+            .faults = true,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {use part::nothing; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 3,
+            .faults = true,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {5.more()}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {use part::deep::More; 1}",
+            .part = part,
+            .edited = 3,
+            .faults = true,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {const N:i32=1; const N:i32=1; N}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 3,
+            .faults = true,
+        },
         // A new function has them too.
         .{ .lib = same ++ "\nfn extra()->i32 {static X:i32=1; before()}", .part = part, .edited = 4, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {const N:i32=5; before(); true}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = null,
+            .faults = false,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 1,
+            .faults = false,
+        },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {const N:i32=5; before(); true}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = 1,
+            .faults = true,
+        },
         // Who defines a symbol counts for all that name one.
-        .{ .lib = head ++ "pub fn before()->i32 {#[unsafe(no_mangle)] extern \"C\" fn given()->i32 {3} 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
+        .{
+            .lib = head ++
+                "pub fn before()->i32 {#[unsafe(no_mangle)] extern \"C\" fn given()->i32 {3} 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}",
+            .part = part,
+            .edited = null,
+            .faults = false,
+        },
         .{ .lib = same, .part = part, .edited = null, .faults = false },
         // An item that is left out only has to parse.
-        .{ .lib = same ++ "\n#[cfg(any())] mod off { use super::*; fn one()->i32 {1} }", .part = part, .edited = null, .faults = false },
-        .{ .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {true} fn two() {} }", .part = part, .edited = 0, .faults = false },
-        .{ .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {1 +; } }", .part = part, .edited = null, .faults = true },
+        .{
+            .lib = same ++ "\n#[cfg(any())] mod off { use super::*; fn one()->i32 {1} }",
+            .part = part,
+            .edited = null,
+            .faults = false,
+        },
+        .{
+            .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {true} fn two() {} }",
+            .part = part,
+            .edited = 0,
+            .faults = false,
+        },
+        .{
+            .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {1 +; } }",
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
     });
 }
 
 test "rust.reuse types, traits and impls in an edited body count everywhere" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const head = "macro_rules! pick {($n:expr)=>{{ mod util { pub(super) enum Out<A> {One(A),Off} pub(super) type Mask=u8; } use util::Mask; let m:Mask=1; let f=|x:i32| if m==1 {util::Out::One(x)} else {util::Out::Off}; match f($n) {util::Out::One(x)=>x, util::Out::Off=>0} }}} mod part; pub struct Out; pub struct Two;\n";
-    const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub trait All { fn all(&self)->i32 {1} } impl<T:Of> All for T {} pub fn needs<T:Of>(_:T)->i32 {1} pub fn far()->i32 {needs(1)}";
-    const tail = "\npub fn asks()->i32 {part::needs(1)}\npub fn last()->i32 {3}\npub fn hides()->impl part::Of {4}\npub fn user()->i32 {part::All::all(&hides())}";
+    const head =
+        "macro_rules! pick {($n:expr)=>{{ mod util { pub(super) enum Out<A> {One(A),Off} pub(super) type Mask=u8; } use util::Mask; let m:Mask=1; let f=|x:i32| if m==1 {util::Out::One(x)} else {util::Out::Off}; match f($n) {util::Out::One(x)=>x, util::Out::Off=>0} }}} mod part; pub struct Out; pub struct Two;\n";
+    const part =
+        "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub trait All { fn all(&self)->i32 {1} } impl<T:Of> All for T {} pub fn needs<T:Of>(_:T)->i32 {1} pub fn far()->i32 {needs(1)}";
+    const tail =
+        "\npub fn asks()->i32 {part::needs(1)}\npub fn last()->i32 {3}\npub fn hides()->impl part::Of {4}\npub fn user()->i32 {part::All::all(&hides())}";
     const body = "pub fn first()->i32 {";
     // What stands in the first and the last function.
     const at = struct {
         fn at(comptime first: S, comptime asks: S, comptime last: S) S {
-            return head ++ body ++ first ++ "}\npub fn asks()->i32 {" ++ asks ++ "}\npub fn last()->i32 {" ++ last ++ "}\npub fn hides()->impl part::Of {4}\npub fn user()->i32 {part::All::all(&hides())}";
+            return head ++
+                body ++
+                first ++
+                "}\npub fn asks()->i32 {" ++
+                asks ++
+                "}\npub fn last()->i32 {" ++
+                last ++
+                "}\npub fn hides()->impl part::Of {4}\npub fn user()->i32 {part::All::all(&hides())}";
         }
     }.at;
     const of_out = "impl part::Of for Out {fn of(&self)->i32 {1}} ";
@@ -1151,40 +1953,147 @@ test "rust.reuse types, traits and impls in an edited body count everywhere" {
         .{ .lib = base, .part = part, .edited = 2, .faults = false },
         // Those of a macro, also with others in it.
         .{ .lib = at(of_out ++ "pick!(2)", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = false },
-        .{ .lib = at(of_out ++ "pick!(pick!(2))", "part::needs(Out)", "pick!(3)"), .part = part, .edited = 3, .faults = false },
+        .{
+            .lib = at(of_out ++ "pick!(pick!(2))", "part::needs(Out)", "pick!(3)"),
+            .part = part,
+            .edited = 3,
+            .faults = false,
+        },
         // The impl is gone: a function that nobody edited is at fault. Then it is back elsewhere.
         .{ .lib = at("pick!(1)", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
         .{ .lib = at("pick!(1)", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 3, .faults = false },
         // One more, of which the later is at fault, whichever is edited.
         .{ .lib = at(of_out ++ "1", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 3, .faults = true },
-        .{ .lib = at(of_out ++ "pick!(1)", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 3, .faults = true },
+        .{
+            .lib = at(of_out ++ "pick!(1)", "part::needs(Out)", of_out ++ "3"),
+            .part = part,
+            .edited = 3,
+            .faults = true,
+        },
         .{ .lib = at(of_out ++ of_out ++ "1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
         .{ .lib = at(of_out ++ of_two ++ "1", "part::needs(Two)", "3"), .part = part, .edited = 2, .faults = false },
         // For a type of the crate below and for all types, which overlaps with one outside.
-        .{ .lib = at(of_out ++ "impl part::Of for i64 {fn of(&self)->i32 {1}} 1", "part::needs(1i64)", "3"), .part = part, .edited = 2, .faults = false },
-        .{ .lib = at(of_out ++ "impl<T> part::Of for T {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
+        .{
+            .lib = at(of_out ++ "impl part::Of for i64 {fn of(&self)->i32 {1}} 1", "part::needs(1i64)", "3"),
+            .part = part,
+            .edited = 2,
+            .faults = false,
+        },
+        .{
+            .lib = at(of_out ++ "impl<T> part::Of for T {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"),
+            .part = part,
+            .edited = 2,
+            .faults = true,
+        },
         // Members without a trait, of an outer type too, and twice.
-        .{ .lib = at(of_out ++ "impl Out {pub fn own(&self)->i32 {1}} 1", "Out.own()", "Out.own()"), .part = part, .edited = 3, .faults = false },
-        .{ .lib = at(of_out ++ "impl Out {pub fn own(&self)->i32 {1}} 1", "Out.own()", "impl Out {fn own(&self)->i32 {1}} 1"), .part = part, .edited = 3, .faults = true },
-        .{ .lib = at(of_out ++ "struct Own<T>(T); impl<T:part::Of> Own<T> {const N:i32=1; fn own(self)->i32 {self.0.of()+Self::N}} use part::Of; Own(1).own()", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = false },
+        .{
+            .lib = at(of_out ++ "impl Out {pub fn own(&self)->i32 {1}} 1", "Out.own()", "Out.own()"),
+            .part = part,
+            .edited = 3,
+            .faults = false,
+        },
+        .{
+            .lib = at(
+                of_out ++ "impl Out {pub fn own(&self)->i32 {1}} 1",
+                "Out.own()",
+                "impl Out {fn own(&self)->i32 {1}} 1",
+            ),
+            .part = part,
+            .edited = 3,
+            .faults = true,
+        },
+        .{
+            .lib = at(
+                of_out ++
+                    "struct Own<T>(T); impl<T:part::Of> Own<T> {const N:i32=1; fn own(self)->i32 {self.0.of()+Self::N}} use part::Of; Own(1).own()",
+                "part::needs(Out)",
+                "3",
+            ),
+            .part = part,
+            .edited = 2,
+            .faults = false,
+        },
         // A trait whose member has the name of another's, and one that an outer type has only here.
-        .{ .lib = at(of_out ++ "trait More {type O; fn of(&self)->Self::O;} impl More for u8 {type O=i32; fn of(&self)->i32 {2}} 1u8.of()", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = false },
-        .{ .lib = at(of_out ++ "trait More {fn more(&self)->i32 {1}} impl More for u8 {} 1u8.more()", "1u8.more()", "3"), .part = part, .edited = 2, .faults = true },
+        .{
+            .lib = at(
+                of_out ++
+                    "trait More {type O; fn of(&self)->Self::O;} impl More for u8 {type O=i32; fn of(&self)->i32 {2}} 1u8.of()",
+                "part::needs(Out)",
+                "3",
+            ),
+            .part = part,
+            .edited = 2,
+            .faults = false,
+        },
+        .{
+            .lib = at(
+                of_out ++ "trait More {fn more(&self)->i32 {1}} impl More for u8 {} 1u8.more()",
+                "1u8.more()",
+                "3",
+            ),
+            .part = part,
+            .edited = 2,
+            .faults = true,
+        },
         // Faults in them, about the attribute, the type, the header and what is missing.
-        .{ .lib = at(of_out ++ "#[repr(u8)] struct Own; 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
-        .{ .lib = at(of_out ++ "struct Own(Missing); 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
-        .{ .lib = at(of_out ++ "struct Own(Own); enum Of {A=1,B=1} 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
-        .{ .lib = at(of_out ++ "struct Own; impl part::Of for Own {} 1", "part::needs(Out)", "3"), .part = part, .edited = 2, .faults = true },
-        .{ .lib = at(of_out ++ "impl part::Of for Missing {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"), .part = part, .edited = null, .faults = true },
+        .{
+            .lib = at(of_out ++ "#[repr(u8)] struct Own; 1", "part::needs(Out)", "3"),
+            .part = part,
+            .edited = 2,
+            .faults = true,
+        },
+        .{
+            .lib = at(of_out ++ "struct Own(Missing); 1", "part::needs(Out)", "3"),
+            .part = part,
+            .edited = 2,
+            .faults = true,
+        },
+        .{
+            .lib = at(of_out ++ "struct Own(Own); enum Of {A=1,B=1} 1", "part::needs(Out)", "3"),
+            .part = part,
+            .edited = 2,
+            .faults = true,
+        },
+        .{
+            .lib = at(of_out ++ "struct Own; impl part::Of for Own {} 1", "part::needs(Out)", "3"),
+            .part = part,
+            .edited = 2,
+            .faults = true,
+        },
+        .{
+            .lib = at(of_out ++ "impl part::Of for Missing {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"),
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
         // The type behind another function, which nobody edited that asks for it.
         .{ .lib = comptime blk: {
             @setEvalBranchQuota(20_000);
-            break :blk std.fmt.comptimePrint("{s}{s}1}}\npub fn asks()->i32 {{1}}\npub fn last()->i32 {{3}}\npub fn hides()->impl part::Of {{struct Own; impl part::Of for Own {{fn of(&self)->i32 {{1}}}} Own}}\npub fn user()->i32 {{part::All::all(&hides())}}", .{ head, body });
+            break :blk fmt.comptimePrint(
+                "{s}{s}1}}\npub fn asks()->i32 {{1}}\npub fn last()->i32 {{3}}\npub fn hides()->impl part::Of {{struct Own; impl part::Of for Own {{fn of(&self)->i32 {{1}}}} Own}}\npub fn user()->i32 {{part::All::all(&hides())}}",
+                .{ head, body },
+            );
         }, .part = part, .edited = 2, .faults = false },
         // A method in one of them is edited by itself, and a new function has types but no impls.
-        .{ .lib = at("struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1", "1", "3"), .part = part, .edited = 2, .faults = false },
-        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}", .part = part, .edited = 2, .faults = false },
-        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1}", .part = part, .edited = null, .faults = false },
+        .{
+            .lib = at("struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1", "1", "3"),
+            .part = part,
+            .edited = 2,
+            .faults = false,
+        },
+        .{
+            .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}",
+            .part = part,
+            .edited = 2,
+            .faults = false,
+        },
+        .{
+            .lib = comptime at("1", "1", "3") ++
+                "\nfn extra()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1}",
+            .part = part,
+            .edited = null,
+            .faults = false,
+        },
     });
 }
 
@@ -1199,17 +2108,74 @@ test "rust.reuse an item that its attributes left out is read again once it coun
         .{ .lib = head ++ "\n\n" ++ off ++ own, .part = part, .edited = null, .faults = true },
         .{ .lib = head ++ off ++ "\n" ++ own, .part = part, .edited = null, .faults = false },
         // The line of a fault after an edited one, and the line that a constant asks for.
-        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {\n\ntrue}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\npub fn after()->i32 {true}\npub fn placed()->[i32;8] {[1;at!() as usize]}", .part = part, .edited = 2, .faults = true },
-        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {\ntrue}\n\n" ++ own, .part = part, .edited = 1, .faults = true },
+        .{
+            .lib = head ++
+                "#[cfg(any())] mod off {\nfn hidden()->i32 {\n\ntrue}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\npub fn after()->i32 {true}\npub fn placed()->[i32;8] {[1;at!() as usize]}",
+            .part = part,
+            .edited = 2,
+            .faults = true,
+        },
+        .{
+            .lib = head ++
+                "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {\ntrue}\n\n" ++
+                own,
+            .part = part,
+            .edited = 1,
+            .faults = true,
+        },
         // The same lines, so that only the attribute differs: another, none, and one on what had none.
-        .{ .lib = head ++ "#[cfg(all())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
-        .{ .lib = head ++ "mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
-        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\nfn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
-        .{ .lib = head ++ off ++ "\n#[cfg(any())] " ++ own ++ "\nfn use_it()->i32 {after()}", .part = part, .edited = null, .faults = true },
+        .{
+            .lib = head ++
+                "#[cfg(all())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++
+                own,
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
+        .{
+            .lib = head ++ "mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own,
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
+        .{
+            .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\nfn gone()->i32 {true}\n\n" ++ own,
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
+        .{
+            .lib = head ++ off ++ "\n#[cfg(any())] " ++ own ++ "\nfn use_it()->i32 {after()}",
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
         // A brace that moves takes an item in or out.
-        .{ .lib = head ++ "#[cfg(any())] mod off {\n}\nfn hidden()->i32 {true}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
-        .{ .lib = head ++ off ++ "\n#[cfg(any())] mod more { pub fn after()->i32 {1}\n}pub fn placed()->[i32;8] {[after();at!() as usize]}", .part = part, .edited = null, .faults = true },
-        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n\n#[cfg(any())] fn gone()->i32 {true}\n" ++ own ++ "}", .part = part, .edited = null, .faults = false },
+        .{
+            .lib = head ++
+                "#[cfg(any())] mod off {\n}\nfn hidden()->i32 {true}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++
+                own,
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
+        .{
+            .lib = head ++
+                off ++
+                "\n#[cfg(any())] mod more { pub fn after()->i32 {1}\n}pub fn placed()->[i32;8] {[after();at!() as usize]}",
+            .part = part,
+            .edited = null,
+            .faults = true,
+        },
+        .{
+            .lib = head ++
+                "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n\n#[cfg(any())] fn gone()->i32 {true}\n" ++
+                own ++
+                "}",
+            .part = part,
+            .edited = null,
+            .faults = false,
+        },
     });
 }
 
@@ -1231,10 +2197,17 @@ test "rust.reuse an edit of a method that hides its type leaves the callers of i
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const callers = comptime out: {
         var out: S = "";
-        for (0..10) |i| out = out ++ std.fmt.comptimePrint(" pub fn call{d}<T:Op>(t:&T)->i32 {{let f=|v:i32| v; let r=t.op(); f(r.of())}}", .{i});
+        for (0..10) |i| {
+            out = out ++
+                fmt.comptimePrint(
+                    " pub fn call{d}<T:Op>(t:&T)->i32 {{let f=|v:i32| v; let r=t.op(); f(r.of())}}",
+                    .{i},
+                );
+        }
         break :out out;
     };
-    const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub trait Op { fn op(&self)->impl Of; }" ++ callers;
+    const part =
+        "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub trait Op { fn op(&self)->impl Of; }" ++ callers;
     const head = "mod part; use part::{Op,Of}; pub struct One;\nimpl Op for One {fn op(&self)->impl Of {";
     try compareSteps(4, &.{
         .{ .lib = head ++ "1}}", .part = part, .edited = null, .faults = false },
@@ -1286,7 +2259,7 @@ test "rust.reuse an edit of a file elsewhere in the workspace checks again the f
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
@@ -1294,9 +2267,15 @@ test "rust.reuse an edit of a file elsewhere in the workspace checks again the f
     try tmp.dir.createDirPath(t.io, "assets");
     for ([_][2]S{
         .{ "Cargo.toml", "[workspace]\nmembers=['app']\nexclude=['src']\n" },
-        .{ "app/Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../src/dep-1.0.0'}\n" },
+        .{
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../src/dep-1.0.0'}\n",
+        },
         .{ "app/src/main.rs", "fn main() {}" },
-        .{ "app/src/lib.rs", "#![feature(rustc_attrs)] #[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} #[rustc_builtin_macro] macro_rules! include {()=>{}} include!(\"../../assets/part.rs\");\npub fn said()->&'static str {text!(\"../../assets/a.txt\")} pub fn other()->i32 {dep::one()} pub fn last()->i32 {3}" },
+        .{
+            "app/src/lib.rs",
+            "#![feature(rustc_attrs)] #[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} #[rustc_builtin_macro] macro_rules! include {()=>{}} include!(\"../../assets/part.rs\");\npub fn said()->&'static str {text!(\"../../assets/a.txt\")} pub fn other()->i32 {dep::one()} pub fn last()->i32 {3}",
+        },
         .{ "assets/a.txt", "one" },
         .{ "assets/part.rs", "pub fn part()->i32 {4}" },
     }) |x| try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = x[1] });
@@ -1311,7 +2290,7 @@ test "rust.reuse an edit of a file elsewhere in the workspace checks again the f
         try tmp.dir.writeFile(t.io, .{ .sub_path = edit[0], .data = edit[1] });
         const whole = try rig.check(a, false);
         const said = try rig.check(a, true);
-        errdefer std.debug.print("{s}: {d} bodies of {d}\n{s}\n", .{ edit[0], said.bodies, all.bodies, said.text });
+        errdefer debug.print("{s}: {d} bodies of {d}\n{s}\n", .{ edit[0], said.bodies, all.bodies, said.text });
         try t.expectEqualStrings(whole.text, said.text);
         try t.expectEqual(edit[2], said.bodies);
     }
@@ -1320,32 +2299,50 @@ test "rust.reuse an edit of a file elsewhere in the workspace checks again the f
 test "rust.reuse permanent: a fault is told while a file that is not plain source changed too" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    const lib = "#![feature(rustc_attrs)] #[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} mod part; pub fn said()->&'static str {text!(\"said.txt\")} pub fn last()->i32 {";
+    const lib =
+        "#![feature(rustc_attrs)] #[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} mod part; pub fn said()->&'static str {text!(\"said.txt\")} pub fn last()->i32 {";
     // One that the check looked for and did not find, one that a macro read, and one that is gone.
-    for ([_]struct { S, ?S }{ .{ "app/src/part/mod.rs", "" }, .{ "app/src/said.txt", "other" }, .{ "app/src/said.txt", null } }) |change| {
+    for ([_]struct { S, ?S }{
+        .{ "app/src/part/mod.rs", "" },
+        .{ "app/src/said.txt", "other" },
+        .{ "app/src/said.txt", null },
+    }) |change| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const rig: Rig = try .init(a, tmp.dir, 2);
         defer rig.pool.deinit();
         try tmp.dir.createDirPath(t.io, "app/src/part");
-        for ([_][2]S{ .{ "app/src/main.rs", "fn main() {}" }, .{ "app/src/part.rs", "" }, .{ "app/src/said.txt", "said" } }) |x|
+        for ([_][2]S{
+            .{ "app/src/main.rs", "fn main() {}" }, .{ "app/src/part.rs", "" },
+            .{ "app/src/said.txt", "said" },
+        }) |x|
             try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = x[1] });
         for ([_]S{ "1}", "2}", "3}" }, 0..) |body, i| {
-            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ lib, body }) });
+            try tmp.dir.writeFile(t.io, .{
+                .sub_path = "app/src/lib.rs",
+                .data = try std.mem.concat(a, u8, &.{ lib, body }),
+            });
             const said = try rig.check(a, true);
-            errdefer std.debug.print("{s}\n", .{said.text});
+            errdefer debug.print("{s}\n", .{said.text});
             try t.expect(!said.faults);
             try t.expectEqual(if (i == 0) null else @as(?usize, 1), said.edited);
         }
-        if (change[1]) |text| try tmp.dir.writeFile(t.io, .{ .sub_path = change[0], .data = text }) else try tmp.dir.deleteFile(t.io, change[0]);
+        if (change[1]) |text| {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = change[0], .data = text });
+        } else {
+            try tmp.dir.deleteFile(t.io, change[0]);
+        }
         for ([_]S{ "true}", "&1}" }) |body| {
-            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ lib, body }) });
+            try tmp.dir.writeFile(t.io, .{
+                .sub_path = "app/src/lib.rs",
+                .data = try std.mem.concat(a, u8, &.{ lib, body }),
+            });
             const whole = try rig.check(a, false);
             const said = try rig.check(a, true);
-            errdefer std.debug.print("{s}: {s}\n", .{ change[0], said.text });
+            errdefer debug.print("{s}: {s}\n", .{ change[0], said.text });
             try t.expect(whole.faults and said.faults);
             try t.expectEqual(null, said.edited);
             try t.expectEqualStrings(whole.text, said.text);
@@ -1358,7 +2355,7 @@ test "rust.reuse permanent: 18 jobs wait for each other's answers in the image o
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 18);
@@ -1366,7 +2363,7 @@ test "rust.reuse permanent: 18 jobs wait for each other's answers in the image o
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
     // Each body needs the types behind all others, which only those bodies tell.
     for (0..12) |i| {
-        var lib: std.ArrayList(u8) = .empty;
+        var lib: ArrayList(u8) = .empty;
         try lib.appendSlice(a, "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {*self} }\n");
         for (0..24) |f| {
             try lib.print(a, "pub fn f{d}()->impl Of {{", .{f});
@@ -1375,7 +2372,7 @@ test "rust.reuse permanent: 18 jobs wait for each other's answers in the image o
         }
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.items });
         const said = try rig.check(a, true);
-        errdefer std.debug.print("check {d}: {?t}\n{s}\n", .{ i, said.refused, said.text });
+        errdefer debug.print("check {d}: {?t}\n{s}\n", .{ i, said.refused, said.text });
         try t.expect(!said.faults);
         try t.expectEqual(if (i == 0) null else @as(?usize, 24), said.edited);
     }
@@ -1386,7 +2383,7 @@ test "rust.reuse an image serves until a quarter of its bodies are edited" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
@@ -1394,11 +2391,11 @@ test "rust.reuse an image serves until a quarter of its bodies are edited" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
     // So many edited functions of 200. An image has those that were edited when it was written.
     for ([_]usize{ 0, 48, 60, 61, 20 }, [_]?usize{ null, 48, null, 1, 40 }) |edited, expected| {
-        var lib: std.ArrayList(u8) = .empty;
+        var lib: ArrayList(u8) = .empty;
         for (0..200) |i| try lib.print(a, "pub fn f{d}()->i32 {{{d}}}\n", .{ i, @intFromBool(i < edited) });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.items });
         const said = try rig.check(a, true);
-        errdefer std.debug.print("{d} edited: {?t}\n{s}\n", .{ edited, said.refused, said.text });
+        errdefer debug.print("{d} edited: {?t}\n{s}\n", .{ edited, said.refused, said.text });
         try t.expect(!said.faults);
         try t.expectEqual(expected, said.edited);
     }
@@ -1414,26 +2411,36 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
     for (sizes, &spent) |size, *least| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        var arena = heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const rig: Rig = try .init(a, tmp.dir, 2);
         defer rig.pool.deinit();
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
-        var lib: std.ArrayList(u8) = .empty;
+        var lib: ArrayList(u8) = .empty;
         for (0..size[1]) |m| {
-            var text: std.ArrayList(u8) = .empty;
+            var text: ArrayList(u8) = .empty;
             for (0..size[0] / size[1]) |f| try text.print(a, "pub fn f{d}(x:&i32)->&i32 {{x}}\n", .{f});
-            try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "app/src/m{d}.rs", .{m}), .data = text.items });
+            try tmp.dir.writeFile(t.io, .{
+                .sub_path = try fmt.allocPrint(a, "app/src/m{d}.rs", .{m}),
+                .data = text.items,
+            });
             try lib.print(a, "pub mod m{d};\n", .{m});
         }
         try lib.appendSlice(a, "pub fn edited()->i32 {");
         // No functions, all of them, and then the least of two edits of each kind.
         for (0..6) |i| {
-            const text = if (i == 0) "" else try std.fmt.allocPrint(a, "{s}{d}}}{s}", .{ lib.items, if (i < 4) i else 1, if (i < 4) "" else ([_]S{ " fn new()->i32 {1}", " fn newer()->i32 {1}" })[i - 4] });
+            const text = if (i == 0)
+                ""
+            else
+                try fmt.allocPrint(a, "{s}{d}}}{s}", .{
+                    lib.items,
+                    if (i < 4) i else 1,
+                    if (i < 4) "" else ([_]S{ " fn new()->i32 {1}", " fn newer()->i32 {1}" })[i - 4],
+                });
             try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });
             const said = try rig.check(a, true);
-            errdefer std.debug.print("{any}, check {d}: {?t}\n{s}\n", .{ size, i, said.refused, said.text });
+            errdefer debug.print("{any}, check {d}: {?t}\n{s}\n", .{ size, i, said.refused, said.text });
             try t.expect(!said.faults);
             try t.expectEqual(if (i < 2) null else @as(?usize, 1), said.edited);
             if (i >= 2) least[i / 2 - 1] = @min(least[i / 2 - 1], said.instructions);
@@ -1441,12 +2448,12 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
         // A virtual Mac counts none.
         if (least[0] == 0) return error.SkipZigTest;
     }
-    errdefer std.debug.print("instructions of an edit: {any}\n", .{spent});
+    errdefer debug.print("instructions of an edit: {any}\n", .{spent});
     try t.expect(spent[1][0] * 10 <= spent[0][0] * 12);
     // A new function needs a longer copy of the tables that have a row for each. This build also writes over the old
     // ones, which makes it eight times the instructions of a release: there it is 51 M against 55 M.
     try t.expect(spent[1][1] -| spent[0][1] <= 18_000 * 2_500);
-    // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes ten to
-    // twenty times the instructions of a release, where it is 40,000, and the most beside other work.
+    // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes
+    // ten to twenty times the instructions of a release, where it is 40,000, and the most beside other work.
     try t.expect(spent[2][0] -| spent[0][0] <= 180 * 1_000_000);
 }

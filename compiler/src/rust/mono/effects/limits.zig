@@ -31,11 +31,20 @@ pub const Limits = struct {
         if (if (linked) |c| c.pure.len != 0 else false) return true;
         const own = if (linked) |c| !c.made else !queue.made.contains(job.key);
         const d = queue.ts.get(job.key).fn_def.def;
-        if (own and linked == null and how.external == null and how.forward == null and try effects.asksPure(queue, i)) return true;
+        if (own and
+            linked == null and
+            how.external == null and
+            how.forward == null and
+            try effects.asksPure(queue, i))
+        {
+            return true;
+        }
         const read = try l.seen.getOrPut(queue.scratch, d);
         if (!read.found_existing) {
             read.value_ptr.* = false;
-            if (!d.isMade() and queue.q.node(d) == .item_fn and queue.q.node(d).item_fn.flags.callback_limit) return true;
+            if (!d.isMade() and queue.q.node(d) == .item_fn and queue.q.node(d).item_fn.flags.callback_limit) {
+                return true;
+            }
         }
         if (!own or read.value_ptr.*) return false;
         read.value_ptr.* = true;

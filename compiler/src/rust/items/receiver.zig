@@ -1,7 +1,6 @@
 //! What a method's `self` can be: the type of the impl or trait, or a type that dereferences to it, step by step.
 //! Without `arbitrary_self_types` every step but the last is a pointer of the language's own list.
 const std = @import("std");
-const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const infer = @import("../types/infer.zig");
@@ -16,21 +15,40 @@ const Steps = enum { listed, any, raw };
 pub fn refused(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, d: Def, root: Def) anyerror!?[]const u8 {
     const s = try q.signature(d);
     const owner = q.parent(d).?;
-    const own = if (q.kind(owner) == .impl) (try q.impl(owner)).self else q.types.items(try q.identity(owner))[0].term();
+    const own = if (q.kind(owner) == .impl)
+        (try q.impl(owner)).self
+    else
+        q.types.items(try q.identity(owner))[0].term();
     const from = q.types.items(q.types.field(s.sig, .sig, .tys))[0].term();
     if (from == own or q.types.tag(from) == .ref and q.types.field(from, .ref, .ty) == own) return null;
-    var w: Walk(@TypeOf(q)) = .{ .q = q, .a = a, .ts = ts, .env = env, .crate = d.owner(), .first = (try q.generics(d)).start };
+    var w: Walk(@TypeOf(q)) = .{
+        .q = q,
+        .a = a,
+        .ts = ts,
+        .env = env,
+        .crate = d.owner(),
+        .first = (try q.generics(d)).start,
+    };
     const to = try w.bare(own);
     const start = try w.bare(from);
-    const steps: Steps = if (try q.enables(root, "arbitrary_self_types_pointers")) .raw else if (try q.enables(root, "arbitrary_self_types")) .any else .listed;
+    const steps: Steps = if (try q.enables(root, "arbitrary_self_types_pointers"))
+        .raw
+    else if (try q.enables(root, "arbitrary_self_types"))
+        .any
+    else
+        .listed;
     const code = try w.reaches(start, to, steps) orelse {
         if (!try w.differs(from, own, to)) return null;
         // Two lifetimes that outlive each other are one.
-        for ([_]Def{ owner, d }) |x| for (try q.predicates(x)) |p| if (ts.tag(p) == .outlives_region) return error.GapReceiverLifetimes;
+        for ([_]Def{ owner, d }) |x| {
+            for (try q.predicates(x)) |p| if (ts.tag(p) == .outlives_region) return error.GapReceiverLifetimes;
+        }
         return "E0308";
     };
     // A feature could make it one.
-    for ([_]Steps{ .any, .raw }) |more| if (@backingInt(more) > @backingInt(steps) and try w.reaches(start, to, more) == null) return "E0658";
+    for ([_]Steps{ .any, .raw }) |more| {
+        if (@backingInt(more) > @backingInt(steps) and try w.reaches(start, to, more) == null) return "E0658";
+    }
     return code;
 }
 
@@ -51,14 +69,25 @@ fn Walk(comptime Q: type) type {
                 if (at == to) return null;
                 const k = w.ts.get(at);
                 if (k == .param and k.param.index >= w.first) return "E0801";
-                if (steps == .listed and !try w.holds(w.q.lang(.legacy_receiver) orelse return error.GapReceiverTrait, at)) return "E0307";
+                if (steps == .listed and
+                    !try w.holds(w.q.lang(.legacy_receiver) orelse return error.GapReceiverTrait, at))
+                {
+                    return "E0307";
+                }
                 at = switch (k) {
                     .ref => |x| x.ty,
                     .ptr => |x| if (steps == .raw) x.ty else return "E0307",
                     else => next: {
-                        const tr, const target = if (steps == .listed) .{ w.q.lang(.deref), w.q.lang(.deref_target) } else .{ w.q.lang(.receiver), w.q.lang(.receiver_target) };
+                        const tr, const target = if (steps == .listed)
+                            .{ w.q.lang(.deref), w.q.lang(.deref_target) }
+                        else
+                            .{ w.q.lang(.receiver), w.q.lang(.receiver_target) };
                         if (!try w.holds(tr orelse return "E0307", at)) return "E0307";
-                        break :next try w.bare(try w.ts.make(.{ .alias = .{ .kind = .projection, .def = target orelse return "E0307", .args = try w.ts.list(&.{.of(.ty, at)}) } }));
+                        break :next try w.bare(try w.ts.make(.{ .alias = .{
+                            .kind = .projection,
+                            .def = target orelse return "E0307",
+                            .args = try w.ts.list(&.{.of(.ty, at)}),
+                        } }));
                     },
                 };
             }
@@ -75,10 +104,12 @@ fn Walk(comptime Q: type) type {
                     .ref => |x| at = x.ty,
                     .ptr => |x| at = x.ty,
                     .adt => |x| {
-                        for (w.ts.items(x.args)) |arg| if (arg.sort == .ty) {
-                            at = arg.term();
-                            continue :next;
-                        };
+                        for (w.ts.items(x.args)) |arg| {
+                            if (arg.sort == .ty) {
+                                at = arg.term();
+                                continue :next;
+                            }
+                        }
                         return false;
                     },
                     else => return false,

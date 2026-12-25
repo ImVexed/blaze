@@ -36,6 +36,12 @@ const Location = host.server.Location;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Dir = std.Io.Dir;
+const ArrayList = std.ArrayList;
+const Io = std.Io;
+const debug = std.debug;
+const fs = std.fs;
+const heap = std.heap;
+const mem = std.mem;
 const Digest = [32]u8;
 const Hash = std.crypto.hash.Blake3;
 const join = std.fs.path.join;
@@ -46,7 +52,7 @@ const most_input = 4 << 20;
 
 /// For one plan. Every crate of it may ask at the same time.
 pub const Macros = struct {
-    io: std.Io,
+    io: Io,
     home: S,
     worker: S,
     library: S,
@@ -62,11 +68,13 @@ pub const Macros = struct {
     store: ?images.Store = null,
     /// Also has programs.
     published: ?images.Store = null,
-    /// For the units that it marks, in place of this. The program that runs a macro crate comes after them, and calls none.
+    /// For the units that it marks, in place of this. The program that runs a macro crate comes after them, and calls
+    /// none.
     own: ?struct { macros: *const Macros, units: []const bool } = null,
     /// By unit: why a macro crate has no program. Empty where nobody tried.
     why: []const S = &.{},
-    /// By unit: what a macro that it calls could read besides Cargo.toml. Only the thread that builds the unit writes it.
+    /// By unit: what a macro that it calls could read besides Cargo.toml. Only the thread that builds the unit writes
+    /// it.
     wide: []Wide,
     /// Collects the answers of the plan.
     given: ?*Given = null,
@@ -84,9 +92,9 @@ pub const Macros = struct {
     /// What macros gave to the crates of a plan, whoever gave it and in whatever order.
     pub const Given = struct {
         a: A,
-        io: std.Io,
-        lock: std.Io.Mutex = .init,
-        list: std.ArrayList(Digest) = .empty,
+        io: Io,
+        lock: Io.Mutex = .init,
+        list: ArrayList(Digest) = .empty,
         collect_keys: bool = true,
         gap: ?struct { unit: usize, why: S } = null,
 
@@ -110,9 +118,9 @@ pub const Macros = struct {
         }
 
         pub fn digest(g: *Given) Digest {
-            std.mem.sort(Digest, g.list.items, {}, struct {
+            mem.sort(Digest, g.list.items, {}, struct {
                 fn less(_: void, x: Digest, y: Digest) bool {
-                    return std.mem.order(u8, &x, &y) == .lt;
+                    return mem.order(u8, &x, &y) == .lt;
                 }
             }.less);
             var h = Hash.init(.{});
@@ -124,14 +132,32 @@ pub const Macros = struct {
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
         const wide = try a.alloc(Wide, keys.len);
         @memset(wide, .{});
-        return .{ .wide = wide, .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.macroLibrary(a), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys, .store = store };
+        return .{
+            .wide = wide,
+            .io = store.io,
+            .home = store.home,
+            .worker = try store.tool(a, "worker"),
+            .library = try store.macroLibrary(a),
+            .tools = try store.expanding(a),
+            .records = records,
+            .program = ofStore,
+            .ids = keys,
+            .store = store,
+        };
     }
 
     fn ofStore(m: *const Macros, a: A, id: Digest, list: []const macros.Macro) anyerror!?S {
-        const file = try m.store.?.macrosOf(a, id) orelse try (m.published orelse return null).macrosOf(a, id) orelse return null;
+        const file = try m.store.?.macrosOf(a, id) orelse
+            try (m.published orelse return null).macrosOf(a, id) orelse
+            return null;
         // A macro is asked for by its number, so with another list it would be another macro.
-        const text = Dir.cwd().readFileAlloc(m.io, try join(a, &.{ std.fs.path.dirname(file).?, "main.rs" }), a, .limited(16 << 20)) catch |err| return if (err == error.FileNotFound) error.MacroProgramWithoutSource else err;
-        return if (std.mem.eql(u8, text, try macros.source(a, list))) file else error.MacroProgramOutOfDate;
+        const text = Dir.cwd().readFileAlloc(
+            m.io,
+            try join(a, &.{ fs.path.dirname(file).?, "main.rs" }),
+            a,
+            .limited(16 << 20),
+        ) catch |err| return if (err == error.FileNotFound) error.MacroProgramWithoutSource else err;
+        return if (mem.eql(u8, text, try macros.source(a, list))) file else error.MacroProgramOutOfDate;
     }
 
     /// Who answers for unit `index`.
@@ -152,9 +178,24 @@ pub const Macros = struct {
 
     /// For unit `index`, with `env` as its build script left it. What `index`
     /// depends on is built by the time this expander runs.
-    pub fn expander(m: *const Macros, a: A, units: []const Unit, built: []const ?*const Crate, index: usize, env: []const Env, output: ?host.Output) !proc.Expander {
+    pub fn expander(
+        m: *const Macros,
+        a: A,
+        units: []const Unit,
+        built: []const ?*const Crate,
+        index: usize,
+        env: []const Env,
+        output: ?host.Output,
+    ) !proc.Expander {
         const caller = try a.create(Caller);
-        caller.* = .{ .macros = m.of(index), .units = units, .built = built, .index = index, .env = env, .output = output };
+        caller.* = .{
+            .macros = m.of(index),
+            .units = units,
+            .built = built,
+            .index = index,
+            .env = env,
+            .output = output,
+        };
         return .{ .context = caller, .run = Caller.run };
     }
 };
@@ -164,7 +205,7 @@ const Memory = struct {
     /// The keys of `earlier`, chained. Null when it is empty.
     chain: ?Digest = null,
     /// The calls that changed something, as they were sent.
-    earlier: std.ArrayList(batch.Request) = .empty,
+    earlier: ArrayList(batch.Request) = .empty,
 
     fn add(chain: ?Digest, key: Digest) Digest {
         var h = Hash.init(.{});
@@ -201,10 +242,17 @@ const Caller = struct {
             @memset(answers, .{ .gap = "macros do not run on Windows" });
             return;
         }
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var arena = heap.ArenaAllocator.init(heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var r: Run = .{ .a = a, .c = c, .caller = self, .calls = calls, .answers = answers, .env = try self.environment(a) };
+        var r: Run = .{
+            .a = a,
+            .c = c,
+            .caller = self,
+            .calls = calls,
+            .answers = answers,
+            .env = try self.environment(a),
+        };
         for (calls, 0..) |*call, i| {
             const work = r.prepare(call, i) catch |err| {
                 try r.failed(i, err, self.why);
@@ -230,7 +278,8 @@ const Caller = struct {
         } else return error.MacroCrateNotPlanned;
         self.why = if (unit < self.macros.why.len) self.macros.why[unit] else "";
         const id = self.macros.ids[unit] orelse return error.MacroCrateWaitsForBuildScript;
-        const program = try self.macros.program(self.macros, c.a, id, try macros.listed(a, c.home(macro))) orelse return error.MacroProgramNotCompiled;
+        const program = try self.macros.program(self.macros, c.a, id, try macros.listed(a, c.home(macro))) orelse
+            return error.MacroProgramNotCompiled;
         const found: Home = .{ .id = id, .program = program, .list = try macros.registered(c.a, c.home(macro)) };
         self.why = "";
         try self.homes.put(c.a, macro.owner(), found);
@@ -239,10 +288,10 @@ const Caller = struct {
 
     /// The variables rustc would have. `Run.start` adds those that name a directory.
     fn environment(self: *const Caller, a: A) ![]const Env {
-        var out: std.ArrayList(Env) = .empty;
+        var out: ArrayList(Env) = .empty;
         for (self.env) |v| {
             for ([_]S{ "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "OUT_DIR" }) |name| {
-                if (std.mem.eql(u8, v.name, name)) break;
+                if (mem.eql(u8, v.name, name)) break;
             } else try out.append(a, v);
         }
         if (self.output) |o| try out.append(a, .{ .name = "BLAZE_MACRO_OUT", .value = o.out_dir });
@@ -278,8 +327,9 @@ const Work = struct {
     fn key(w: *const Work, chain: ?Digest) Digest {
         return if (chain) |c| Memory.add(c, w.alone) else w.alone;
     }
+
     fn before(_: void, x: Work, y: Work) bool {
-        return switch (std.mem.order(u8, &x.home.id, &y.home.id)) {
+        return switch (mem.order(u8, &x.home.id, &y.home.id)) {
             .lt => true,
             .gt => false,
             .eq => !x.wide and y.wide,
@@ -300,19 +350,25 @@ const Run = struct {
     calls: []const proc.Call,
     answers: []proc.Answer,
     env: []const Env,
-    pending: std.ArrayList(Work) = .empty,
+    pending: ArrayList(Work) = .empty,
     grants: [2]?Grant = @splat(null),
 
     fn failed(r: *Run, call: usize, err: anyerror, detail: S) !void {
         if (err == error.OutOfMemory or err == error.Canceled) return err;
-        const text = std.mem.trim(u8, detail, " \r\n");
-        r.answers[call] = .{ .gap = try std.mem.concat(r.c.a, u8, &.{ @errorName(err), if (text.len == 0) "" else ": ", text[0..@min(text.len, 300)] }) };
+        const text = mem.trim(u8, detail, " \r\n");
+        r.answers[call] = .{ .gap = try mem.concat(
+            r.c.a,
+            u8,
+            &.{ @errorName(err), if (text.len == 0) "" else ": ", text[0..@min(text.len, 300)] },
+        ) };
     }
 
     fn prepare(r: *Run, call: *const proc.Call, at: usize) !Work {
         const home = try r.caller.home(r.a, r.c, call.macro);
         // The calls that it remembers are in the crate as it was read, and nobody makes them again for an edited body.
-        if (r.c.splice != null) for (r.c.remembers.items) |x| if (std.mem.eql(u8, &x.macros, &home.id)) return error.MacroRemembersCalls;
+        if (r.c.splice != null) {
+            for (r.c.remembers.items) |x| if (mem.eql(u8, &x.macros, &home.id)) return error.MacroRemembersCalls;
+        }
         const index = for (home.list, 0..) |m, i| {
             if (m.def == call.macro) break i;
         } else return error.UnknownMacro;
@@ -329,7 +385,16 @@ const Run = struct {
         const args = if (call.args) |x| try spans.encode(x) else null;
         const empty = if (call.kind == .attribute and args == null) try spans.nothing() else null;
         const variables = try spans.through(&r.c.macros.variables);
-        return .{ .variables = variables, .call = at, .home = home, .index = @intCast(index), .origins = spans.origins.items, .until = spans.until.items, .input = input, .args = if (call.kind == .attribute) args orelse empty else null };
+        return .{
+            .variables = variables,
+            .call = at,
+            .home = home,
+            .index = @intCast(index),
+            .origins = spans.origins.items,
+            .until = spans.until.items,
+            .input = input,
+            .args = if (call.kind == .attribute) args orelse empty else null,
+        };
     }
 
     fn grant(r: *Run, wide: bool) !Grant {
@@ -340,13 +405,20 @@ const Run = struct {
         slot.* = if (wide) whole: {
             const digest = try cache.ofGrant(r.a, io, package, r.caller.macros.known());
             const seen = &r.caller.macros.wide[r.caller.index];
-            if (seen.package) |before| if (!std.mem.eql(u8, &before, &digest)) {
-                seen.changed = true;
-            };
+            if (seen.package) |before| {
+                if (!mem.eql(u8, &before, &digest)) {
+                    seen.changed = true;
+                }
+            }
             if (seen.package == null) seen.package = digest;
             break :whole .{ .source = package, .digest = digest };
         } else narrow: {
-            const text = Dir.cwd().readFileAlloc(io, try join(r.a, &.{ package, "Cargo.toml" }), r.a, .limited(4 << 20)) catch |err| switch (err) {
+            const text = Dir.cwd().readFileAlloc(
+                io,
+                try join(r.a, &.{ package, "Cargo.toml" }),
+                r.a,
+                .limited(4 << 20),
+            ) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,
             };
@@ -377,8 +449,19 @@ const Run = struct {
     fn identify(r: *Run, w: *const Work, tools: ?S) !Digest {
         const g = try r.grant(w.wide);
         var h = Hash.init(.{});
-        if (tools) |by| for ([_]S{ "expansion-v4", by, macros.program, &w.home.id, std.fs.path.basename(w.home.program) }) |part| cache.add(&h, part);
-        for ([_]S{ dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
+        if (tools) |by| {
+            for ([_]S{ "expansion-v4", by, macros.program, &w.home.id, fs.path.basename(w.home.program) }) |part| {
+                cache.add(&h, part);
+            }
+        }
+        for ([_]S{
+            dense.one(&w.index),                     w.input,
+            if (w.args == null) "" else "attribute", w.args orelse "",
+            if (w.wide) "package" else "manifest",   g.source,
+            &g.digest,
+        }) |part| {
+            cache.add(&h, part);
+        }
         for (r.env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -398,7 +481,7 @@ const Run = struct {
         // They have numbers too, which the ones that the macro makes come after.
         if (w.variables.len != 0) {
             cache.add(&h, "variables");
-            cache.add(&h, std.mem.sliceAsBytes(w.variables));
+            cache.add(&h, mem.sliceAsBytes(w.variables));
         }
         return cache.finish(&h);
     }
@@ -418,7 +501,7 @@ const Run = struct {
     fn round(r: *Run) !void {
         const now = r.pending.items;
         r.pending = .empty;
-        var works: std.ArrayList(Work) = .empty;
+        var works: ArrayList(Work) = .empty;
         for (now) |*w| {
             r.identified(w) catch |err| {
                 try r.failed(w.call, err, w.why);
@@ -426,11 +509,13 @@ const Run = struct {
             };
             try works.append(r.a, w.*);
         }
-        std.mem.sort(Work, works.items, {}, Work.before);
+        mem.sort(Work, works.items, {}, Work.before);
         var first: usize = 0;
         while (first < works.items.len) {
             var last = first + 1;
-            while (last < works.items.len and std.mem.eql(u8, &works.items[first].home.id, &works.items[last].home.id)) last += 1;
+            while (last < works.items.len and mem.eql(u8, &works.items[first].home.id, &works.items[last].home.id)) {
+                last += 1;
+            }
             try r.group(works.items[first..last]);
             first = last;
         }
@@ -439,7 +524,11 @@ const Run = struct {
     /// Sets its key. A call that asked for its positions in an earlier run gets them at once.
     fn identified(r: *Run, w: *Work) !void {
         w.alone = try r.identify(w, r.caller.macros.tools);
-        if (w.places.len == 0 and try Transcript.load(r.a, r.caller.macros.records, r.caller.macros.io, asks(w)) != null) try r.placed(w);
+        if (w.places.len == 0 and
+            try Transcript.load(r.a, r.caller.macros.records, r.caller.macros.io, asks(w)) != null)
+        {
+            try r.placed(w);
+        }
     }
 
     fn placed(r: *Run, w: *Work) !void {
@@ -480,30 +569,40 @@ const Run = struct {
         for (works, ran, 0..) |*w, *known, i| {
             const answer: ?batch.Reading.One = while (true) {
                 const key = w.key(memory.chain);
-                if (known.*) |x| if (!std.meta.eql(x.after, memory.chain)) {
-                    lost = true;
-                } else if (x.asked()) {
-                    known.* = null;
-                    r.placed(w) catch |err| {
-                        try r.failed(w.call, err, "");
-                        break null;
-                    };
-                    for (works[i + 1 ..], ran[i + 1 ..]) |*other, *its| if (its.*) |y| if (y.asked()) {
-                        its.* = null;
-                        // Its own turn reports what is wrong with it.
-                        r.placed(other) catch |err| if (err == error.OutOfMemory) return err;
-                    };
-                    continue;
-                } else switch (x.said) {
-                    .answer => |said| {
-                        try (Transcript{ .generated = @splat(0), .stdout = said.bytes, .stderr = "" }).publish(m.records, m.io, key);
-                        break said;
-                    },
-                    .failed => |why| {
-                        try r.failed(w.call, why.err, why.detail);
-                        break null;
-                    },
-                };
+                if (known.*) |x| {
+                    if (!std.meta.eql(x.after, memory.chain)) {
+                        lost = true;
+                    } else if (x.asked()) {
+                        known.* = null;
+                        r.placed(w) catch |err| {
+                            try r.failed(w.call, err, "");
+                            break null;
+                        };
+                        for (works[i + 1 ..], ran[i + 1 ..]) |*other, *its| {
+                            if (its.*) |y| {
+                                if (y.asked()) {
+                                    its.* = null;
+                                    // Its own turn reports what is wrong with it.
+                                    r.placed(other) catch |err| if (err == error.OutOfMemory) return err;
+                                }
+                            }
+                        }
+                        continue;
+                    } else switch (x.said) {
+                        .answer => |said| {
+                            try (Transcript{ .generated = @splat(0), .stdout = said.bytes, .stderr = "" }).publish(
+                                m.records,
+                                m.io,
+                                key,
+                            );
+                            break said;
+                        },
+                        .failed => |why| {
+                            try r.failed(w.call, why.err, why.detail);
+                            break null;
+                        },
+                    }
+                }
                 if (try r.load(w, key)) |x| break x;
                 try r.runMissing(works[i..], ran[i..], memory, lost);
             };
@@ -515,7 +614,8 @@ const Run = struct {
             try memory.earlier.append(r.c.a, try kept(r.c.a, request(w)));
             memory.chain = Memory.add(memory.chain, w.key(memory.chain));
             const at = r.calls[w.call].at;
-            const spot = r.c.whence(at.buffer, @backingInt(r.c.ast(at.buffer).token(at.node))) catch |err| return if (err == error.OutOfMemory) err else error.MacroCallWithoutPlace;
+            const spot = r.c.whence(at.buffer, @backingInt(r.c.ast(at.buffer).token(at.node))) catch |err|
+                return if (err == error.OutOfMemory) err else error.MacroCallWithoutPlace;
             try r.c.remembers.append(r.c.a, .{ .macros = w.home.id, .buffer = spot.buffer, .token = spot.token });
         }
     }
@@ -531,7 +631,7 @@ const Run = struct {
     /// Runs the first call, and with it those after it that have no answer either. `all`: also those whose answer
     /// counts only if the calls before them change nothing.
     fn runMissing(r: *Run, works: []const Work, ran: []?Ran, memory: *const Memory, all: bool) !void {
-        var together: std.ArrayList(usize) = .empty;
+        var together: ArrayList(usize) = .empty;
         var bytes: usize = 0;
         for (works, 0..) |*w, i| {
             if (i != 0) {
@@ -559,7 +659,15 @@ const Run = struct {
     }
 
     fn request(w: *const Work) batch.Request {
-        return .{ .index = w.index, .globals = .{ def_site, call_site, mixed_site }, .spans = w.places, .regions = w.regions, .unplaced = @intCast(w.origins.len), .input = w.input, .attribute = w.args };
+        return .{
+            .index = w.index,
+            .globals = .{ def_site, call_site, mixed_site },
+            .spans = w.places,
+            .regions = w.regions,
+            .unplaced = @intCast(w.origins.len),
+            .input = w.input,
+            .attribute = w.args,
+        };
     }
 
     fn launch(r: *Run, works: []const Work, together: []const usize, ran: []?Ran, memory: *const Memory) !void {
@@ -579,7 +687,13 @@ const Run = struct {
         var chain = memory.chain;
         for (list, together, done) |*w, i, one| {
             ran[i] = .{ .after = chain, .said = .{ .answer = one } };
-            if (one.answer == .positions) try (Transcript{ .generated = @splat(0), .stdout = one.bytes, .stderr = "" }).publish(r.caller.macros.records, r.caller.macros.io, asks(w));
+            if (one.answer == .positions) {
+                try (Transcript{ .generated = @splat(0), .stdout = one.bytes, .stderr = "" }).publish(
+                    r.caller.macros.records,
+                    r.caller.macros.io,
+                    asks(w),
+                );
+            }
             if (one.changed) chain = Memory.add(chain, w.key(chain));
         }
     }
@@ -597,15 +711,37 @@ const Run = struct {
         m.io.random(&name);
         const out = try join(a, &.{ m.home, "running", &std.fmt.bytesToHex(name, .lower) });
         try Dir.cwd().createDirPath(m.io, out);
-        defer Dir.cwd().deleteTree(m.io, out) catch |err| std.debug.print("{s}: {t}\n", .{ out, err });
-        const manifest: []const Env = &.{.{ .name = "CARGO_MANIFEST_PATH", .value = try join(a, &.{ g.source, "Cargo.toml" }) }};
-        const seen = try std.mem.concat(a, Env, &.{ r.env, manifest });
+        defer Dir.cwd().deleteTree(m.io, out) catch |err| debug.print("{s}: {t}\n", .{ out, err });
+        const manifest: []const Env = &.{.{
+            .name = "CARGO_MANIFEST_PATH",
+            .value = try join(a, &.{ g.source, "Cargo.toml" }),
+        }};
+        const seen = try mem.concat(a, Env, &.{ r.env, manifest });
         var reads: []const S = &.{};
         if (r.caller.output) |o| reads = try a.dupe(S, &.{o.out_dir});
-        const packet = try batch.encode(a, requests, g.source, if (r.caller.output) |o| o.out_dir else null, reads, seen);
-        var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .reads = reads, .program = .{ .macro_library = m.library } };
+        const packet = try batch.encode(
+            a,
+            requests,
+            g.source,
+            if (r.caller.output) |o| o.out_dir else null,
+            reads,
+            seen,
+        );
+        var runner: host.Runner = .{
+            .io = m.io,
+            .worker = m.worker,
+            .reads = reads,
+            .program = .{ .macro_library = m.library },
+        };
         defer detail.* = runner.diagnostic;
-        const ran = try runner.expand(a, works[0].home.program, g.source, out, try r.within(seen, works[0].wide, out), packet);
+        const ran = try runner.expand(
+            a,
+            works[0].home.program,
+            g.source,
+            out,
+            try r.within(seen, works[0].wide, out),
+            packet,
+        );
         var reading: batch.Reading = .{ .bytes = .{ .rest = ran.stdout } };
         const done = try a.alloc(batch.Reading.One, requests.len);
         for (done, requests) |*one, q| one.* = try reading.next(a, q);
@@ -613,10 +749,14 @@ const Run = struct {
         return done[earlier.len..];
     }
 
-    /// Only a run over the whole package can ask for the real path of a file, which macro_parents.c starts it again for.
+    /// Only a run over the whole package can ask for the real path of a file, which macro_parents.c starts it again
+    /// for.
     fn within(r: *Run, seen: []const Env, wide: bool, out: S) ![]const Env {
-        const own = [_]Env{ .{ .name = "BLAZE_MACRO_HOST", .value = r.caller.macros.library }, .{ .name = "BLAZE_MACRO_AGAIN", .value = out } };
-        return std.mem.concat(r.a, Env, &.{ seen, own[0..if (wide) 2 else 1] });
+        const own = [_]Env{
+            .{ .name = "BLAZE_MACRO_HOST", .value = r.caller.macros.library },
+            .{ .name = "BLAZE_MACRO_AGAIN", .value = out },
+        };
+        return mem.concat(r.a, Env, &.{ seen, own[0..if (wide) 2 else 1] });
     }
 
     /// False when the call is pending again.
@@ -642,7 +782,11 @@ const Run = struct {
                 } else null;
                 // Its complaint can be about a file it was not given, and the
                 // directory it was given is not the one of the package.
-                if (!w.wide and (message != null or std.mem.find(u8, e.frame, "compile_error") != null or std.mem.find(u8, e.frame, (try r.grant(false)).source) != null)) {
+                if (!w.wide and
+                    (message != null or
+                        mem.find(u8, e.frame, "compile_error") != null or
+                        mem.find(u8, e.frame, (try r.grant(false)).source) != null))
+                {
                     try r.widen(&more, message orelse "");
                     return false;
                 }
@@ -666,7 +810,12 @@ const Run = struct {
         if (os_fast.why()) {
             const macro = r.calls[w.call].macro;
             const home = r.c.home(macro);
-            std.debug.print("`{s}` of `{s}` gets every file of {s}: {s}\n", .{ home.text(home.row(macro).name), home.options.name, r.caller.units[r.caller.index].package.dir, if (why.len == 0) "its answer can depend on one" else why });
+            debug.print("`{s}` of `{s}` gets every file of {s}: {s}\n", .{
+                home.text(home.row(macro).name),
+                home.options.name,
+                r.caller.units[r.caller.index].package.dir,
+                if (why.len == 0) "its answer can depend on one" else why,
+            });
         }
         try r.pending.append(r.a, w.*);
     }
@@ -676,7 +825,13 @@ const Run = struct {
         // The longest answer that the frame allows is twice as long as the usual one.
         const top = r.c.scratch.mark();
         defer r.c.scratch.rewind(top);
-        const read = try expansion.tokens(r.c.scratch.allocator(), r.c.symbols, e.frame, try expansion.allOrigins(r.a, w.origins, e.derived), site);
+        const read = try expansion.tokens(
+            r.c.scratch.allocator(),
+            r.c.symbols,
+            e.frame,
+            try expansion.allOrigins(r.a, w.origins, e.derived),
+            site,
+        );
         const from = read.origin.loose;
         for (from, read.tags) |o, tag| {
             if (o.context == unnamed and (tt.ident(tag) or tag == .lifetime)) return error.UnsupportedDefinitionSite;
@@ -685,10 +840,17 @@ const Run = struct {
         const a = r.c.work;
         const origins = try a.dupe(Tokens.Origin, from);
         // Hygiene says nothing about punctuation and literals.
-        for (origins) |*o| if (o.context == unnamed) {
-            o.context = site.context;
+        for (origins) |*o| {
+            if (o.context == unnamed) {
+                o.context = site.context;
+            }
+        }
+        return .{
+            .tags = try a.dupe(std.meta.Child(@TypeOf(read.tags)), read.tags),
+            .text = .{ .all = try a.dupe(ids.Symbol, read.text.all) },
+            .origin = .{ .loose = origins },
+            .edition = read.edition,
         };
-        return .{ .tags = try a.dupe(std.meta.Child(@TypeOf(read.tags)), read.tags), .text = .{ .all = try a.dupe(ids.Symbol, read.text.all) }, .origin = .{ .loose = origins }, .edition = read.edition };
     }
 
     /// The way to the call through the calls that wrote it, so that an edit in another file leaves it as it is.
@@ -712,29 +874,58 @@ const Run = struct {
         const at = r.calls[w.call].at;
         const call = try r.c.find(at, null) orelse return error.MacroCallWithoutPlace;
         const list = try r.a.alloc(Location, w.origins.len);
-        var texts: std.ArrayList(*const Text) = .empty;
+        var texts: ArrayList(*const Text) = .empty;
         const Part = struct { file: S, bytes: S, start: u64, end: u64 };
         const parts = try r.a.alloc(Part, list.len);
         const number = r.numbered(at);
         for (list, parts, w.origins, w.until, 1..) |*loc, *part, o, until, own| {
-            const spot = (if (own > 3 and o.context == .root) try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token) else null) orelse call;
+            const spot = (if (own > 3 and o.context == .root)
+                try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token)
+            else
+                null) orelse call;
             var end = spot.offset + spot.len;
             if (until != own) {
                 const last = w.origins[until - 1];
-                if (last.context == .root) if (try r.c.find(.{ .buffer = last.span.buffer, .node = .none }, last.span.token)) |close| {
-                    if (close.text == spot.text and close.offset >= spot.offset) end = close.offset + @max(1, close.len);
-                };
+                if (last.context == .root) {
+                    if (try r.c.find(.{ .buffer = last.span.buffer, .node = .none }, last.span.token)) |close| {
+                        if (close.text == spot.text and close.offset >= spot.offset) {
+                            end = close.offset + @max(1, close.len);
+                        }
+                    }
+                }
             }
             end = @min(end, spot.text.len);
             const stands = spot.text.noted(spot.offset);
-            if (std.mem.findScalar(*const Text, texts.items, spot.text) == null) try texts.append(r.a, spot.text);
-            const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
-            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = stands.line, .column = stands.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
-            part.* = .{ .file = spot.file, .bytes = spot.text.bytes orelse return error.MacroSourceNotHeld, .start = spot.offset, .end = end };
+            if (mem.findScalar(*const Text, texts.items, spot.text) == null) try texts.append(r.a, spot.text);
+            const context: u32 = if (own <= host.server.mixed_context)
+                @intCast(own)
+            else if (o.context == .root)
+                0
+            else
+                try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
+            loc.* = .{
+                .context = context,
+                .call = if (own <= host.server.mixed_context) number else 0,
+                .file = spot.file,
+                .local = spot.file,
+                .start = spot.offset,
+                .end = end,
+                .line = stands.line,
+                .column = stands.column,
+                .parent = null,
+                .source = @fromBackingInt(@as(u32, @intCast(own))),
+                .variable = if (w.variables.len != 0) w.variables[own - 1] else 0,
+            };
+            part.* = .{
+                .file = spot.file,
+                .bytes = spot.text.bytes orelse return error.MacroSourceNotHeld,
+                .start = spot.offset,
+                .end = end,
+            };
         }
-        std.mem.sort(Part, parts, {}, struct {
+        mem.sort(Part, parts, {}, struct {
             fn before(_: void, x: Part, y: Part) bool {
-                return switch (std.mem.order(u8, x.file, y.file)) {
+                return switch (mem.order(u8, x.file, y.file)) {
                     .lt => true,
                     .gt => false,
                     .eq => x.start < y.start,
@@ -743,13 +934,22 @@ const Run = struct {
         }.before);
         // Tokens of one call stand together, but what a macro wrote can be anywhere in the file.
         const most_gap = 1 << 14;
-        var regions: std.ArrayList(host.server.Region) = .empty;
+        var regions: ArrayList(host.server.Region) = .empty;
         var i: usize = 0;
         while (i < parts.len) {
             var whole = parts[i];
             i += 1;
-            while (i < parts.len and parts[i].start <= whole.end + most_gap and std.mem.eql(u8, parts[i].file, whole.file)) : (i += 1) whole.end = @max(whole.end, parts[i].end);
-            try regions.append(r.a, .{ .file = whole.file, .start = whole.start, .text = whole.bytes[@intCast(whole.start)..@intCast(whole.end)] });
+            while (i < parts.len and
+                parts[i].start <= whole.end + most_gap and
+                mem.eql(u8, parts[i].file, whole.file)) : (i += 1)
+            {
+                whole.end = @max(whole.end, parts[i].end);
+            }
+            try regions.append(r.a, .{
+                .file = whole.file,
+                .start = whole.start,
+                .text = whole.bytes[@intCast(whole.start)..@intCast(whole.end)],
+            });
         }
         w.places = list;
         w.regions = regions.items;
@@ -763,8 +963,8 @@ const Spans = struct {
     const Written = @import("../names/transcribe.zig").Written;
 
     a: A,
-    origins: std.ArrayList(Tokens.Origin) = .empty,
-    until: std.ArrayList(u32) = .empty,
+    origins: ArrayList(Tokens.Origin) = .empty,
+    until: ArrayList(u32) = .empty,
 
     fn add(s: *Spans, origin: Tokens.Origin) !b.Span {
         try s.origins.append(s.a, origin);
@@ -782,10 +982,12 @@ const Spans = struct {
             span.* = .{ .token = try s.add(v.origin(@intCast(i))) };
             if (v.mate(@intCast(i)) > i) span.entire = try s.add(v.origin(@intCast(i)));
         }
-        for (spans, input.first..) |span, i| if (span.entire) |entire| {
-            if (v.mate(@intCast(i)) >= input.last) return error.InvalidMacroRange;
-            s.until.items[@backingInt(entire) - 1] = @backingInt(spans[v.mate(@intCast(i)) - input.first].token);
-        };
+        for (spans, input.first..) |span, i| {
+            if (span.entire) |entire| {
+                if (v.mate(@intCast(i)) >= input.last) return error.InvalidMacroRange;
+                s.until.items[@backingInt(entire) - 1] = @backingInt(spans[v.mate(@intCast(i)) - input.first].token);
+            }
+        }
         return expansion.input(try s.a.alloc(u8, 64 + 128 * spans.len + 8 * bytes), v, input.first, spans);
     }
 
@@ -793,7 +995,7 @@ const Spans = struct {
     fn through(s: *Spans, known: *const Variables) ![]const u32 {
         if (known.count() == 0) return &.{};
         const written = s.origins.items.len;
-        var out: std.ArrayList(u32) = .empty;
+        var out: ArrayList(u32) = .empty;
         var added: std.AutoHashMapUnmanaged(Written, u32) = .empty;
         for (3..written) |i| {
             const o = s.origins.items[i];
@@ -821,12 +1023,33 @@ const Fixture = struct {
     fn read(a: A, path: S) anyerror!S {
         return Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1 << 20));
     }
-    fn unit(name: S, dir: S, kind: @FieldType(@FieldType(Unit, "target"), "kind"), dependencies: @FieldType(Unit, "dependencies")) Unit {
-        return .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0" }, .target = .{ .kind = kind, .name = name, .path = "lib.rs" }, .root = "", .crate_name = name, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = dependencies, .build_script = null, .host = true, .harness = false };
+
+    fn unit(
+        name: S,
+        dir: S,
+        kind: @FieldType(@FieldType(Unit, "target"), "kind"),
+        dependencies: @FieldType(Unit, "dependencies"),
+    ) Unit {
+        return .{
+            .package = .{ .dir = dir, .name = name, .version = "1.0.0" },
+            .target = .{ .kind = kind, .name = name, .path = "lib.rs" },
+            .root = "",
+            .crate_name = name,
+            .edition = .rust2021,
+            .features = &.{},
+            .cfgs = &.{},
+            .env = &.{},
+            .run_env = &.{},
+            .dependencies = dependencies,
+            .build_script = null,
+            .host = true,
+            .harness = false,
+        };
     }
+
     fn program(m: *const Macros, a: A, _: Digest, _: []const macros.Macro) anyerror!?S {
-        if (std.mem.eql(u8, m.library, "/none/library")) return null;
-        return try join(a, &.{ std.fs.path.dirname(m.library).?, "macro_program" });
+        if (mem.eql(u8, m.library, "/none/library")) return null;
+        return try join(a, &.{ fs.path.dirname(m.library).?, "macro_program" });
     }
 
     /// The faults of a crate `text` that calls the fixture's macros. `declares` are its items after.
@@ -836,23 +1059,44 @@ const Fixture = struct {
         try syms.init(a);
         defer syms.deinit();
         const lib = try a.create(Crate);
-        lib.* = try names.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = "src/rust/host/fixture_macros.rs", .read = read, .edition = .rust2021 });
+        lib.* = try names.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(0),
+            .name = "m",
+            .file = "src/rust/host/fixture_macros.rs",
+            .read = read,
+            .edition = .rust2021,
+        });
         const path = try join(a, &.{ dir, "lib.rs" });
         try Dir.cwd().writeFile(t.io, .{ .sub_path = path, .data = text });
-        const units = [_]Unit{ unit("m", dir, .proc_macro, &.{}), unit("caller", dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}) };
+        const units = [_]Unit{
+            unit("m", dir, .proc_macro, &.{}),
+            unit("caller", dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}),
+        };
         const asks = try m.expander(a, &units, &.{ lib, null }, 1, &.{}, null);
-        const c = try names.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "caller", .file = path, .read = read, .edition = .rust2021, .deps = &.{.{ .name = "m", .crate = lib }}, .expander = asks });
-        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        const c = try names.build(a, .{
+            .symbols = syms,
+            .id = @fromBackingInt(1),
+            .name = "caller",
+            .file = path,
+            .read = read,
+            .edition = .rust2021,
+            .deps = &.{.{ .name = "m", .crate = lib }},
+            .expander = asks,
+        });
+        errdefer for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
         try t.expectEqual(faults.len, c.faults().len);
         for (faults) |want| {
             for (c.faults()) |got| {
-                if (std.mem.startsWith(u8, got.text, want)) break;
+                if (mem.startsWith(u8, got.text, want)) break;
             } else return error.MissingFault;
         }
-        for (declares) |name| if (c.lookup(c.table.root, .types, try syms.intern(name)) == null) {
-            std.debug.print("no {s}\n", .{name});
-            return error.MissingItem;
-        };
+        for (declares) |name| {
+            if (c.lookup(c.table.root, .types, try syms.intern(name)) == null) {
+                debug.print("no {s}\n", .{name});
+                return error.MissingItem;
+            }
+        }
     }
 };
 
@@ -863,46 +1107,101 @@ fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
     const syms = try a.create(names.Symbols);
     try syms.init(a);
     const lib = try a.create(Crate);
-    lib.* = try names.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = "src/rust/host/fixture_macros.rs", .read = Fixture.read, .edition = .rust2021 });
+    lib.* = try names.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(0),
+        .name = "m",
+        .file = "src/rust/host/fixture_macros.rs",
+        .read = Fixture.read,
+        .edition = .rust2021,
+    });
     const path = try join(a, &.{ dir, "lib.rs" });
     try Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = text });
-    const units = try a.dupe(Unit, &.{ Fixture.unit("m", dir, .proc_macro, &.{}), Fixture.unit("caller", dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}) });
+    const units = try a.dupe(
+        Unit,
+        &.{
+            Fixture.unit("m", dir, .proc_macro, &.{}),
+            Fixture.unit("caller", dir, .lib, &.{.{ .unit = 0, .extern_name = "m" }}),
+        },
+    );
     const built = try a.dupe(?*const Crate, &.{ lib, null });
     const c = try a.create(Crate);
-    c.* = try names.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "caller", .file = path, .read = Fixture.read, .edition = .rust2021, .deps = &.{.{ .name = "m", .crate = lib }}, .again = true, .expander = try m.expander(a, units, built, 1, &.{}, null) });
+    c.* = try names.build(a, .{
+        .symbols = syms,
+        .id = @fromBackingInt(1),
+        .name = "caller",
+        .file = path,
+        .read = Fixture.read,
+        .edition = .rust2021,
+        .deps = &.{.{ .name = "m", .crate = lib }},
+        .again = true,
+        .expander = try m.expander(a, units, built, 1, &.{}, null),
+    });
     try std.testing.expectEqual(0, c.faults().len);
     try splice.prepare(a, c, &.empty);
     var scratch: @import("../scratch.zig").Scratch = .init(a);
-    _ = try splice.into(a, &scratch, c, &.{c}, try .of(a, &.{c}), try m.expander(a, units, built, 1, &.{}, null), &.{.{ .buffer = @fromBackingInt(0), .src = after }});
+    _ = try splice.into(
+        a,
+        &scratch,
+        c,
+        &.{c},
+        try .of(a, &.{c}),
+        try m.expander(a, units, built, 1, &.{}, null),
+        &.{.{ .buffer = @fromBackingInt(0), .src = after }},
+    );
     return c;
 }
 
 test "rust.host a macro call without a program is a gap with its reason" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var wide: [2]Macros.Wide = @splat(.{});
-    var m: Macros = .{ .wide = &wide, .io = t.io, .home = dir, .worker = "/none", .library = "/none/library", .tools = "", .records = tmp.dir, .program = Fixture.program, .ids = &.{ @splat(1), null } };
+    var m: Macros = .{
+        .wide = &wide,
+        .io = t.io,
+        .home = dir,
+        .worker = "/none",
+        .library = "/none/library",
+        .tools = "",
+        .records = tmp.dir,
+        .program = Fixture.program,
+        .ids = &.{ @splat(1), null },
+    };
     var given: Macros.Given = .{ .a = a, .io = t.io, .collect_keys = false };
     m.given = &given;
     try given.requireComplete();
     const here = builtin.os.tag != .windows;
-    try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct A;", &.{"A"}, &.{if (here) "Show: MacroProgramNotCompiled" else "Show: macros do not run on Windows"});
+    try Fixture.check(
+        a,
+        &m,
+        dir,
+        "#[derive(m::Show)] pub struct A;",
+        &.{"A"},
+        &.{if (here) "Show: MacroProgramNotCompiled" else "Show: macros do not run on Windows"},
+    );
     try t.expectError(error.MissingHostMacroAnswer, given.requireComplete());
     try t.expectEqualStrings(if (here) "MacroProgramNotCompiled" else "macros do not run on Windows", given.gap.?.why);
     m.ids = &.{ null, null };
-    try Fixture.check(a, &m, dir, "m::same!{}", &.{}, &.{if (here) "same: MacroCrateWaitsForBuildScript" else "same: macros do not run on Windows"});
+    try Fixture.check(
+        a,
+        &m,
+        dir,
+        "m::same!{}",
+        &.{},
+        &.{if (here) "same: MacroCrateWaitsForBuildScript" else "same: macros do not run on Windows"},
+    );
 }
 
 test "rust.host confined macros answer an ordinary crate, once per input" {
     const t = std.testing;
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const root = t.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -916,26 +1215,58 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = "[package]\n" });
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
     var wide: [2]Macros.Wide = @splat(.{});
-    var m: Macros = .{ .wide = &wide, .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{} m::opens!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }\nm::parts!{ ab /* é */ cd }";
-    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19", "Parts" };
+    var m: Macros = .{
+        .wide = &wide,
+        .io = t.io,
+        .home = home,
+        .worker = try join(a, &.{ root, "worker" }),
+        .library = try join(a, &.{ root, "macros.dylib" }),
+        .tools = "",
+        .records = records,
+        .program = Fixture.program,
+        .ids = &.{ @splat(1), null },
+    };
+    const calls =
+        "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{} m::opens!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }\nm::parts!{ ab /* é */ cd }";
+    const made = [_]S{
+        "AShown", "B",     "BShown", "Line3Column14",     "Noted",
+        "Closed", "Extra", "FShown", "Line6Column13To19", "Parts",
+    };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
-    try Fixture.check(a, &m, dir, "m::real!{} m::real!{ x }", &.{"Real"}, &.{"real panicked: no hosts: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" } (the sandbox refused /etc/hosts)"});
+    try Fixture.check(
+        a,
+        &m,
+        dir,
+        "m::real!{} m::real!{ x }",
+        &.{"Real"},
+        &.{"real panicked: no hosts: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" } (the sandbox refused /etc/hosts)"},
+    );
     // Another library that says the same changes nothing that follows from the answers.
     var said: [3]Digest = undefined;
     for (&said, [_]S{ "one", "two", "two" }, [_]S{ "A", "A", "Z" }) |*digest, tools, name| {
         var given: Macros.Given = .{ .a = a, .io = t.io };
         m.given = &given;
         m.tools = tools;
-        try Fixture.check(a, &m, dir, try std.fmt.allocPrint(a, "#[derive(m::Show)] struct {s} {{ #[show] a: u8 }} m::same!{{ pub struct B; }}", .{name}), &.{"B"}, &.{});
+        try Fixture.check(
+            a,
+            &m,
+            dir,
+            try std.fmt.allocPrint(
+                a,
+                "#[derive(m::Show)] struct {s} {{ #[show] a: u8 }} m::same!{{ pub struct B; }}",
+                .{name},
+            ),
+            &.{"B"},
+            &.{},
+        );
         try t.expectEqual(2, given.list.items.len);
         digest.* = given.digest();
     }
     m.given = null;
     m.tools = "";
     try t.expectEqual(said[0], said[1]);
-    try t.expect(!std.mem.eql(u8, &said[1], &said[2]));
+    try t.expect(!mem.eql(u8, &said[1], &said[2]));
     // Whose hygiene a join over two macros has. rustc accepts this text.
     try Fixture.check(a, &m, dir,
         \\macro_rules! inner { ($a:ident $b:tt $r:ident) => { m::whose!($a w | w); m::whose!(w $a | w); m::whose!($a $b | $r); m::whose!($b $a | $r); } }
@@ -956,7 +1287,14 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     var runs: usize = 0;
     m.started = &runs;
     const counted = "m::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\n";
-    const lines = [_]S{ "Counted1Line1", "Counted2Line2", "Counted3Line3", "Counted4Line4", "Counted5Line5", "Counted6Line6" };
+    const lines = [_]S{
+        "Counted1Line1",
+        "Counted2Line2",
+        "Counted3Line3",
+        "Counted4Line4",
+        "Counted5Line5",
+        "Counted6Line6",
+    };
     try Fixture.check(a, &m, dir, counted, &lines, &.{});
     try t.expectEqual(2, runs);
     m.started = null;

@@ -12,6 +12,11 @@ const Options = @import("../pack.zig").Options;
 const Numbers = ssa.Numbers;
 const gone = Numbers.gone;
 const A = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const Random = std.Random;
+const debug = std.debug;
+const heap = std.heap;
+const mem = std.mem;
 
 const signature = [_]ssa.IrType{ .ptr, .u64 };
 
@@ -25,8 +30,15 @@ const Function = struct {
     cold: bool,
     names: std.EnumSet(enum { constant, global, thread, import, function }),
 
-    fn random(r: std.Random, count: u32) Function {
-        var f: Function = .{ .body = r.enumValue(Body), .n = r.uintLessThan(u32, 50), .to = undefined, .hint = r.uintLessThan(u32, 3) != 0, .cold = r.uintLessThan(u32, 9) == 0, .names = .{ .bits = .{ .mask = r.int(u5) & r.int(u5) } } };
+    fn random(r: Random, count: u32) Function {
+        var f: Function = .{
+            .body = r.enumValue(Body),
+            .n = r.uintLessThan(u32, 50),
+            .to = undefined,
+            .hint = r.uintLessThan(u32, 3) != 0,
+            .cold = r.uintLessThan(u32, 9) == 0,
+            .names = .{ .bits = .{ .mask = r.int(u5) & r.int(u5) } },
+        };
         for (&f.to) |*id| id.* = r.uintLessThan(u32, count);
         if (f.body == .machine and r.uintLessThan(u32, 4) != 0) f.body = .calls;
         return f;
@@ -35,7 +47,12 @@ const Function = struct {
     fn make(f: Function, a: A, i: usize, data: Data) !ssa.Function {
         if (f.body == .machine) {
             const code = try a.create(ssa.Machine);
-            code.* = .{ .code = "\xe8\x00\x00\x00\x00\x90\xc3", .alignment = 16, .refs = try a.dupe(ssa.Machine.Ref, &.{.{ .at = 1, .kind = .{ .call = data.functions[f.to[0]] } }}), .frame = 0 };
+            code.* = .{
+                .code = "\xe8\x00\x00\x00\x00\x90\xc3",
+                .alignment = 16,
+                .refs = try a.dupe(ssa.Machine.Ref, &.{.{ .at = 1, .kind = .{ .call = data.functions[f.to[0]] } }}),
+                .frame = 0,
+            };
             return .{ .name = "", .machine = code, .ret_type = .void };
         }
         var b = try ssa.SsaBuilder.init(a, "", &signature, .u64);
@@ -72,9 +89,15 @@ const Function = struct {
                 for (f.to[0 .. 1 + f.n % f.to.len]) |id| v = try b.call(data.functions[id], .u64, &.{ p, v });
                 if (f.names.contains(.constant)) v = try b.add(v, try b.load64(try b.strPtr(data.constants[i], 8), 0));
                 if (f.names.contains(.global)) v = try b.add(v, try b.load64(try b.globalAddr(data.globals[i]), 0));
-                if (f.names.contains(.thread)) v = try b.add(v, try b.load64(try b.threadAddr(data.threads[f.to[1] % data.threads.len]), 0));
-                if (f.names.contains(.import)) v = try b.add(v, try b.load64(try b.externAddr(data.imports[f.to[2] % data.imports.len]), 0));
-                if (f.names.contains(.function)) v = try b.callIndirect(try b.fnPtr(data.functions[f.to[3]]), .u64, &.{ p, v });
+                if (f.names.contains(.thread)) {
+                    v = try b.add(v, try b.load64(try b.threadAddr(data.threads[f.to[1] % data.threads.len]), 0));
+                }
+                if (f.names.contains(.import)) {
+                    v = try b.add(v, try b.load64(try b.externAddr(data.imports[f.to[2] % data.imports.len]), 0));
+                }
+                if (f.names.contains(.function)) {
+                    v = try b.callIndirect(try b.fnPtr(data.functions[f.to[3]]), .u64, &.{ p, v });
+                }
                 if (f.body == .guarded) {
                     v = try b.call(data.functions[f.to[4]], .u64, &.{ p, v });
                     const normal = try b.createBlock();
@@ -101,11 +124,11 @@ const Data = struct { functions: []u32, constants: []u32, globals: []u32, thread
 const Source = struct {
     a: A,
     /// By lasting number, as are the words. One that is not in `order` is gone.
-    functions: std.ArrayList(Function) = .empty,
+    functions: ArrayList(Function) = .empty,
     /// What the constants, the globals and the tables have.
-    words: std.ArrayList(u32) = .empty,
+    words: ArrayList(u32) = .empty,
     /// The lasting numbers in the order of the module, of the functions and of the pieces of data.
-    order: [2]std.ArrayList(u32) = @splat(.empty),
+    order: [2]ArrayList(u32) = @splat(.empty),
     imports: [4]u32 = .{ 0, 1, 2, 3 },
     threads: [3]u32 = .{ 0, 1, 2 },
     kind: Kind,
@@ -115,7 +138,7 @@ const Source = struct {
     /// These are named from elsewhere.
     const fixed = 8;
 
-    fn init(a: A, r: std.Random, count: u32, kind: Kind) !Source {
+    fn init(a: A, r: Random, count: u32, kind: Kind) !Source {
         var s: Source = .{ .a = a, .kind = kind };
         for (0..count) |i| {
             try s.functions.append(a, .random(r, count));
@@ -136,17 +159,17 @@ const Source = struct {
     }
 
     /// A function that is there.
-    fn any(s: *const Source, r: std.Random) u32 {
+    fn any(s: *const Source, r: Random) u32 {
         return s.order[0].items[r.uintLessThan(usize, s.order[0].items.len)];
     }
 
-    fn new(s: *const Source, r: std.Random) Function {
+    fn new(s: *const Source, r: Random) Function {
         var f: Function = .random(r, 1);
         for (&f.to) |*id| id.* = s.any(r);
         return f;
     }
 
-    fn edit(s: *Source, r: std.Random) void {
+    fn edit(s: *Source, r: Random) void {
         const f = &s.functions.items[s.any(r)];
         switch (r.uintLessThan(u32, 9)) {
             0, 1 => f.n += 1,
@@ -161,7 +184,7 @@ const Source = struct {
     }
 
     /// An edit after which a build from nothing gives other numbers.
-    fn move(s: *Source, r: std.Random) !void {
+    fn move(s: *Source, r: Random) !void {
         switch (r.uintLessThan(u32, 6)) {
             0, 1 => {
                 const id: u32 = @intCast(s.functions.items.len);
@@ -173,16 +196,20 @@ const Source = struct {
             2 => {
                 const id = s.any(r);
                 if (id < fixed) return;
-                for (&s.order) |*list| _ = list.orderedRemove(std.mem.findScalar(u32, list.items, id).?);
-                for (s.functions.items) |*f| for (&f.to) |*to| {
-                    if (to.* == id) to.* = s.any(r);
-                };
-                for (s.words.items) |*word| if (word.* == id) {
-                    word.* = s.any(r);
-                };
+                for (&s.order) |*list| _ = list.orderedRemove(mem.findScalar(u32, list.items, id).?);
+                for (s.functions.items) |*f| {
+                    for (&f.to) |*to| {
+                        if (to.* == id) to.* = s.any(r);
+                    }
+                }
+                for (s.words.items) |*word| {
+                    if (word.* == id) {
+                        word.* = s.any(r);
+                    }
+                }
             },
             // It comes back.
-            3 => for (0..s.functions.items.len) |id| if (std.mem.findScalar(u32, s.order[0].items, @intCast(id)) == null) {
+            3 => for (0..s.functions.items.len) |id| if (mem.findScalar(u32, s.order[0].items, @intCast(id)) == null) {
                 s.functions.items[s.any(r)].to[0] = @intCast(id);
                 for (&s.order) |*list| try list.insert(s.a, r.uintLessThan(usize, list.items.len), @intCast(id));
                 return;
@@ -210,7 +237,14 @@ const Source = struct {
         return s.build(a, all, all, .{ 0, 1, 2, 3 }, .{ 0, 1, 2 });
     }
 
-    fn build(s: *const Source, a: A, functions: []const u32, pieces: []const u32, imports: [4]u32, threads: [3]u32) !struct { ssa.Module, Data } {
+    fn build(
+        s: *const Source,
+        a: A,
+        functions: []const u32,
+        pieces: []const u32,
+        imports: [4]u32,
+        threads: [3]u32,
+    ) !struct { ssa.Module, Data } {
         const count = s.functions.items.len;
         const data: Data = .{
             .functions = try a.alloc(u32, count),
@@ -232,29 +266,51 @@ const Source = struct {
         for (pieces) |i| {
             const word: u64 = words[i];
             // Some start with the addresses of functions.
-            const table = if (i % 4 == 0) try m.addVtable(a, "", &.{ data.functions[words[i]], data.functions[words[words[i]]] }) else null;
-            const text = try m.addAlignedRodata(a, std.mem.asBytes(&word), 8);
+            const table = if (i % 4 == 0)
+                try m.addVtable(a, "", &.{ data.functions[words[i]], data.functions[words[words[i]]] })
+            else
+                null;
+            const text = try m.addAlignedRodata(a, mem.asBytes(&word), 8);
             data.constants[i] = table orelse text;
-            try m.pieces.append(a, .{ .at = data.constants[i], .len = text + 8 - data.constants[i], .alignment = 8, .global = false });
-            data.globals[i] = try m.addGlobal(a, std.mem.asBytes(&word), 8);
+            try m.pieces.append(a, .{
+                .at = data.constants[i],
+                .len = text + 8 - data.constants[i],
+                .alignment = 8,
+                .global = false,
+            });
+            data.globals[i] = try m.addGlobal(a, mem.asBytes(&word), 8);
             try m.pieces.append(a, .{ .at = data.globals[i], .len = 8, .alignment = 8, .global = true });
         }
-        for (pieces) |i| if (i % 3 == 0) try m.addDataPointer(a, .{ .at = data.globals[i], .target = switch (words[i] % 4) {
-            0 => .{ .function = data.functions[words[i]] },
-            1 => .{ .rodata = data.constants[i] },
-            2 => .{ .global = data.globals[words[i]] },
-            else => .{ .external = .{ .sym = data.imports[words[i] % imports.len], .distance = 0 } },
-        } });
-        try m.definitions.append(a, .{ .sym = data.imports[0], .at = .{ .code = .{ .function = data.functions[words[0]], .offset = 0 } } });
+        for (pieces) |i| {
+            if (i % 3 == 0) try m.addDataPointer(a, .{ .at = data.globals[i], .target = switch (words[i] % 4) {
+                0 => .{ .function = data.functions[words[i]] },
+                1 => .{ .rodata = data.constants[i] },
+                2 => .{ .global = data.globals[words[i]] },
+                else => .{ .external = .{ .sym = data.imports[words[i] % imports.len], .distance = 0 } },
+            } });
+        }
+        try m.definitions.append(a, .{
+            .sym = data.imports[0],
+            .at = .{ .code = .{ .function = data.functions[words[0]], .offset = 0 } },
+        });
         try m.definitions.append(a, .{ .sym = data.imports[1], .at = .{ .global = data.globals[words[1]] } });
-        const images = [_]ssa.ThreadImage{ .{ .bytes = &@as([8]u8, @splat(1)), .alignment = 8 }, .{ .bytes = &@as([16]u8, @splat(2)), .alignment = 16, .linked = true }, .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8 } };
+        const images = [_]ssa.ThreadImage{
+            .{ .bytes = &@as([8]u8, @splat(1)), .alignment = 8 },
+            .{ .bytes = &@as([16]u8, @splat(2)), .alignment = 16, .linked = true },
+            .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8 },
+        };
         var placed: [3]ssa.ThreadImage = undefined;
         for (threads, images) |at, image| placed[at] = image;
         try m.placeThreads(a, &placed);
-        try m.addDataPointer(a, .{ .at = m.threads.at + m.threads.offsets[threads[1]], .target = .{ .function = data.functions[words[2]] } });
+        try m.addDataPointer(a, .{
+            .at = m.threads.at + m.threads.offsets[threads[1]],
+            .target = .{ .function = data.functions[words[2]] },
+        });
         for (functions) |id| {
             var own = s.functions.items[id];
-            if (own.body == .machine and s.kind != .linux_with_c or own.body == .guarded and s.kind == .windows) own.body = .calls;
+            if (own.body == .machine and s.kind != .linux_with_c or own.body == .guarded and s.kind == .windows) {
+                own.body = .calls;
+            }
             _ = try m.addFunction(a, try own.make(a, id, data));
         }
         return .{ m, data };
@@ -265,21 +321,34 @@ const Source = struct {
         const last, const from = try s.lasting(a);
         _, const to = try s.build(a, s.order[0].items, s.order[1].items, s.imports, s.threads);
         const all = try rows.of(a, &last);
-        for (all, to.functions) |*row, at| if (at == gone) {
-            row.* = gone;
-        };
+        for (all, to.functions) |*row, at| {
+            if (at == gone) {
+                row.* = gone;
+            }
+        }
         const now = try a.create(Numbers);
-        now.* = .{ .functions = to.functions, .symbols = to.imports, .threads = to.threads, .rodata = undefined, .globals = undefined };
+        now.* = .{
+            .functions = to.functions,
+            .symbols = to.imports,
+            .threads = to.threads,
+            .rodata = undefined,
+            .globals = undefined,
+        };
         inline for (.{ "constants", "globals" }, .{ "rodata", "globals" }) |list, name| {
-            var runs: std.ArrayList(ssa.numbers.Area.Run) = .empty;
+            var runs: ArrayList(ssa.numbers.Area.Run) = .empty;
             for (@field(from, list), @field(to, list), 0..) |at, new_at, i| {
                 const len: u32 = if (list[0] == 'c' and i % 4 == 0) 24 else 8;
                 try runs.append(a, .{ .from = at, .end = at + len, .to = new_at });
             }
             @field(now, name) = .{ .runs = runs.items };
         }
-        const same = for ([_][]const u32{ to.functions, to.imports, to.threads, to.constants }, [_][]const u32{ from.functions, from.imports, from.threads, from.constants }) |x, y| {
-            if (!std.mem.eql(u32, x, y)) break false;
+        const same = for ([_][]const u32{ to.functions, to.imports, to.threads, to.constants }, [_][]const u32{
+            from.functions,
+            from.imports,
+            from.threads,
+            from.constants,
+        }) |x, y| {
+            if (!mem.eql(u32, x, y)) break false;
         } else true;
         return .{ .file = file, .rows = all, .numbers = if (same) null else now };
     }
@@ -317,20 +386,43 @@ const Trial = struct {
         return .{ .name = "program", .origin = try source.origin(a, x.file, rows) };
     }
 
-    fn follow(x: *const Trial, a: A, m: *const ssa.Module, now: Options) !?struct { image: native.executable.Image, kept: usize } {
-        var s = (try Session.init(a, t.io, x.home, now, @tagName(x.target), x.target.features(), m.personality != null)).?;
+    fn follow(
+        x: *const Trial,
+        a: A,
+        m: *const ssa.Module,
+        now: Options,
+    ) !?struct { image: native.executable.Image, kept: usize } {
+        var s = (try Session.init(
+            a,
+            t.io,
+            x.home,
+            now,
+            @tagName(x.target),
+            x.target.features(),
+            m.personality != null,
+        )).?;
         defer s.deinit();
         const mode: x86.CodegenMode = if (x.target == .x86_64_windows) .native_windows else .native;
         const made = try x86.follow(&s, a, x.team, m, mode, x.target.vectors()) orelse return null;
-        const code = try x86.assemble(a, x.team, &made.module, &made.program, mode, if (made.moves) |*moves| moves else null);
-        return .{ .kept = made.kept, .image = if (x.target == .x86_64_windows) .{ .x86_64_windows = code } else .{ .x86_64_linux = code } };
+        const code = try x86.assemble(
+            a,
+            x.team,
+            &made.module,
+            &made.program,
+            mode,
+            if (made.moves) |*moves| moves else null,
+        );
+        return .{
+            .kept = made.kept,
+            .image = if (x.target == .x86_64_windows) .{ .x86_64_windows = code } else .{ .x86_64_linux = code },
+        };
     }
 };
 
 test "x86 a build that follows the last program gives the program of a build that made all" {
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
-    var storage: std.heap.ArenaAllocator = .init(t.allocator);
+    var storage: heap.ArenaAllocator = .init(t.allocator);
     defer storage.deinit();
     const pool = try WorkPool.init(t.allocator, t.io, 3);
     defer pool.deinit();
@@ -338,24 +430,30 @@ test "x86 a build that follows the last program gives the program of a build tha
     var followed: usize = 0;
     var most: usize = 0;
     for (std.enums.values(Source.Kind), 0..) |kind, k| {
-        errdefer std.debug.print("seed {d}, {t}\n", .{ seed, kind });
-        var random: std.Random.DefaultPrng = .init(3 *% seed +% k);
+        errdefer debug.print("seed {d}, {t}\n", .{ seed, kind });
+        var random: Random.DefaultPrng = .init(3 *% seed +% k);
         const r = random.random();
         var source: Source = try .init(storage.allocator(), r, 300, kind);
         const home = try dir.dir.realPathFileAlloc(t.io, ".", storage.allocator());
         var rows: Rows = .{};
         defer rows.known.deinit(t.allocator);
         for (0..40) |step| {
-            errdefer std.debug.print("step {d}\n", .{step});
-            var arena: std.heap.ArenaAllocator = .init(t.allocator);
+            errdefer debug.print("step {d}\n", .{step});
+            var arena: heap.ArenaAllocator = .init(t.allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            if (step != 0) for (0..if (step % 13 == 12) 120 else 1 + r.uintLessThan(usize, 3)) |_| {
-                source.edit(r);
-                if (step > 5 and r.boolean()) try source.move(r);
-            };
+            if (step != 0) {
+                for (0..if (step % 13 == 12) 120 else 1 + r.uintLessThan(usize, 3)) |_| {
+                    source.edit(r);
+                    if (step > 5 and r.boolean()) try source.move(r);
+                }
+            }
             const m = try source.module(a);
-            const trial: Trial = .{ .home = home, .target = if (kind == .windows) .x86_64_windows else .x86_64_linux, .team = if (step % 2 == 0) .{} else .{ .pool = pool } };
+            const trial: Trial = .{
+                .home = home,
+                .target = if (kind == .windows) .x86_64_windows else .x86_64_linux,
+                .team = if (step % 2 == 0) .{} else .{ .pool = pool },
+            };
             const now = try trial.options(a, &source, &rows);
             const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
             if (try trial.follow(a, &m, now)) |x| {
@@ -370,14 +468,14 @@ test "x86 a build that follows the last program gives the program of a build tha
         }
     }
     // Most edits are small, so few builds are of all.
-    errdefer std.debug.print("seed {d}: {d} builds followed, and one kept {d} functions\n", .{ seed, followed, most });
+    errdefer debug.print("seed {d}: {d} builds followed, and one kept {d} functions\n", .{ seed, followed, most });
     try t.expect(followed > 80 and most > 10);
 }
 
 test "x86 an edit is seen through a function that only passes its call on" {
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const none: Function = .{ .body = .calls, .n = 0, .to = @splat(1), .hint = false, .cold = false, .names = .{} };
@@ -391,27 +489,35 @@ test "x86 an edit is seen through a function that only passes its call on" {
     // The caller changes too while the body in it is another one, which is then as it was at first.
     const Step = struct { body: Body, n: u32 };
     // The second time, the module has the functions the other way round.
-    for (0..2) |k| for ([_]Step{ .{ .body = .same, .n = 0 }, .{ .body = .sum, .n = 0 }, .{ .body = .sum, .n = 5 }, .{ .body = .same, .n = 5 }, .{ .body = .load, .n = 5 } }, 0..) |step, i| {
-        trial.file = @splat(@intCast(k));
-        functions[2].body = step.body;
-        functions[0].n = step.n;
-        const source: Source = try .of(a, &functions, .linux);
-        if (k == 1) std.mem.reverse(u32, source.order[0].items);
-        const m = try source.module(a);
-        const now = try trial.options(a, &source, &rows);
-        const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
-        const image = if (i == 0) try native.build(a, t.io, trial.home, trial.target, &m, &hits, now) else (try trial.follow(a, &m, now)).?.image;
-        try t.expectEqualSlices(u8, fresh, try image.link(a, 0, "program"));
-    };
+    for (0..2) |k| {
+        for ([_]Step{
+            .{ .body = .same, .n = 0 }, .{ .body = .sum, .n = 0 },  .{ .body = .sum, .n = 5 },
+            .{ .body = .same, .n = 5 }, .{ .body = .load, .n = 5 },
+        }, 0..) |step, i| {
+            trial.file = @splat(@intCast(k));
+            functions[2].body = step.body;
+            functions[0].n = step.n;
+            const source: Source = try .of(a, &functions, .linux);
+            if (k == 1) mem.reverse(u32, source.order[0].items);
+            const m = try source.module(a);
+            const now = try trial.options(a, &source, &rows);
+            const fresh = try (try native.emit(a, trial.target, &m, .build)).link(a, 0, "program");
+            const image = if (i == 0)
+                try native.build(a, t.io, trial.home, trial.target, &m, &hits, now)
+            else
+                (try trial.follow(a, &m, now)).?.image;
+            try t.expectEqualSlices(u8, fresh, try image.link(a, 0, "program"));
+        }
+    }
 }
 
 test "x86 a build follows no file that is damaged, of another front end or of another target" {
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var random: std.Random.DefaultPrng = .init(0);
+    var random: Random.DefaultPrng = .init(0);
     var source: Source = try .init(a, random.random(), 200, .windows);
     for (source.functions.items[0..2]) |*f| f.body = .loop;
     var trial: Trial = .{ .home = try dir.dir.realPathFileAlloc(t.io, ".", a), .target = .x86_64_linux };
@@ -433,18 +539,20 @@ test "x86 a build follows no file that is damaged, of another front end or of an
     var files: [2][]const u8 = undefined;
     for (s.paths, &files) |path, *file| file.* = try dir.dir.readFileAlloc(t.io, path, a, .unlimited);
     var refused: usize = 0;
-    for (0..2) |n| for (0..120) |k| {
-        const bad = try a.dupe(u8, files[n]);
-        const at = if (k < 40) k * 8 else random.random().uintLessThan(usize, bad.len);
-        bad[at] ^= @as(u8, 1) << random.random().int(u3);
-        try dir.dir.writeFile(t.io, .{ .sub_path = s.paths[n], .data = if (k % 10 == 9) bad[0..at] else bad });
-        try dir.dir.writeFile(t.io, .{ .sub_path = s.paths[1 - n], .data = files[1 - n] });
-        errdefer std.debug.print("byte {d} of {d} in file {d}\n", .{ at, bad.len, n });
-        if (try trial.follow(a, &m, now)) |x| {
-            try t.expectEqual(1, n);
-            try t.expectEqualSlices(u8, fresh, try x.image.link(a, 0, "program"));
-        } else refused += 1;
-    };
+    for (0..2) |n| {
+        for (0..120) |k| {
+            const bad = try a.dupe(u8, files[n]);
+            const at = if (k < 40) k * 8 else random.random().uintLessThan(usize, bad.len);
+            bad[at] ^= @as(u8, 1) << random.random().int(u3);
+            try dir.dir.writeFile(t.io, .{ .sub_path = s.paths[n], .data = if (k % 10 == 9) bad[0..at] else bad });
+            try dir.dir.writeFile(t.io, .{ .sub_path = s.paths[1 - n], .data = files[1 - n] });
+            errdefer debug.print("byte {d} of {d} in file {d}\n", .{ at, bad.len, n });
+            if (try trial.follow(a, &m, now)) |x| {
+                try t.expectEqual(1, n);
+                try t.expectEqualSlices(u8, fresh, try x.image.link(a, 0, "program"));
+            } else refused += 1;
+        }
+    }
     // Without the second file the first one is still good.
     try t.expectEqual(120, refused);
 
@@ -463,10 +571,17 @@ test "x86 a build follows no file that is damaged, of another front end or of an
 test "x86 a build does not follow an edit after which a call does not fit its callee" {
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var functions: [8]Function = @splat(.{ .body = .calls, .n = 0, .to = @splat(1), .hint = false, .cold = false, .names = .{} });
+    var functions: [8]Function = @splat(.{
+        .body = .calls,
+        .n = 0,
+        .to = @splat(1),
+        .hint = false,
+        .cold = false,
+        .names = .{},
+    });
     functions[1].body = .loop;
     const trial: Trial = .{ .home = try dir.dir.realPathFileAlloc(t.io, ".", a), .target = .x86_64_linux };
     const source: Source = try .of(a, &functions, .linux);

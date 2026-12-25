@@ -1,6 +1,6 @@
-//! Which functions of a module have the same body but for the functions that they call. Generic code gives many: the same
-//! source for two types is often the same instructions. A backend makes the code of such a group once, and each function
-//! gives that code its own callees. The numbers of the callees do not reach the code: see `common.Callees`.
+//! Which functions of a module have the same body but for the functions that they call. Generic code gives many: the
+//! same source for two types is often the same instructions. A backend makes the code of such a group once, and each
+//! function gives that code its own callees. The numbers of the callees do not reach the code: see `common.Callees`.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const general = @import("../fast/general.zig").general;
@@ -58,6 +58,7 @@ pub const Bodies = struct {
             fn print(w: *const @This(), lane: usize, i: usize) void {
                 w.prints[i] = w.lanes[lane].print(Hash, &w.m.functions.items[i]) catch return w.lanes[lane].fail();
             }
+
             fn compare(w: *const @This(), lane: usize, i: usize) void {
                 if (w.group[i] == none or w.first[w.group[i]] == i) return;
                 const all = w.m.functions.items;
@@ -77,10 +78,12 @@ pub const Bodies = struct {
                 continue;
             }
             const slot = if (alone(m, i)) null else try groups.getOrPut(a, key);
-            if (slot) |s| if (s.found_existing) {
-                g.* = s.value_ptr.*;
-                continue;
-            };
+            if (slot) |s| {
+                if (s.found_existing) {
+                    g.* = s.value_ptr.*;
+                    continue;
+                }
+            }
             g.* = @intCast(first.items.len);
             if (slot) |s| s.value_ptr.* = g.*;
             try first.append(a, @intCast(i));
@@ -88,17 +91,21 @@ pub const Bodies = struct {
         work.first = first.items;
         team.each(functions.len, &work, Work.compare);
         for (lanes) |lane| if (lane.failed) return error.OutOfMemory;
-        for (group, 0..) |*g, i| if (g.* == stray) {
-            g.* = @intCast(first.items.len);
-            try first.append(a, @intCast(i));
-        };
+        for (group, 0..) |*g, i| {
+            if (g.* == stray) {
+                g.* = @intCast(first.items.len);
+                try first.append(a, @intCast(i));
+            }
+        }
 
         const uses = try a.alloc(u32, first.items.len);
         errdefer a.free(uses);
         @memset(uses, 0);
-        for (group) |g| if (g != none) {
-            uses[g] += 1;
-        };
+        for (group) |g| {
+            if (g != none) {
+                uses[g] += 1;
+            }
+        }
         return .{ .group = group, .first = try first.toOwnedSlice(a), .uses = uses };
     }
 
@@ -115,6 +122,7 @@ const Printed = struct {
     pub fn hash(_: Printed, key: u64) u64 {
         return key;
     }
+
     pub fn eql(_: Printed, x: u64, y: u64) bool {
         return x == y;
     }
@@ -183,7 +191,14 @@ test "functions are of one group only if their bodies are the same, also when th
     const a = arena.allocator();
     var m: ssa.Module = .{};
     // What each adds to its argument, and which two it calls.
-    const made = [_]struct { u64, u32, u32 }{ .{ 1, 0, 1 }, .{ 2, 0, 1 }, .{ 1, 3, 2 }, .{ 1, 2, 2 }, .{ 2, 5, 0 }, .{ 1, 4, 4 } };
+    const made = [_]struct { u64, u32, u32 }{
+        .{ 1, 0, 1 },
+        .{ 2, 0, 1 },
+        .{ 1, 3, 2 },
+        .{ 1, 2, 2 },
+        .{ 2, 5, 0 },
+        .{ 1, 4, 4 },
+    };
     for (made) |x| {
         var b = try ssa.SsaBuilder.init(a, "", &.{.u64}, .u64);
         defer b.deinit();
@@ -197,7 +212,9 @@ test "functions are of one group only if their bodies are the same, also when th
         fn init(_: u64) @This() {
             return .{};
         }
+
         pub fn update(_: *@This(), _: []const u8) void {}
+
         fn final(_: @This()) u64 {
             return 0;
         }

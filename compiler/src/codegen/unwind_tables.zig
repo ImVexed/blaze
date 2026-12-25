@@ -6,6 +6,7 @@ const common = @import("common.zig");
 const Landing = common.Landing;
 const Team = @import("../fast/team.zig").Team;
 const general = @import("../fast/general.zig").general;
+const math = std.math;
 const Bytes = std.ArrayListUnmanaged(u8);
 const A = std.mem.Allocator;
 
@@ -19,11 +20,13 @@ pub const Frame = struct {
     len: u8 = 0,
 
     pub const Saved = struct { reg: u8, below: u32 };
+
     /// `reg` lies `below` bytes under the end of the caller's stack.
     pub fn keep(f: *Frame, reg: u8, below: u32) void {
         f.saved[f.len] = .{ .reg = reg, .below = below };
         f.len += 1;
     }
+
     /// `reg` lies at `base + at`.
     pub fn save(f: *Frame, reg: u8, at: u32) void {
         f.keep(reg, f.size - at);
@@ -94,38 +97,53 @@ const Out = struct {
     fn at(o: Out) usize {
         return o.base + o.bytes.items.len;
     }
+
     fn byte(o: Out, value: u8) !void {
         try o.bytes.append(o.a, value);
     }
+
     fn number(o: Out, value: u32) !void {
         var rest = value;
         while (rest >= 0x80) : (rest >>= 7) try o.byte(@as(u8, @truncate(rest)) | 0x80);
         try o.byte(@intCast(rest));
     }
+
     fn word(o: Out, value: u32) !void {
         try o.bytes.appendSlice(o.a, &std.mem.toBytes(std.mem.nativeToLittle(u32, value)));
     }
+
     fn relative(o: Out, target: usize) Error!void {
         const delta = @as(i64, @intCast(target)) - @as(i64, @intCast(o.at()));
-        try o.word(@bitCast(std.math.cast(i32, delta) orelse return error.AdrOutOfRange));
+        try o.word(@bitCast(math.cast(i32, delta) orelse return error.AdrOutOfRange));
     }
+
     fn pad(o: Out, alignment: usize) !void {
         while (o.at() % alignment != 0) try o.byte(cfa.nop);
     }
+
     /// A record starts with its length, which `close` fills in.
     fn open(o: Out) !usize {
         try o.word(0);
         return o.bytes.items.len;
     }
+
     fn close(o: Out, start: usize) !void {
         try o.pad(4);
         std.mem.writeInt(u32, o.bytes.items[start - 4 ..][0..4], @intCast(o.bytes.items.len - start), .little);
     }
 };
 
-/// Appends the tables to `bytes`, whose first byte lies at `base` in the image. `personality` is the function
-/// that the unwinder asks about a frame with landing pads. The functions are in order, in parts of a size for one worker.
-pub fn write(a: A, team: Team, bytes: *Bytes, base: u32, machine: Machine, personality: u32, functions: []const []const Function) Error!Tables {
+/// Appends the tables to `bytes`, whose first byte lies at `base` in the image. `personality` is the function that the
+/// unwinder asks about a frame with landing pads. The functions are in order, in parts of a size for one worker.
+pub fn write(
+    a: A,
+    team: Team,
+    bytes: *Bytes,
+    base: u32,
+    machine: Machine,
+    personality: u32,
+    functions: []const []const Function,
+) Error!Tables {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const parts = try scratch.allocator().alloc(Part, functions.len);
@@ -150,8 +168,8 @@ pub fn write(a: A, team: Team, bytes: *Bytes, base: u32, machine: Machine, perso
     w.landing = if (out.pads) try shared(w.image, machine, personality) else w.plain;
     try w.all(team, .frames);
     try w.image.word(0);
-    out.frames = std.math.cast(u32, w.start) orelse return error.AdrOutOfRange;
-    out.len = std.math.cast(u32, w.image.at() - w.start) orelse return error.AdrOutOfRange;
+    out.frames = math.cast(u32, w.start) orelse return error.AdrOutOfRange;
+    out.len = math.cast(u32, w.image.at() - w.start) orelse return error.AdrOutOfRange;
     return out;
 }
 
@@ -225,17 +243,19 @@ const Writer = struct {
             .sites => {
                 var scratch: Bytes = .empty;
                 defer scratch.deinit(general);
-                for (part.functions, part.sites) |f, *at| if (f.landings.len != 0) {
-                    if (f.frame == null) return error.InvalidLanding;
-                    part.pads = true;
-                    at.* = std.math.cast(u32, o.at()) orelse return error.AdrOutOfRange;
-                    try callSites(o, &scratch, w.machine.unit, f);
-                };
+                for (part.functions, part.sites) |f, *at| {
+                    if (f.landings.len != 0) {
+                        if (f.frame == null) return error.InvalidLanding;
+                        part.pads = true;
+                        at.* = math.cast(u32, o.at()) orelse return error.AdrOutOfRange;
+                        try callSites(o, &scratch, w.machine.unit, f);
+                    }
+                }
             },
             .frames => for (part.functions, part.entries, part.sites) |f, *entry, site| {
                 entry.* = .{ .function = f.start, .at = null };
                 const frame = f.frame orelse continue;
-                entry.at = std.math.cast(u32, o.at() - w.start) orelse return error.AdrOutOfRange;
+                entry.at = math.cast(u32, o.at() - w.start) orelse return error.AdrOutOfRange;
                 try w.entryOf(o, f, frame, site);
             },
         }

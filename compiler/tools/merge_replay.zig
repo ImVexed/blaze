@@ -4,35 +4,45 @@
 //! the index and the checkout alone. Replay covers merges reachable from all refs.
 const std = @import("std");
 const S = []const u8;
+const Io = std.Io;
+const mem = std.mem;
 const Git = struct {
-    a: std.mem.Allocator,
-    io: std.Io,
+    a: mem.Allocator,
+    io: Io,
     repo: S,
     attributes: S,
 
     fn run(g: Git, argv: []const S, allow_conflict: bool) !std.process.RunResult {
         const result = try std.process.run(g.a, g.io, .{ .argv = argv, .cwd = .{ .path = g.repo } });
-        if (result.stderr.len != 0) try std.Io.File.stderr().writeStreamingAll(g.io, result.stderr);
+        if (result.stderr.len != 0) try Io.File.stderr().writeStreamingAll(g.io, result.stderr);
         if (result.term != .exited) return error.GitInterrupted;
         if (result.term.exited != 0 and !(allow_conflict and result.term.exited == 1)) return error.GitFailed;
         return result;
     }
 
     fn read(g: Git, argv: []const S) !S {
-        return std.mem.trimEnd(u8, (try g.run(argv, false)).stdout, "\n");
+        return mem.trimEnd(u8, (try g.run(argv, false)).stdout, "\n");
     }
 
-    fn replay(g: Git, out: *std.Io.Writer, row: S) !enum { same, conflict, different } {
-        var ids = std.mem.tokenizeScalar(u8, row, ' ');
+    fn replay(g: Git, out: *Io.Writer, row: S) !enum { same, conflict, different } {
+        var ids = mem.tokenizeScalar(u8, row, ' ');
         const commit = ids.next() orelse return error.MissingCommit;
         const expected = ids.next() orelse return error.MissingTree;
         var left = ids.next() orelse return error.MissingParent;
         while (ids.next()) |right| {
             const result = try g.run(&.{
-                "git",        "-c",           g.attributes,                  "-c", "merge.blaze.driver=blaze merge-driver %O %A %B %P",
-                "merge-tree", "--write-tree", "--allow-unrelated-histories", left, right,
+                "git",
+                "-c",
+                g.attributes,
+                "-c",
+                "merge.blaze.driver=blaze merge-driver %O %A %B %P",
+                "merge-tree",
+                "--write-tree",
+                "--allow-unrelated-histories",
+                left,
+                right,
             }, true);
-            var lines = std.mem.tokenizeScalar(u8, result.stdout, '\n');
+            var lines = mem.tokenizeScalar(u8, result.stdout, '\n');
             const tree = lines.next() orelse return error.MissingMergeTree;
             const conflict = result.term.exited == 1;
             if (!conflict and ids.peek() != null) {
@@ -45,7 +55,7 @@ const Git = struct {
                 });
                 continue;
             }
-            if (!conflict and std.mem.eql(u8, tree, expected)) return .same;
+            if (!conflict and mem.eql(u8, tree, expected)) return .same;
             try out.print("{s} {s}\n", .{ commit, if (conflict) "conflict" else "different" });
             const paths = try g.read(&.{
                 "git", "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", expected, tree,
@@ -62,23 +72,23 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len != 2) {
-        try std.Io.File.stderr().writeStreamingAll(init.io, "usage: merge_replay REPOSITORY\n");
+        try Io.File.stderr().writeStreamingAll(init.io, "usage: merge_replay REPOSITORY\n");
         return error.ExpectedRepository;
     }
-    const path = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".gitattributes", a);
+    const path = try Io.Dir.cwd().realPathFileAlloc(init.io, ".gitattributes", a);
     var git: Git = .{
         .a = a,
         .io = init.io,
         .repo = args[1],
-        .attributes = try std.mem.concat(a, u8, &.{ "core.attributesFile=", path }),
+        .attributes = try mem.concat(a, u8, &.{ "core.attributesFile=", path }),
     };
     const history = try git.read(&.{
         "git", "log", "--all", "--merges", "--no-show-signature", "--format=%H %T %P",
     });
     var buffer: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    var stdout = Io.File.stdout().writerStreaming(init.io, &buffer);
     const out = &stdout.interface;
-    var rows = std.mem.tokenizeScalar(u8, history, '\n');
+    var rows = mem.tokenizeScalar(u8, history, '\n');
     var same: usize = 0;
     var conflict: usize = 0;
     var different: usize = 0;

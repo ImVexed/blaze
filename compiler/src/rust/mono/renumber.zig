@@ -1,5 +1,5 @@
-//! Gives the parts of a program the numbers and places that a walk of the whole program gives them, where they were made
-//! in another order, or where nobody asks for some of them any more.
+//! Gives the parts of a program the numbers and places that a walk of the whole program gives them, where they were
+//! made in another order, or where nobody asks for some of them any more.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const requests = @import("../code/requests.zig");
@@ -11,13 +11,24 @@ const Area = ssa.numbers.Area;
 
 pub const gone = Notes.none;
 
-fn areaOf(a: A, all: []const Piece, own: []const Notes.Piece, places: []const u32, first: u32, global: bool) A.Error!Area {
+fn areaOf(
+    a: A,
+    all: []const Piece,
+    own: []const Notes.Piece,
+    places: []const u32,
+    first: u32,
+    global: bool,
+) A.Error!Area {
     var runs: std.ArrayList(Area.Run) = .empty;
     try runs.append(a, .{ .from = 0, .end = first, .to = 0 });
     for (all, own, places) |x, said, to| {
         if (x.global != global or !said.own) continue;
         const last = &runs.items[runs.items.len - 1];
-        if (if (to == gone) last.to == gone else last.to != gone and to -% x.at == last.to -% last.from) last.end = x.at + x.len else try runs.append(a, .{ .from = x.at, .end = x.at + x.len, .to = to });
+        if (if (to == gone) last.to == gone else last.to != gone and to -% x.at == last.to -% last.from) {
+            last.end = x.at + x.len;
+        } else {
+            try runs.append(a, .{ .from = x.at, .end = x.at + x.len, .to = to });
+        }
     }
     return .{ .runs = runs.items };
 }
@@ -72,9 +83,11 @@ pub const Map = struct {
         var n: usize = 0;
         for (numbers) |x| n += @intFromBool(x != gone);
         const out = try a.alloc(u32, n);
-        for (numbers, 0..) |x, i| if (x != gone) {
-            out[x] = @intCast(i);
-        };
+        for (numbers, 0..) |x, i| {
+            if (x != gone) {
+                out[x] = @intCast(i);
+            }
+        }
         return out;
     }
 
@@ -85,6 +98,7 @@ pub const Map = struct {
         for (m.numbers.threads) |x| there += @intFromBool(x != gone);
         return there + (n - @as(u32, @intCast(m.numbers.threads.len)));
     }
+
     fn known(n: u32) ?u32 {
         return if (n == gone) null else n;
     }
@@ -130,6 +144,7 @@ pub const Map = struct {
             i += 16;
         }
     }
+
     /// What names a part of a program: the first two in `aux`, the others in `lhs`.
     const naming = [_]ssa.Op{ .call, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr };
 
@@ -161,12 +176,23 @@ pub const Map = struct {
 
     /// Fills `out` with what `from` has, but for the functions. `threads_end` is where the thread-locals of `from` end,
     /// after which it can have more data.
-    pub fn data(m: *const Map, a: A, scratch: A, from: anytype, own: []const Notes.Piece, threads_end: u32, out: *ssa.Module) !void {
+    pub fn data(
+        m: *const Map,
+        a: A,
+        scratch: A,
+        from: anytype,
+        own: []const Notes.Piece,
+        threads_end: u32,
+        out: *ssa.Module,
+    ) !void {
         out.word = from.word;
         out.sections = try from.sections.clone(a);
         const pieces = try order(scratch, m.pieces);
         try out.pieces.resize(a, pieces.len);
-        for ([_]*std.ArrayListUnmanaged(u8){ &out.rodata, &out.globals }, [_][]const u8{ from.rodata.items, from.globals.items }, m.ends, m.first) |to, old, end, first| {
+        for ([_]*std.ArrayListUnmanaged(u8){
+            &out.rodata,
+            &out.globals,
+        }, [_][]const u8{ from.rodata.items, from.globals.items }, m.ends, m.first) |to, old, end, first| {
             try to.resize(a, end);
             // The bytes that no piece has are zeros.
             @memset(to.items[first..], 0);
@@ -177,7 +203,10 @@ pub const Map = struct {
             to.at = m.places[i];
             if (!own[i].own) continue;
             const x = &from.pieces.items[i];
-            const old, const new = if (x.global) .{ from.globals.items, out.globals.items } else .{ from.rodata.items, out.rodata.items };
+            const old, const new = if (x.global)
+                .{ from.globals.items, out.globals.items }
+            else
+                .{ from.rodata.items, out.rodata.items };
             @memcpy(new[to.at..][0..x.len], old[x.at..][0..x.len]);
         }
         const alignments = Notes.alignments(out.pieces.items, out.sections.items, .{});
@@ -194,17 +223,28 @@ pub const Map = struct {
         });
         sort(out.vtable_entries.items, "rodata_offset");
         try out.fixed.ensureTotalCapacity(a, from.fixed.items.len);
-        for (from.fixed.items) |x| out.fixed.appendAssumeCapacity(.{ .at = m.numbers.globals.within(x.at) orelse continue, .len = x.len });
+        for (from.fixed.items) |x| {
+            out.fixed.appendAssumeCapacity(.{ .at = m.numbers.globals.within(x.at) orelse continue, .len = x.len });
+        }
         sort(out.fixed.items, "at");
         try m.pointers(a, scratch, from, threads_end, out);
         try out.definitions.ensureTotalCapacity(a, from.definitions.items.len);
-        for (from.definitions.items) |x| out.definitions.appendAssumeCapacity(.{ .sym = known(m.numbers.symbols[x.sym]) orelse return error.Gone, .at = switch (x.at) {
-            .code => |c| .{ .code = .{ .function = known(m.numbers.functions[c.function]) orelse return error.Gone, .offset = c.offset } },
-            .global => |at| .{ .global = m.numbers.globals.any(at) orelse return error.Gone },
-        } });
+        for (from.definitions.items) |x| {
+            out.definitions.appendAssumeCapacity(.{
+                .sym = known(m.numbers.symbols[x.sym]) orelse return error.Gone,
+                .at = switch (x.at) {
+                    .code => |c| .{ .code = .{
+                        .function = known(m.numbers.functions[c.function]) orelse return error.Gone,
+                        .offset = c.offset,
+                    } },
+                    .global => |at| .{ .global = m.numbers.globals.any(at) orelse return error.Gone },
+                },
+            });
+        }
         // One that no landing pad asks for any more would not be there.
         out.personality = if (from.personality) |n| known(m.numbers.functions[n]) else null;
     }
+
     /// Lays the thread-locals out again.
     fn threadsOf(m: *const Map, a: A, scratch: A, from: anytype, end: u32, out: *ssa.Module) !void {
         const block = from.threads;
@@ -214,17 +254,21 @@ pub const Map = struct {
         for (block.offsets, block.shapes, 0..) |offset, shape, i| {
             const at = m.thread(@intCast(i)) orelse continue;
             n += 1;
-            const bytes = if (block.at + offset + shape.len <= end and shape.len != 0) from.globals.items[block.at + offset ..][0..shape.len] else blk: {
+            const bytes = if (block.at + offset + shape.len <= end and shape.len != 0)
+                from.globals.items[block.at + offset ..][0..shape.len]
+            else blk: {
                 const zeros = try scratch.alloc(u8, shape.len);
                 @memset(zeros, 0);
                 break :blk zeros;
             };
             const first = std.sort.partitionPoint(ssa.DataPointer, from.data_pointers.items, block.at + offset, below);
-            const linked = first != from.data_pointers.items.len and from.data_pointers.items[first].at < block.at + offset + shape.len;
+            const linked = first != from.data_pointers.items.len and
+                from.data_pointers.items[first].at < block.at + offset + shape.len;
             images[at] = .{ .bytes = bytes, .alignment = shape.alignment, .linked = linked };
         }
         return out.placeThreads(a, images[0..n]);
     }
+
     fn below(at: u32, x: ssa.DataPointer) bool {
         return x.at < at;
     }
@@ -248,7 +292,10 @@ pub const Map = struct {
                     }
                 }.before) - 1;
                 const old = by_place[at];
-                to.at = out.threads.at + out.threads.offsets[m.thread(old) orelse continue] + (x.at - block.at - block.offsets[old]);
+                to.at = out.threads.at + out.threads.offsets[
+                    m.thread(old) orelse
+                        continue
+                ] + (x.at - block.at - block.offsets[old]);
             } else to.at = m.numbers.globals.within(x.at) orelse continue;
             switch (to.target) {
                 .function => |*n| n.* = known(m.numbers.functions[n.*]) orelse return error.Gone,

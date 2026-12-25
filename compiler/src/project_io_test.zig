@@ -7,6 +7,7 @@ const Failure = @import("store/fail_io.zig").Failure;
 const graph = @import("rust/package/mod.zig");
 const lock = @import("rust/package/project_lock.zig");
 const Package = @import("rust/package/model.zig").Package;
+const heap = std.heap;
 
 const manifest = "name: \"example\"";
 const old = "dep 0.1.0 " ++ @as([64]u8, @splat('0')) ++ "\n";
@@ -24,7 +25,7 @@ fn fallsBack(f: Failure) bool {
 fn openProject(io: Io, failure: ?Failure) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -46,7 +47,7 @@ test "failed project.bl creation leaves conversion retryable" {
 fn writeProject(io: Io, failure: ?Failure) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -66,7 +67,7 @@ test "blaze.lock keeps the old file on failed hashing or publication" {
 fn writeLock(io: Io, failure: ?Failure) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDir(t.io, "dep", .default_dir);
@@ -97,7 +98,7 @@ test "blaze.lock preferences distinguish a missing lock from a failed read" {
 fn readLock(io: Io, failure: ?Failure) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);

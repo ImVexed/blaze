@@ -3,6 +3,7 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const Str = []const u8;
+const mem = std.mem;
 
 pub const Text = struct {
     pub const unsaved = .{ "bytes", "placed" };
@@ -15,8 +16,8 @@ pub const Text = struct {
     lines: []const u32,
     /// The bytes that continue a character.
     rest: []const u32,
-    /// Set once somebody but those of `Crate.lines` asked for a line or column, so an answer can follow from where a token
-    /// stands. Null in an image.
+    /// Set once somebody but those of `Crate.lines` asked for a line or column, so an answer can follow from where a
+    /// token stands. Null in an image.
     placed: ?*std.atomic.Value(bool) = null,
     /// It is only of the tokens that a macro made from a literal in the file.
     part: bool = false,
@@ -32,7 +33,7 @@ pub const Text = struct {
         lines[0] = 0;
         var at: usize = 0;
         for (lines[1..]) |*start| {
-            at = std.mem.findScalarPos(u8, bytes, at, '\n').? + 1;
+            at = mem.findScalarPos(u8, bytes, at, '\n').? + 1;
             start.* = @intCast(at);
         }
         var rest: std.ArrayList(u32) = .empty;
@@ -51,12 +52,20 @@ pub const Text = struct {
         }
         const placed = try a.create(std.atomic.Value(bool));
         placed.* = .init(false);
-        return .{ .file = file, .len = len, .bytes = bytes, .lines = lines, .rest = try rest.toOwnedSlice(a), .placed = placed };
+        return .{
+            .file = file,
+            .len = len,
+            .bytes = bytes,
+            .lines = lines,
+            .rest = try rest.toOwnedSlice(a),
+            .placed = placed,
+        };
     }
 
-    /// Two files with the same have each token, each line and each column at the same place. `starts` are those of its tokens.
+    /// Two files with the same have each token, each line and each column at the same place. `starts` are those of its
+    /// tokens.
     pub fn tokensOf(t: *const Text, starts: anytype) u128 {
-        return digestOf(&.{ std.mem.asBytes(&t.len), std.mem.sliceAsBytes(t.lines), std.mem.sliceAsBytes(t.rest), starts.bytes() });
+        return digestOf(&.{ mem.asBytes(&t.len), mem.sliceAsBytes(t.lines), mem.sliceAsBytes(t.rest), starts.bytes() });
     }
 
     /// How many of `list`, which rises, are at most `at`.
@@ -79,6 +88,7 @@ pub const Text = struct {
     }
 
     pub const At = struct { line: u32, column: u32 };
+
     /// Both from 1; columns count characters.
     pub fn place(t: *const Text, offset: u32) At {
         t.asked();
@@ -107,7 +117,7 @@ pub fn digestOf(all: []const Str) u128 {
     for (&out, 0..) |*to, seed| {
         var h: std.hash.Wyhash = .init(seed);
         for (all) |x| {
-            h.update(std.mem.asBytes(&x.len));
+            h.update(mem.asBytes(&x.len));
             h.update(x);
         }
         to.* = h.final();
@@ -122,7 +132,11 @@ test "rust.names source line offsets across streaming blocks and an incomplete t
     var bytes: [32769]u8 = @splat('x');
     for ([_]usize{ 0, 63, 64, 127, 128, 191, 192, 255, 256, 16383, 16384, 32767, 32768 }) |i| bytes[i] = '\n';
     const text = try Text.of(arena.allocator(), "f", &bytes);
-    try t.expectEqualSlices(u32, &.{ 0, 1, 64, 65, 128, 129, 192, 193, 256, 257, 16384, 16385, 32768, 32769 }, text.lines);
+    try t.expectEqualSlices(
+        u32,
+        &.{ 0, 1, 64, 65, 128, 129, 192, 193, 256, 257, 16384, 16385, 32768, 32769 },
+        text.lines,
+    );
 }
 
 test "rust.names the text of a file gives the line and column of any offset" {

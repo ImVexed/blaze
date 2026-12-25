@@ -1,6 +1,6 @@
 //! Where the instances of a program's own crates lie between two builds: see `rust/kept.zig`. One file for each
-//! program, and one for what was made since, among a fixed number that programs share, so they need no cleaning. One that
-//! finds another's starts from nothing.
+//! program, and one for what was made since, among a fixed number that programs share, so they need no cleaning. One
+//! that finds another's starts from nothing.
 const std = @import("std");
 const builtin = @import("builtin");
 const session = @import("../rust/session.zig");
@@ -18,6 +18,7 @@ const sources = @import("sources");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
+const mem = std.mem;
 
 /// For the programs of one build, one after the other.
 pub const Shelf = struct {
@@ -38,16 +39,25 @@ pub const Shelf = struct {
 
     /// Null where nobody says what the package is made from.
     /// `linked` is of what the program links beside its own code.
-    pub fn open(s: *Shelf, a: A, backing: A, db: *session.Database, root: *const names.Crate, product: *const mono.Product, linked: [32]u8, team: Team) !?Place {
+    pub fn open(
+        s: *Shelf,
+        a: A,
+        backing: A,
+        db: *session.Database,
+        root: *const names.Crate,
+        product: *const mono.Product,
+        linked: [32]u8,
+        team: Team,
+    ) !?Place {
         const from = s.own.place orelse return null;
         // Who is the last reader of a body frees it, so its instances are made one by one.
         if (db.passing) |p| if (p.until == .readers) return null;
         var h = Blake3.init(.{});
         h.update("instances 2");
         h.update(&from.name);
-        h.update(std.mem.asBytes(&@as(u64, root.options.name.len)));
+        h.update(mem.asBytes(&@as(u64, root.options.name.len)));
         h.update(root.options.name);
-        h.update(std.mem.asBytes(&@as(u32, @backingInt(root.options.id))));
+        h.update(mem.asBytes(&@as(u32, @backingInt(root.options.id))));
         h.update(if (product.target) |t| @tagName(t) else "");
         h.update(&.{ @backingInt(try root.options.panics()), @intFromBool(db.obligations) });
         var name: verdicts.Key = undefined;
@@ -62,15 +72,32 @@ pub const Shelf = struct {
         comptime std.debug.assert(slots == 1 << 8);
         try s.maps.ensureUnusedCapacity(a, 2);
         var files: Kept.Files = @splat(&.{});
-        for (&files, 0..) |*to, i| if (try publication.map(s.io, Io.Dir.cwd(), try fileOf(a, path, @intCast(i)))) |memory| {
-            s.maps.appendAssumeCapacity(memory);
-            to.* = memory;
-        };
+        for (&files, 0..) |*to, i| {
+            if (try publication.map(s.io, Io.Dir.cwd(), try fileOf(a, path, @intCast(i)))) |memory| {
+                s.maps.appendAssumeCapacity(memory);
+                to.* = memory;
+            }
+        }
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
         const kept = try Kept.open(a, backing, db, &s.past.?, key, files, team);
-        s.shared.join(kept, .{ .target = product.target, .panic = try root.options.panics(), .code = true, .obligations = db.obligations });
+        s.shared.join(kept, .{
+            .target = product.target,
+            .panic = try root.options.panics(),
+            .code = true,
+            .obligations = db.obligations,
+        });
         h = .init(.{});
-        for ([_][]const u8{ "program 1", heap_image.layout_rules, std.mem.asBytes(&comptime @import("../fast/shape.zig").all(&.{Program})), &key, &kept.reuse.key, &linked, &.{@intFromBool(product.test_child)} }) |x| h.update(x);
+        for ([_][]const u8{
+            "program 1",
+            heap_image.layout_rules,
+            mem.asBytes(&comptime @import("../fast/shape.zig").all(&.{Program})),
+            &key,
+            &kept.reuse.key,
+            &linked,
+            &.{@intFromBool(product.test_child)},
+        }) |x| {
+            h.update(x);
+        }
         for (product.roots) |x| {
             h.update(x.name);
             h.update("\x00");
@@ -87,12 +114,13 @@ pub const Shelf = struct {
         if (p.last) |x| kept.last = x.root;
         return p;
     }
+
     fn programOf(a: A, path: []const u8) ![]const u8 {
-        return std.mem.concat(a, u8, &.{ path, "-program" });
+        return mem.concat(a, u8, &.{ path, "-program" });
     }
 
     fn fileOf(a: A, path: []const u8, n: u1) ![]const u8 {
-        return if (n == 0) path else std.mem.concat(a, u8, &.{ path, "-since" });
+        return if (n == 0) path else mem.concat(a, u8, &.{ path, "-since" });
     }
 
     /// After the program is linked, or was refused. Null for `product` if it was.
@@ -107,7 +135,12 @@ pub const Shelf = struct {
         const n = p.kept.choice();
         var timer = @import("../accel/platform.zig").Timer.start();
         const rewritten: [2]bool = .{ n == 0, n != null };
-        var program = if (builtin.os.tag == .windows) null else if (p.kept.followed == null) try last.capture(p.kept, a, made, rewritten) else p.kept.next;
+        var program = if (builtin.os.tag == .windows)
+            null
+        else if (p.kept.followed == null)
+            try last.capture(p.kept, a, made, rewritten)
+        else
+            p.kept.next;
         if (program) |*x| {
             p.kept.numbers = x.id;
             p.kept.root = x.root;
@@ -116,14 +149,35 @@ pub const Shelf = struct {
         timer.lap("last capture");
         const written = try p.kept.save(a);
         if (written) |left| {
-            try publication.write(s.io, Io.Dir.cwd(), try fileOf(a, p.path, left.file), left.parts, .{ .kind = .private, .make_path = true });
-            if (left.file == 0) Io.Dir.cwd().deleteFile(s.io, try fileOf(a, p.path, 1)) catch |err| if (err != error.FileNotFound) return err;
+            try publication.write(s.io, Io.Dir.cwd(), try fileOf(a, p.path, left.file), left.parts, .{
+                .kind = .private,
+                .make_path = true,
+            });
+            if (left.file == 0) {
+                Io.Dir.cwd().deleteFile(s.io, try fileOf(a, p.path, 1)) catch |err|
+                    if (err != error.FileNotFound) return err;
+            }
         }
         made.standing = try last.standingIn(p.kept, a, made, written);
-        if (program) |*x| if (p.kept.followed == null) try last.locateRows(p.kept, a, x, if (written) |left| left.rows else null);
+        if (program) |*x| {
+            if (p.kept.followed == null) try last.locateRows(p.kept, a, x, if (written) |left| left.rows else null);
+        }
         timer.lap("kept save");
         var strange: ?anyerror = null;
-        if (program) |*x| _ = try Image.save({}, &strange, &.{}, p.kept.backing, s.io, Io.Dir.cwd(), try programOf(a, p.path), p.key, x, 0);
+        if (program) |*x| {
+            _ = try Image.save(
+                {},
+                &strange,
+                &.{},
+                p.kept.backing,
+                s.io,
+                Io.Dir.cwd(),
+                try programOf(a, p.path),
+                p.key,
+                x,
+                0,
+            );
+        }
         timer.lap("last save");
     }
 };

@@ -1,11 +1,10 @@
-//! What the last program has, by name. A queue that makes only what an edit asks for looks here before it gives a number
-//! or a place to anything: what the last program has too keeps what it has there, and the rest comes after all of that.
-//! `renumber.zig` then puts everything where a walk of the whole program would.
+//! What the last program has, by name. A queue that makes only what an edit asks for looks here before it gives a
+//! number or a place to anything: what the last program has too keeps what it has there, and the rest comes after all
+//! of that. `renumber.zig` then puts everything where a walk of the whole program would.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
-const constants = @import("constants.zig");
 const requests = @import("requests.zig");
 const Quick = @import("../types/digest.zig").Quick;
 const A = std.mem.Allocator;
@@ -60,6 +59,7 @@ pub const Parts = struct {
         out.functions = functions.items;
         return out;
     }
+
     /// All but the functions. `already`: how many of each kind the queue began with.
     pub fn beside(queue: anytype, already: [requests.kinds]u32) !Parts {
         const a = queue.a;
@@ -70,28 +70,43 @@ pub const Parts = struct {
         // A foreign one can stand for one that the program has.
         for ([_]bool{ true, false }) |foreign| {
             var known = pool.statics.iterator();
-            while (known.next()) |e| if (pool.numbered.get(e.value_ptr.*)) |n| if (n >= old and (queue.q.node(e.key_ptr.*).item_static.value == .none) == foreign) {
-                statics[n - old] = e.key_ptr.*;
-            };
+            while (known.next()) |e| {
+                if (pool.numbered.get(e.value_ptr.*)) |n| {
+                    if (n >= old and (queue.q.node(e.key_ptr.*).item_static.value == .none) == foreign) {
+                        statics[n - old] = e.key_ptr.*;
+                    }
+                }
+            }
         }
         // One that is new is refused.
         const threads = try a.alloc(Def, pool.thread_images.items.len);
         var locals = pool.threads.iterator();
-        while (locals.next()) |e| if (e.value_ptr.number < threads.len) {
-            threads[e.value_ptr.number] = e.key_ptr.*;
-        };
+        while (locals.next()) |e| {
+            if (e.value_ptr.number < threads.len) {
+                threads[e.value_ptr.number] = e.key_ptr.*;
+            }
+        }
         const first = already[@backingInt(Kind.wanted)];
         const wanted = try a.alloc(Wanted, pool.log.wanted - first);
         @memset(wanted, .{ .function = T.unit, .to = .{ .rodata = 0 } });
         var addressed = pool.functions.iterator();
-        while (addressed.next()) |e| if (pool.numbered.get(e.value_ptr.*)) |n| if (n >= first) {
-            wanted[n - first] = .{ .function = e.key_ptr.*, .to = try queue.ids.get(e.key_ptr.*).?.dataAddress() };
-        };
+        while (addressed.next()) |e| {
+            if (pool.numbered.get(e.value_ptr.*)) |n| {
+                if (n >= first) {
+                    wanted[n - first] = .{
+                        .function = e.key_ptr.*,
+                        .to = try queue.ids.get(e.key_ptr.*).?.dataAddress(),
+                    };
+                }
+            }
+        }
         var tables: std.ArrayList(Table) = .empty;
         var each = queue.dispatch.vtables.tables.valueIterator();
         while (each.next()) |t| {
             const piece = pool.pieces.get(.{ .offset = t.span().offset, .global = 0 }).?;
-            if (piece >= already[@backingInt(Kind.piece)]) try tables.append(a, .{ .source = t.key.source, .interface = t.key.interface, .piece = piece });
+            if (piece >= already[@backingInt(Kind.piece)]) {
+                try tables.append(a, .{ .source = t.key.source, .interface = t.key.interface, .piece = piece });
+            }
         }
         std.mem.sort(Table, tables.items, {}, struct {
             fn before(_: void, x: Table, y: Table) bool {
@@ -111,18 +126,28 @@ pub const Machines = struct {
         var assembled = queue.assembled.valueIterator();
         while (assembled.next()) |key| {
             const it = queue.ids.get(key.*).?;
-            try out.by_number.put(queue.scratch, it.id, .{ .text = .{ .machine = queue.howOf(queue.jobs.items[it.id]).machine orelse continue, .signature = it.signature.term } });
+            try out.by_number.put(queue.scratch, it.id, .{ .text = .{
+                .machine = queue.howOf(queue.jobs.items[it.id]).machine orelse continue,
+                .signature = it.signature.term,
+            } });
         }
         var made = queue.globals.made.iterator();
-        while (made.next()) |e| try out.by_number.put(queue.scratch, e.value_ptr.*, .{ .part = .{ .of = queue.globals.blocks.items[e.key_ptr.block].def, .n = e.key_ptr.part } });
+        while (made.next()) |e| {
+            try out.by_number.put(queue.scratch, e.value_ptr.*, .{ .part = .{
+                .of = queue.globals.blocks.items[e.key_ptr.block].def,
+                .n = e.key_ptr.part,
+            } });
+        }
         return out;
     }
+
     pub fn is(m: *const Machines, queue: anytype, i: u32) Is {
         const job = queue.jobs.items[i];
         const how = queue.howOf(job);
         if (how.shim != null) return .{ .shim = job.key };
         if (how.bounds != null) return .bounds;
-        return m.by_number.get(i) orelse if (queue.ts.get(job.key).fn_def.def.isMade()) .nameless else .{ .item = job.key };
+        return m.by_number.get(i) orelse
+            if (queue.ts.get(job.key).fn_def.def.isMade()) .nameless else .{ .item = job.key };
     }
 };
 
@@ -144,7 +169,12 @@ pub const Namer = struct {
             .text => |x| {
                 const m = x.machine;
                 h.wide(try n.type(n.of, x.signature) orelse return null);
-                for ([_]u64{ m.alignment, @intFromBool(m.vendor), @backingInt(m.touches), m.text[0], m.text[1], @intFromBool(m.one != null) }) |w| h.word(w);
+                for ([_]u64{
+                    m.alignment, @intFromBool(m.vendor), @backingInt(m.touches),
+                    m.text[0],   m.text[1],              @intFromBool(m.one != null),
+                }) |w| {
+                    h.word(w);
+                }
                 h.bytes(m.code);
             },
             .part => |x| {
@@ -155,6 +185,7 @@ pub const Namer = struct {
         }
         return h.end();
     }
+
     fn table(n: Namer, source: T, interface: T) A.Error!?u128 {
         var h: Quick = .{};
         for ([_]T{ source, interface }) |t| h.wide(try n.type(n.of, t) orelse return null);
@@ -162,8 +193,8 @@ pub const Namer = struct {
     }
 };
 
-/// The names of all that the notes on a program give a number to, but for the kept instances. Zero for what nobody can ask
-/// for by a name.
+/// The names of all that the notes on a program give a number to, but for the kept instances. Zero for what nobody can
+/// ask for by a name.
 pub const Names = struct {
     functions: []const Function,
     statics: []const u128,
@@ -181,15 +212,31 @@ pub const Names = struct {
         const wanted = try a.alloc(Wanted, parts.wanted.len);
         for (parts.wanted, wanted) |x, *to| to.* = .{ .name = try n.type(n.of, x.function) orelse 0, .to = x.to };
         const tables = try a.alloc(Table, parts.tables.len);
-        for (parts.tables, tables) |x, *to| to.* = .{ .name = try n.table(x.source, x.interface) orelse 0, .piece = x.piece };
-        return .{ .functions = functions, .statics = try items(a, n, parts.statics), .threads = try items(a, n, parts.threads), .wanted = wanted, .tables = tables };
+        for (parts.tables, tables) |x, *to| {
+            to.* = .{ .name = try n.table(x.source, x.interface) orelse 0, .piece = x.piece };
+        }
+        return .{
+            .functions = functions,
+            .statics = try items(a, n, parts.statics),
+            .threads = try items(a, n, parts.threads),
+            .wanted = wanted,
+            .tables = tables,
+        };
     }
+
     /// With what has the numbers after these.
     pub fn with(x: *const Names, a: A, y: *const Names) A.Error!Names {
         var out: Names = undefined;
-        inline for (comptime std.meta.fieldNames(Names)) |name| @field(out, name) = try std.mem.concat(a, @typeInfo(@FieldType(Names, name)).pointer.child, &.{ @field(x, name), @field(y, name) });
+        inline for (comptime std.meta.fieldNames(Names)) |name| {
+            @field(out, name) = try std.mem.concat(
+                a,
+                @typeInfo(@FieldType(Names, name)).pointer.child,
+                &.{ @field(x, name), @field(y, name) },
+            );
+        }
         return out;
     }
+
     fn items(a: A, n: Namer, list: []const Def) A.Error![]u128 {
         const out = try a.alloc(u128, list.len);
         for (list, out) |d, *to| to.* = if (d == Def.none) 0 else n.item(n.of, d);
@@ -207,11 +254,13 @@ const Index = struct {
         @memset(slots, none);
         return .{ .slots = slots };
     }
+
     fn put(x: Index, hash: u64, n: usize) void {
         var at = hash & (x.slots.len - 1);
         while (x.slots[at] != none) at = (at + 1) & (x.slots.len - 1);
         x.slots[at] = @intCast(n);
     }
+
     /// Of `names`, or of what has them in a field `name`.
     fn of(a: A, names: anytype) A.Error!Index {
         const x: Index = try .init(a, names.len);
@@ -221,20 +270,25 @@ const Index = struct {
         }
         return x;
     }
+
     fn find(x: Index, names: anytype, name: u128) ?u32 {
         var found = x.all(@truncate(name));
         while (found.next()) |n| if (nameOf(names[n]) == name) return n;
         return null;
     }
+
     fn nameOf(it: anytype) u128 {
         return if (@TypeOf(it) == u128) it else it.name;
     }
+
     fn all(x: Index, hash: u64) Iterator {
         return .{ .x = x, .at = hash & (x.slots.len - 1) };
     }
+
     const Iterator = struct {
         x: Index,
         at: usize,
+
         fn next(it: *Iterator) ?u32 {
             const n = it.x.slots[it.at];
             it.at = (it.at + 1) & (it.x.slots.len - 1);
@@ -284,18 +338,22 @@ pub const Past = struct {
         if (try p.find("instances", p.kept, name)) |n| return n;
         return p.names.functions[try p.find("functions", p.names.functions, name) orelse return null].number;
     }
+
     /// The number that `notes` have for a static.
     pub fn static(p: *Past, d: Def) !?u32 {
         return p.find("statics", p.names.statics, p.namer.item(p.namer.of, d));
     }
+
     pub fn thread(p: *Past, d: Def) !?u32 {
         return p.find("threads", p.names.threads, p.namer.item(p.namer.of, d));
     }
+
     /// The number that `notes` have for the address of a function in data.
     pub fn wanted(p: *Past, key: T) !?u32 {
         const name = try p.namer.type(p.namer.of, key) orelse return p.refuse("a function has a type without a name");
         return p.find("wanted_", p.names.wanted, name);
     }
+
     /// The piece that has a table.
     pub fn table(p: *Past, source: T, interface: T) !?u32 {
         const name = try p.namer.table(source, interface) orelse return p.refuse("a table has a type without a name");
@@ -321,27 +379,34 @@ pub const Past = struct {
         }
         return null;
     }
+
     fn byContent(p: *Past) A.Error!Index {
         const x: Index = try .init(p.a, p.pieces.len);
-        for (p.pieces, p.notes.pieces[0..p.pieces.len], 0..) |_, said, n| if (said.shared) {
-            x.put(hash(p.bytesOf(n), @as(u32, 1) << said.alignment), n);
-        };
+        for (p.pieces, p.notes.pieces[0..p.pieces.len], 0..) |_, said, n| {
+            if (said.shared) {
+                x.put(hash(p.bytesOf(n), @as(u32, 1) << said.alignment), n);
+            }
+        }
         return x;
     }
+
     /// Of the value that is there, which can have none.
     pub fn bytesOf(p: *const Past, n: usize) S {
         const it = p.pieces[n];
         const list = if (it.global) p.module.globals.items else p.module.rodata.items;
         return list[it.at..][0..if (p.notes.pieces[n].empty) 0 else it.len];
     }
+
     fn hash(bytes: S, alignment: u32) u64 {
         return std.hash.Wyhash.hash(alignment, bytes);
     }
+
     fn pointersIn(p: *const Past, it: Piece) []const ssa.DataPointer {
         const from = std.sort.partitionPoint(ssa.DataPointer, p.pointers, it.at, below);
         const to = std.sort.partitionPoint(ssa.DataPointer, p.pointers, it.at + it.len, below);
         return p.pointers[from..to];
     }
+
     fn below(at: u32, x: ssa.DataPointer) bool {
         return x.at < at;
     }

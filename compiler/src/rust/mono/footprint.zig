@@ -1,11 +1,12 @@
-//! What each test of a program can reach: the content of every function, constant and static, whatever its number or its
-//! address, and whether any of it asks something that is not in the program. Two equal keys mean that a test does the
-//! same again, as long as `outside` is null and the file answers in `passed.zig` still hold.
+//! What each test of a program can reach: the content of every function, constant and static, whatever its number or
+//! its address, and whether any of it asks something that is not in the program. Two equal keys mean that a test does
+//! the same again, as long as `outside` is null and the file answers in `passed.zig` still hold.
 //!
 //! It goes by what code could do, never by what a run did, so what nobody here knows counts as outside. Three things
-//! are left out, because no test that passes can tell: the runtime's own part of a panic and of captured output (`hidden`, whose
-//! arguments still count), what the unwinder does, and where a panic says that it is (`Kind.location`), as long as the
-//! test does not read that itself. An address as a number is not seen: a test that depends on one is not repeatable.
+//! are left out, because no test that passes can tell: the runtime's own part of a panic and of captured output
+//! (`hidden`, whose arguments still count), what the unwinder does, and where a panic says that it is
+//! (`Kind.location`), as long as the test does not read that itself. An address as a number is not seen: a test that
+//! depends on one is not repeatable.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -28,6 +29,8 @@ pub const Span = @import("../code/constants.zig").Span;
 
 const Role = @import("../effect.zig").Footprint;
 const effects = @import("../items/effects.zig");
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 
 /// System symbols have no declaration here. Only the first row is
 /// independent of outside state on a given version of the system.
@@ -35,19 +38,30 @@ const System = struct { outside: ?S = null, sets: bool = false };
 const system = std.StaticStringMap(System).initComptime(blk: {
     const Row = struct { names: S, outside: ?S = null, sets: bool = false };
     const rows = [_]Row{
-        .{ .names = "malloc calloc realloc reallocf free posix_memalign aligned_alloc memcpy memmove memset memcmp bcmp memchr memrchr strlen abort " ++
-            "strerror_r __xpg_strerror_r __error __errno_location " ++
-            "_tlv_atexit __cxa_thread_atexit_impl _Unwind_RaiseException _Unwind_Resume _Unwind_DeleteException " ++
-            "acos asin atan atan2 cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ldexp log log10 log1p log2 pow rint round sin sinh sqrt tan tanh tgamma trunc " ++
-            "acosf asinf atanf atan2f cbrtf ceilf copysignf cosf coshf erff erfcf expf exp2f expm1f fabsf fdimf floorf fmaf fmaxf fminf fmodf hypotf ldexpf logf log10f log1pf log2f powf rintf roundf sinf sinhf sqrtf tanf tanhf tgammaf truncf" },
+        .{
+            .names = "malloc calloc realloc reallocf free posix_memalign aligned_alloc memcpy memmove memset memcmp bcmp memchr memrchr strlen abort " ++
+                "strerror_r __xpg_strerror_r __error __errno_location " ++
+                "_tlv_atexit __cxa_thread_atexit_impl _Unwind_RaiseException _Unwind_Resume _Unwind_DeleteException " ++
+                "acos asin atan atan2 cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ldexp log log10 log1p log2 pow rint round sin sinh sqrt tan tanh tgamma trunc " ++
+                "acosf asinf atanf atan2f cbrtf ceilf copysignf cosf coshf erff erfcf expf exp2f expm1f fabsf fdimf floorf fmaf fmaxf fminf fmodf hypotf ldexpf logf log10f log1pf log2f powf rintf roundf sinf sinhf sqrtf tanf tanhf tgammaf truncf",
+        },
         .{ .outside = "it asks for the limits of the system", .names = "sysconf" },
-        .{ .outside = "it reads the clock", .names = "clock_gettime clock_gettime_nsec_np gettimeofday mach_absolute_time time" },
+        .{
+            .outside = "it reads the clock",
+            .names = "clock_gettime clock_gettime_nsec_np gettimeofday mach_absolute_time time",
+        },
         .{ .outside = "it uses random numbers", .names = "CCRandomGenerateBytes getrandom getentropy arc4random_buf" },
-        .{ .outside = "it uses threads", .names = "pthread_create pthread_join dispatch_semaphore_create dispatch_semaphore_wait dispatch_semaphore_signal __ulock_wait __ulock_wake_any __ulock_wake_all os_sync_wait_on_address os_sync_wake_by_address_any pthread_self" },
+        .{
+            .outside = "it uses threads",
+            .names = "pthread_create pthread_join dispatch_semaphore_create dispatch_semaphore_wait dispatch_semaphore_signal __ulock_wait __ulock_wake_any __ulock_wake_all os_sync_wait_on_address os_sync_wake_by_address_any pthread_self",
+        },
         .{ .outside = "it reads environment variables", .names = "getenv environ _NSGetEnviron" },
         .{ .outside = "it changes the current directory", .names = "chdir fchdir" },
         .{ .outside = "it maps memory", .names = "mmap mmap64" },
-        .{ .outside = "it uses files", .names = "open open64 openat stat stat64 fstat fstat64 lstat statx mkdir unlink unlinkat rename opendir readdir_r readdir64 realpath getcwd read write writev close" },
+        .{
+            .outside = "it uses files",
+            .names = "open open64 openat stat stat64 fstat fstat64 lstat statx mkdir unlink unlinkat rename opendir readdir_r readdir64 realpath getcwd read write writev close",
+        },
         .{ .outside = "it uses the network", .names = "socket connect bind getaddrinfo" },
         .{ .outside = "it starts programs", .names = "fork posix_spawnp posix_spawn execvp" },
         .{ .outside = "it asks who runs it", .names = "getuid geteuid getpwuid_r gethostname" },
@@ -57,7 +71,7 @@ const system = std.StaticStringMap(System).initComptime(blk: {
     @setEvalBranchQuota(50_000);
     var out: []const struct { S, System } = &.{};
     for (rows) |row| {
-        var it = std.mem.tokenizeScalar(u8, row.names, ' ');
+        var it = mem.tokenizeScalar(u8, row.names, ' ');
         while (it.next()) |w| out = out ++ .{.{ w, System{ .outside = row.outside, .sets = row.sets } }};
     }
     break :blk out;
@@ -87,22 +101,29 @@ const Module = struct {
     fn functions(g: *const Module) u32 {
         return @intCast(g.m.functions.items.len);
     }
+
     fn count(g: *const Module) usize {
         return g.m.functions.items.len + g.spans.len + g.threads.len + g.m.extern_syms.items.len;
     }
 
     fn span(g: *const Module, global: bool, at: u32) ?Edge {
-        const n = std.sort.partitionPoint(Span, g.spans, Span{ .at = at, .len = std.math.maxInt(u32), .global = global, .kind = .shared }, struct {
-            fn before(x: Span, s: Span) bool {
-                return !Span.less({}, x, s);
-            }
-        }.before);
+        const n = std.sort.partitionPoint(
+            Span,
+            g.spans,
+            Span{ .at = at, .len = std.math.maxInt(u32), .global = global, .kind = .shared },
+            struct {
+                fn before(x: Span, s: Span) bool {
+                    return !Span.less({}, x, s);
+                }
+            }.before,
+        );
         if (n == 0) return null;
         const s = g.spans[n - 1];
         // One past the end is still an address of it.
         if (s.global != global or at - s.at > s.len) return null;
         return .{ .to = g.functions() + @as(u32, @intCast(n - 1)), .distance = at - s.at };
     }
+
     fn import(g: *const Module, sym: u32) Edge {
         return .{ .to = @intCast(g.functions() + g.spans.len + g.threads.len + sym), .distance = 0 };
     }
@@ -138,10 +159,12 @@ const Module = struct {
                         if (allowed != i or found) return false;
                         found = true;
                     }
-                    for (f.callArgsOf(i)) |arg| if (arg == value) {
-                        if (allowed != i or found) return false;
-                        found = true;
-                    };
+                    for (f.callArgsOf(i)) |arg| {
+                        if (arg == value) {
+                            if (allowed != i or found) return false;
+                            found = true;
+                        }
+                    }
                 },
             }
         }
@@ -166,7 +189,9 @@ const Module = struct {
     // a direct borrow from File, never a numeric descriptor or user AsRawFd.
     fn mappedFile(g: *const Module, f: *const ssa.Function, i: usize) !bool {
         const args = f.physicalArgs(i);
-        if (args.len != 6 or constant(f, intSource(f, args[2])) != 1 or constant(f, intSource(f, args[3])) != 2) return false;
+        if (args.len != 6 or constant(f, intSource(f, args[2])) != 1 or constant(f, intSource(f, args[3])) != 2) {
+            return false;
+        }
         const source = intSource(f, args[4]);
         if (source != args[4]) {
             const shift = f.insts.get(args[4]).lhs;
@@ -180,7 +205,7 @@ const Module = struct {
     fn observedImport(g: *const Module, f: *const ssa.Function, symbol: u32) !bool {
         if (!g.child or !g.darwin) return false;
         const name = try g.importName(f, symbol);
-        const eql = std.mem.eql;
+        const eql = mem.eql;
         if (eql(u8, name, "gethostname") or eql(u8, name, "munmap")) return true;
         if (!eql(u8, name, "mmap") and !eql(u8, name, "sysconf")) return false;
         for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, callee, i| {
@@ -203,7 +228,7 @@ const Module = struct {
         if (role_ == .release_fd) return onlyUse(f, i, null);
         if (g.darwin and role_ == .file_fd) {
             for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, callee, j| {
-                if (op != .call_indirect or !std.mem.eql(u8, try g.importName(f, callee), "mmap")) continue;
+                if (op != .call_indirect or !mem.eql(u8, try g.importName(f, callee), "mmap")) continue;
                 if (try g.mappedFile(f, j) and intSource(f, f.physicalArgs(j)[4]) == i) return true;
             }
         }
@@ -219,8 +244,8 @@ const Module = struct {
 const Lane = struct {
     g: *const Module,
     arena: std.heap.ArenaAllocator,
-    edges: std.ArrayList(u32) = .empty,
-    outside: std.ArrayList(Reason) = .empty,
+    edges: ArrayList(u32) = .empty,
+    outside: ArrayList(Reason) = .empty,
     /// The first node that has none, so that each number of threads says the same.
     failed: ?struct { node: u32, err: anyerror } = null,
 
@@ -257,7 +282,10 @@ const Lane = struct {
         const g = l.g;
         const all = if (s.global) g.m.globals.items else g.m.rodata.items;
         // The module leaves out the zeros at the end of a thread's block. `len` counts them.
-        const bytes = if (s.kind == .thread) all[@min(s.at, all.len)..@min(s.at + s.len, all.len)] else all[s.at..][0..s.len];
+        const bytes = if (s.kind == .thread)
+            all[@min(s.at, all.len)..@min(s.at + s.len, all.len)]
+        else
+            all[s.at..][0..s.len];
         var h: Blake3 = .init(.{});
         h.update(@tagName(s.kind));
         digest.add(&h, @as(u64, s.len));
@@ -302,7 +330,10 @@ const Lane = struct {
 
     /// What the item of a function promises about it, before its code is read.
     fn promised(g: *const Module, role: Role, is: *walk.Is) ?S {
-        is.* = .{ .looks = role == .location, .does = .{ .hooks = role == .hooks, .sets = role == .sets, .traces = role == .traces } };
+        is.* = .{
+            .looks = role == .location,
+            .does = .{ .hooks = role == .hooks, .sets = role == .sets, .traces = role == .traces },
+        };
         switch (role) {
             .clock => return "it reads the clock",
             .environment => return "it reads environment variables",
@@ -362,15 +393,22 @@ const Lane = struct {
                         continue;
                     }
                     // The library calls its instructions by functions that the compiler makes.
-                    if (role == .instruction and op == .call) if (g.m.functions.items[aux].machine) |machine| if (machine.refs.len == 0) {
-                        digest.add(&h, machine.code);
-                        continue;
-                    };
+                    if (role == .instruction and op == .call) {
+                        if (g.m.functions.items[aux].machine) |machine| {
+                            if (machine.refs.len == 0) {
+                                digest.add(&h, machine.code);
+                                continue;
+                            }
+                        }
+                    }
                     break :to .{ .to = aux, .distance = 0 };
                 },
                 .str_ptr => g.span(false, place),
                 .global_addr => g.span(true, place),
-                .thread_addr => if (place < g.threads.len) .{ .to = @intCast(g.functions() + g.spans.len + place), .distance = 0 } else null,
+                .thread_addr => if (place < g.threads.len)
+                    .{ .to = @intCast(g.functions() + g.spans.len + place), .distance = 0 }
+                else
+                    null,
                 .extern_addr => to: {
                     if (try g.observedImport(f, @intCast(index))) {
                         digest.add(&h, g.m.extern_syms.items[place]);
@@ -473,7 +511,11 @@ const Lane = struct {
                 => continue,
             };
             const e = to orelse {
-                out.outside = try std.fmt.allocPrint(l.arena.allocator(), "`{s}` uses data that the compiler cannot place ({t} at {d})", .{ if (name.len == 0) "made code" else name, op, place });
+                out.outside = try std.fmt.allocPrint(
+                    l.arena.allocator(),
+                    "`{s}` uses data that the compiler cannot place ({t} at {d})",
+                    .{ if (name.len == 0) "made code" else name, op, place },
+                );
                 continue;
             };
             // An address comparison alone does not share the sentinel's contents.
@@ -487,14 +529,17 @@ const Lane = struct {
         return out;
     }
 };
+
 fn bareName(i: ssa.Import) S {
-    return i.name[0 .. std.mem.findScalar(u8, i.name, '$') orelse i.name.len];
+    return i.name[0 .. mem.findScalar(u8, i.name, '$') orelse i.name.len];
 }
+
 fn end(h: *Blake3) Key {
     var out: Key = undefined;
     h.final(&out);
     return out;
 }
+
 fn keyOf(text: S) Key {
     var h: Blake3 = .init(.{});
     h.update(text);
@@ -533,7 +578,7 @@ const Parts = struct {
 /// Text that a graph refers to, each one once.
 const Texts = struct {
     a: A,
-    bytes: std.ArrayList(u8) = .empty,
+    bytes: ArrayList(u8) = .empty,
     known: std.StringHashMapUnmanaged(walk.Text) = .empty,
 
     fn add(t: *Texts, s: S) !walk.Text {
@@ -584,12 +629,18 @@ const Items = struct {
     }
 };
 
-/// What a program is made of, as `mono.Product` has it. `owners`: by function, the item that it is code of. The compiler
-/// makes some without one, and those come last.
-pub const Program = struct { module: *const ssa.Module, owners: []const Def, spans: []const Span, threads: []const Span, begins: bool };
+/// What a program is made of, as `mono.Product` has it. `owners`: by function, the item that it is code of. The
+/// compiler makes some without one, and those come last.
+pub const Program = struct {
+    module: *const ssa.Module,
+    owners: []const Def,
+    spans: []const Span,
+    threads: []const Span,
+    begins: bool,
+};
 
-/// The graph of a program whose crate is `root`: a harness, or a program that a test starts. `a` has it, and it stands for
-/// itself once `p` is gone.
+/// The graph of a program whose crate is `root`: a harness, or a program that a test starts. `a` has it, and it stands
+/// for itself once `p` is gone.
 pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team) !Graph {
     var timer = @import("../../accel/platform.zig").Timer.start();
     std.debug.assert(root.tests.len == root.cases.len);
@@ -604,21 +655,30 @@ pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team)
     timer.lap("footprint index");
     const n = g.count();
     if (n >= walk.far) return error.TooManyFootprints;
-    const parts: Parts = .{ .lanes = try work.alloc(Lane, team.size()), .own = try a.alloc(Key, n), .is = try a.alloc(walk.Is, n), .edges = try work.alloc(Parts.At, n) };
+    const parts: Parts = .{
+        .lanes = try work.alloc(Lane, team.size()),
+        .own = try a.alloc(Key, n),
+        .is = try a.alloc(walk.Is, n),
+        .edges = try work.alloc(Parts.At, n),
+    };
     for (parts.lanes) |*l| l.* = .{ .g = &g, .arena = .init(backing) };
     defer for (parts.lanes) |*l| l.arena.deinit();
     team.each(n, parts, Parts.one);
     var failed: ?@typeInfo(@FieldType(Lane, "failed")).optional.child = null;
-    for (parts.lanes) |*l| if (l.failed) |x| {
-        if (failed == null or x.node < failed.?.node) failed = x;
-    };
+    for (parts.lanes) |*l| {
+        if (l.failed) |x| {
+            if (failed == null or x.node < failed.?.node) failed = x;
+        }
+    }
     if (failed) |x| return x.err;
     timer.lap("footprint nodes");
-    var shared: std.ArrayList(walk.Named) = .empty;
-    for (g.spans, g.functions()..) |s, node| if (s.kind == .shared and try items.role(s.def) != .settled) {
-        parts.is[node].shared = true;
-        try shared.append(a, .{ .node = @intCast(node), .text = try texts.add(items.static(s.def)) });
-    };
+    var shared: ArrayList(walk.Named) = .empty;
+    for (g.spans, g.functions()..) |s, node| {
+        if (s.kind == .shared and try items.role(s.def) != .settled) {
+            parts.is[node].shared = true;
+            try shared.append(a, .{ .node = @intCast(node), .text = try texts.add(items.static(s.def)) });
+        }
+    }
     const cases, const roots = try entries(a, &texts, q, root, p);
     const first, const edges = try joined(a, parts, team);
     const listed = try a.alloc(walk.Text, g.names.len);
@@ -627,22 +687,35 @@ pub fn graph(a: A, q: *Worker, root: *const names.Crate, p: Program, team: Team)
     timer.report("footprint graph");
     const flags = try a.alloc(Graph.Flags, 1);
     flags[0] = .{ .child = root.harness == Def.none, .begins = p.begins };
-    return .{ .own = parts.own, .is = parts.is, .first = first, .edges = edges, .owners = g.owners, .names = listed, .outside = outside, .shared = shared.items, .tests = cases, .roots = roots, .flags = flags, .text = try a.dupe(u8, texts.bytes.items) };
+    return .{
+        .own = parts.own,
+        .is = parts.is,
+        .first = first,
+        .edges = edges,
+        .owners = g.owners,
+        .names = listed,
+        .outside = outside,
+        .shared = shared.items,
+        .tests = cases,
+        .roots = roots,
+        .flags = flags,
+        .text = try a.dupe(u8, texts.bytes.items),
+    };
 }
 
 fn indexed(a: A, work: A, items: *Items, root: *const names.Crate, p: Program) !Module {
     const m = p.module;
     const spans = try work.dupe(Span, p.spans);
-    std.mem.sortUnstable(Span, spans, {}, Span.less);
+    mem.sortUnstable(Span, spans, {}, Span.less);
     const tables = try work.dupe(ssa.VtableEntry, m.vtable_entries.items);
-    std.mem.sortUnstable(ssa.VtableEntry, tables, {}, struct {
+    mem.sortUnstable(ssa.VtableEntry, tables, {}, struct {
         fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
             return x.rodata_offset < y.rodata_offset;
         }
     }.less);
     const roles = try work.alloc(Role, p.owners.len);
     const owners = try a.alloc(u32, p.owners.len);
-    var paths: std.ArrayList(S) = .empty;
+    var paths: ArrayList(S) = .empty;
     try paths.append(work, "");
     var known: std.AutoHashMapUnmanaged(Def, u32) = .empty;
     for (p.owners, roles, owners) |d, *role, *owner| {
@@ -657,20 +730,36 @@ fn indexed(a: A, work: A, items: *Items, root: *const names.Crate, p: Program) !
     }
     const sentinels = try work.alloc(bool, spans.len);
     for (sentinels, spans) |*to, s| to.* = try items.role(s.def) == .sentinel;
-    var g: Module = .{ .m = m, .roles = roles, .owners = owners, .names = paths.items, .spans = spans, .sentinels = sentinels, .threads = p.threads, .tables = tables, .child = root.harness == Def.none };
+    var g: Module = .{
+        .m = m,
+        .roles = roles,
+        .owners = owners,
+        .names = paths.items,
+        .spans = spans,
+        .sentinels = sentinels,
+        .threads = p.threads,
+        .tables = tables,
+        .child = root.harness == Def.none,
+    };
     if (root.options.os) |os| {
-        g.darwin = std.mem.eql(u8, os, "macos");
-        g.schedules = g.darwin or std.mem.eql(u8, os, "linux");
+        g.darwin = mem.eql(u8, os, "macos");
+        g.schedules = g.darwin or mem.eql(u8, os, "linux");
     }
     return g;
 }
 
 /// Where the walks of `root` start: its tests, and the harness or `main`.
-fn entries(a: A, texts: *Texts, q: *Worker, root: *const names.Crate, p: Program) !struct { []const walk.Case, []const u32 } {
-    var starts: std.ArrayList(u32) = .empty;
+fn entries(
+    a: A,
+    texts: *Texts,
+    q: *Worker,
+    root: *const names.Crate,
+    p: Program,
+) !struct { []const walk.Case, []const u32 } {
+    var starts: ArrayList(u32) = .empty;
     if (root.harness == Def.none) {
         const main = try @import("../items/entry.zig").find(q, root) orelse return error.MissingMain;
-        if (std.mem.findScalar(Def, p.owners, main)) |i| try starts.append(a, @intCast(i));
+        if (mem.findScalar(Def, p.owners, main)) |i| try starts.append(a, @intCast(i));
         return .{ &.{}, starts.items };
     }
     var by: std.AutoHashMapUnmanaged(Def, u32) = .empty;
@@ -680,7 +769,14 @@ fn entries(a: A, texts: *Texts, q: *Worker, root: *const names.Crate, p: Program
         if (by.getPtr(d)) |to| to.* = @intCast(i);
     }
     const cases = try a.alloc(walk.Case, root.tests.len);
-    for (cases, root.tests, root.cases) |*to, d, case| to.* = .{ .path = try texts.add(case.path), .how = try texts.add(case.how), .node = by.get(d).?, .ignored = @intFromBool(case.ignored) };
+    for (cases, root.tests, root.cases) |*to, d, case| {
+        to.* = .{
+            .path = try texts.add(case.path),
+            .how = try texts.add(case.how),
+            .node = by.get(d).?,
+            .ignored = @intFromBool(case.ignored),
+        };
+    }
     return .{ cases, starts.items };
 }
 
@@ -688,7 +784,9 @@ fn entries(a: A, texts: *Texts, q: *Worker, root: *const names.Crate, p: Program
 fn joined(a: A, parts: Parts, team: Team) !struct { []const u32, []const u32 } {
     const first = try a.alloc(u32, parts.edges.len + 1);
     first[0] = 0;
-    for (parts.edges, first[0..parts.edges.len], first[1..]) |at, start, *next| next.* = std.math.add(u32, start, at.len) catch return error.TooManyFootprints;
+    for (parts.edges, first[0..parts.edges.len], first[1..]) |at, start, *next| {
+        next.* = std.math.add(u32, start, at.len) catch return error.TooManyFootprints;
+    }
     const edges = try a.alloc(u32, first[parts.edges.len]);
     const Copy = struct { parts: Parts, first: []const u32, edges: []u32 };
     team.each(parts.edges.len, Copy{ .parts = parts, .first = first, .edges = edges }, struct {
@@ -701,9 +799,9 @@ fn joined(a: A, parts: Parts, team: Team) !struct { []const u32, []const u32 } {
 }
 
 fn reasons(a: A, lanes: []const Lane, texts: *Texts) ![]const walk.Named {
-    var all: std.ArrayList(walk.Named) = .empty;
+    var all: ArrayList(walk.Named) = .empty;
     for (lanes) |*l| for (l.outside.items) |x| try all.append(a, .{ .node = x.node, .text = try texts.add(x.why) });
-    std.mem.sortUnstable(walk.Named, all.items, {}, struct {
+    mem.sortUnstable(walk.Named, all.items, {}, struct {
         fn less(_: void, x: walk.Named, y: walk.Named) bool {
             return x.node < y.node;
         }

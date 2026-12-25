@@ -1,9 +1,9 @@
-//! Which tests of a program need no run: each passed before with all that it can reach as it is now, and reaches nothing
-//! outside the program (`mono/footprint.zig`). One file beside the test program, `NAME.passed`, with the tests of that
-//! very program and the keys that passed, also of earlier ones, so a change that is taken back runs nothing.
-//! Losing the file costs one run of the tests.
-//! For `zig build test -Dfilter="rust.check tests run again"`, point BLAZE_STD at the pinned or edited library.
-//! Use at least two cores and unset RUST_BACKTRACE, RUST_LIB_BACKTRACE and RUST_TEST_THREADS or reuse turns off.
+//! Which tests of a program need no run: each passed before with all that it can reach as it is now, and reaches
+//! nothing outside the program (`mono/footprint.zig`). One file beside the test program, `NAME.passed`, with the tests
+//! of that very program and the keys that passed, also of earlier ones, so a change that is taken back runs nothing.
+//! Losing the file costs one run of the tests. For `zig build test -Dfilter="rust.check tests run again"`, point
+//! BLAZE_STD at the pinned or edited library. Use at least two cores and unset RUST_BACKTRACE, RUST_LIB_BACKTRACE and
+//! RUST_TEST_THREADS or reuse turns off.
 const std = @import("std");
 const builtin = @import("builtin");
 const footprint = @import("../rust/mono/footprint.zig");
@@ -18,6 +18,16 @@ const S = []const u8;
 const Key = footprint.Key;
 
 const answers = @import("answers.zig");
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const crypto = std.crypto;
+const fmt = std.fmt;
+const fs = std.fs;
+const heap = std.heap;
+const json = std.json;
+const mem = std.mem;
+const meta = std.meta;
+const process = std.process;
 const Pass = struct { key: [32]u8, inputs: []const answers.Question };
 
 const Record = struct {
@@ -47,7 +57,7 @@ const Record = struct {
 
     /// By test, whether it and all of its group are in `these`.
     fn whole(r: Record, a: A, these: []const bool) ![]const bool {
-        var broken: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var broken: AutoHashMapUnmanaged(u32, void) = .empty;
         for (r.tests, these) |t, in| if (!in) if (t.group) |g| try broken.put(a, g, {});
         const out = try a.alloc(bool, these.len);
         for (out, r.tests, these) |*to, t, in| to.* = in and (t.group == null or !broken.contains(t.group.?));
@@ -60,65 +70,89 @@ const Stamp = struct { size: u64 = 0, mtime: i64 = 0, inode: u64 = 0 };
 const kept = .{ .each = 8, .least = 4096 };
 
 fn path(a: A, program: S) !S {
-    return std.mem.concat(a, u8, &.{ program, ".passed" });
+    return mem.concat(a, u8, &.{ program, ".passed" });
 }
+
 fn stamp(io: Io, program: S) !Stamp {
     const s = try Io.Dir.cwd().statFile(io, program, .{});
     return .{ .size = s.size, .mtime = @truncate(s.mtime.nanoseconds), .inode = @intCast(s.inode) };
 }
+
 /// A record that nobody can read is none.
 fn read(a: A, io: Io, program: S) !Record {
     const text = try publication.read(io, Io.Dir.cwd(), try path(a, program), a, .@"1") orelse return .{};
-    return std.json.parseFromSliceLeaky(Record, a, text, .{}) catch |err| if (err == error.OutOfMemory) err else .{};
+    return json.parseFromSliceLeaky(Record, a, text, .{}) catch |err| if (err == error.OutOfMemory) err else .{};
 }
+
 fn write(a: A, io: Io, program: S, r: Record) !void {
     var out: Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(r, .{}, &out.writer);
+    try json.Stringify.value(r, .{}, &out.writer);
     try publication.write(io, Io.Dir.cwd(), try path(a, program), &.{out.written()}, .{ .kind = .data });
 }
 
 pub fn explainProgram(a: A, io: Io, program: S, w: *Io.Writer) !void {
     const record = try read(a, io, program);
-    if (record.tests.len != 1 or !std.meta.eql(record.program, try stamp(io, program))) return;
+    if (record.tests.len != 1 or !meta.eql(record.program, try stamp(io, program))) return;
     if (record.tests[0].outside) |why|
-        try w.print("tests that start {s} run every time because {s}\n", .{ std.fs.path.basename(program), why });
+        try w.print("tests that start {s} run every time because {s}\n", .{ fs.path.basename(program), why });
 }
 
 /// After a build wrote `program`. With `reach` the next filter needs no build.
-pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test, cases: ?[]const @import("../rust/names/crate.zig").Case, reach: ?*const footprint.Graph) !void {
+pub fn note(
+    a: A,
+    io: Io,
+    program: S,
+    tests: []const footprint.Test,
+    cases: ?[]const @import("../rust/names/crate.zig").Case,
+    reach: ?*const footprint.Graph,
+) !void {
     const old = try read(a, io, program);
     const is = try stamp(io, program);
     if (cases) |all| if (all.len != tests.len) return error.MissingTestFootprint;
     const ignored = try a.alloc(?bool, tests.len);
     @memset(ignored, null);
-    if (cases) |all| for (ignored, all, tests) |*to, case, t| {
-        if (!std.mem.eql(u8, case.path, t.path)) return error.MissingTestFootprint;
-        to.* = case.ignored;
-    };
+    if (cases) |all| {
+        for (ignored, all, tests) |*to, case, t| {
+            if (!mem.eql(u8, case.path, t.path)) return error.MissingTestFootprint;
+            to.* = case.ignored;
+        }
+    }
     if (reach) |g| try test_graph.save(a, io, program, is, g);
     try write(a, io, program, .{ .program = is, .tests = try rowsOf(a, old, tests, ignored), .passed = old.passed });
 }
 
 /// `old` knows which tests stalled.
 fn rowsOf(a: A, old: Record, tests: []const footprint.Test, ignored: []const ?bool) ![]Record.Row {
-    var stalled: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    var stalled: AutoHashMapUnmanaged([32]u8, void) = .empty;
     for (old.tests) |t| if (t.watchdog) try stalled.put(a, t.key, {});
-    var before: std.StringHashMapUnmanaged(Record.Row) = .empty;
+    var before: StringHashMapUnmanaged(Record.Row) = .empty;
     for (old.tests) |t| if (t.watchdog) try before.put(a, t.path, t);
     const rows = try a.alloc(Record.Row, tests.len);
     for (rows, tests, ignored) |*to, t, is| {
-        to.* = .{ .path = t.path, .ignored = is, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group, .streams = t.streams, .unread = t.unread };
-        // The next one who reads it still has to know that it stalled.
-        if (t.unread) if (before.get(t.path)) |row| {
-            to.key = row.key;
-            to.watchdog = true;
+        to.* = .{
+            .path = t.path,
+            .ignored = is,
+            .key = fmt.bytesToHex(t.key, .lower),
+            .fixed = t.fixed,
+            .outside = t.outside,
+            .group = t.group,
+            .streams = t.streams,
+            .unread = t.unread,
         };
+        // The next one who reads it still has to know that it stalled.
+        if (t.unread) {
+            if (before.get(t.path)) |row| {
+                to.key = row.key;
+                to.watchdog = true;
+            }
+        }
         if (t.fixed and stalled.contains(to.key)) to.stalled();
     }
     return rows;
 }
 
-/// The words after `--`, if a test does the same with them as without. Others may give two tests one thread or show what they print.
+/// The words after `--`, if a test does the same with them as without. Others may give two tests one thread or show
+/// what they print.
 pub const Filter = struct {
     words: []const S,
     exact: bool,
@@ -127,14 +161,21 @@ pub const Filter = struct {
         var words: std.ArrayList(S) = .empty;
         var exact = false;
         for (args) |arg| {
-            if (std.mem.eql(u8, arg, "--exact")) exact = true else if (std.mem.startsWith(u8, arg, "-")) return null else try words.append(a, arg);
+            if (mem.eql(u8, arg, "--exact")) {
+                exact = true;
+            } else if (mem.startsWith(u8, arg, "-")) {
+                return null;
+            } else {
+                try words.append(a, arg);
+            }
         }
         return .{ .words = words.items, .exact = exact };
     }
+
     /// As `filter_tests` of the library's `test`.
     pub fn takes(f: Filter, name: S) bool {
         if (f.words.len == 0) return true;
-        for (f.words) |w| if (if (f.exact) std.mem.eql(u8, w, name) else std.mem.find(u8, name, w) != null) return true;
+        for (f.words) |w| if (if (f.exact) mem.eql(u8, w, name) else mem.find(u8, name, w) != null) return true;
         return false;
     }
 };
@@ -142,7 +183,7 @@ pub const Filter = struct {
 pub const Plan = struct {
     record: Record,
     programs: answers.Programs = .empty,
-    inspects_streams: std.StringHashMapUnmanaged(void) = .empty,
+    inspects_streams: StringHashMapUnmanaged(void) = .empty,
     why: ?*Io.Writer = null,
     /// What every key of this run is made with besides the test's own.
     salt: [16]u8,
@@ -155,12 +196,12 @@ pub const Plan = struct {
     rest: usize = 0,
 
     fn salted(p: *const Plan, key: [32]u8) [32]u8 {
-        var h: std.crypto.hash.Blake3 = .init(.{});
+        var h: crypto.hash.Blake3 = .init(.{});
         h.update(&p.salt);
         h.update(&key);
         var out: [16]u8 = undefined;
         h.final(&out);
-        return std.fmt.bytesToHex(out, .lower);
+        return fmt.bytesToHex(out, .lower);
     }
 };
 
@@ -174,7 +215,7 @@ pub fn lacks(tests: anytype, select: ?Filter) bool {
 pub fn described(a: A, io: Io, program: S, select: ?Filter, team: Team) !?[]const footprint.Test {
     var timer = @import("../accel/platform.zig").Timer.start();
     defer timer.report("tests from their graph");
-    var arena: std.heap.ArenaAllocator = .init(general);
+    var arena: heap.ArenaAllocator = .init(general);
     defer arena.deinit();
     const g = try test_graph.load(arena.allocator(), io, program, try stamp(io, program)) orelse return null;
     const filter = select orelse return try g.describe(a, general, team, null);
@@ -183,18 +224,18 @@ pub fn described(a: A, io: Io, program: S, select: ?Filter, team: Team) !?[]cons
     return try g.describe(a, general, team, runs);
 }
 
-/// A cached harness needs its footprint even when every test runs. `select`: the tests that are to run, or null for all.
-/// Reads those that no earlier filter took. False where the programs have to be built again.
+/// A cached harness needs its footprint even when every test runs. `select`: the tests that are to run, or null for
+/// all. Reads those that no earlier filter took. False where the programs have to be built again.
 pub fn ready(a: A, io: Io, programs: []const S, select: ?Filter, team: Team) !bool {
     for (programs) |program| {
         var r = try read(a, io, program);
-        if (!std.meta.eql(r.program, try stamp(io, program))) return false;
+        if (!meta.eql(r.program, try stamp(io, program))) return false;
         const ignored = try a.alloc(?bool, r.tests.len);
         for (ignored, r.tests) |*to, t| to.* = t.ignored orelse return false;
         if (!lacks(r.tests, select)) continue;
         const tests = try described(a, io, program, select, team) orelse return false;
         if (tests.len != r.tests.len) return false;
-        for (tests, r.tests) |t, row| if (!std.mem.eql(u8, t.path, row.path)) return false;
+        for (tests, r.tests) |t, row| if (!mem.eql(u8, t.path, row.path)) return false;
         r.tests = try rowsOf(a, r, tests, ignored);
         try write(a, io, program, r);
     }
@@ -202,7 +243,16 @@ pub fn ready(a: A, io: Io, programs: []const S, select: ?Filter, team: Team) !bo
 }
 
 /// Null where every test runs and nobody keeps what passed.
-pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.Environ.Map, rerun: bool, package: S, goal: Goal) !?Plan {
+pub fn plan(
+    a: A,
+    io: Io,
+    program: S,
+    args: []const S,
+    env: *const process.Environ.Map,
+    rerun: bool,
+    package: S,
+    goal: Goal,
+) !?Plan {
     // `outside` cannot name that system's version, and no footprint was tried against its functions: every test runs.
     if (builtin.os.tag == .windows) return null;
     const filter = try Filter.of(a, args) orelse return null;
@@ -211,16 +261,21 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
     if (env.get("RUST_BACKTRACE") != null or env.get("RUST_LIB_BACKTRACE") != null) return null;
     if (env.get("RUST_TEST_THREADS") != null or (std.Thread.getCpuCount() catch 1) == 1) return null;
     const r = try read(a, io, program);
-    if (!std.meta.eql(r.program, try stamp(io, program))) return null;
+    if (!meta.eql(r.program, try stamp(io, program))) return null;
     var p: Plan = .{ .record = r, .salt = try outside(a, io, env, program, goal), .leave = &.{}, .takes = &.{} };
-    var had: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    var had: AutoHashMapUnmanaged([32]u8, void) = .empty;
     var replay: answers.Replay = .{ .a = a, .io = io, .root = try Io.Dir.cwd().realPathFileAlloc(io, package, a) };
     var programs = env.iterator();
     while (programs.next()) |entry| {
-        if (!std.mem.startsWith(u8, entry.key_ptr.*, @import("../rust/package/units.zig").program_env)) continue;
+        if (!mem.startsWith(u8, entry.key_ptr.*, @import("../rust/package/units.zig").program_env)) continue;
         // An unreadable program prevents reuse of just the tests that started it.
         const child = try read(a, io, entry.value_ptr.*);
-        if (child.tests.len != 1 or !child.tests[0].fixed or !std.meta.eql(child.program, stamp(io, entry.value_ptr.*) catch continue)) continue;
+        if (child.tests.len != 1 or
+            !child.tests[0].fixed or
+            !meta.eql(child.program, stamp(io, entry.value_ptr.*) catch continue))
+        {
+            continue;
+        }
         if (child.tests[0].streams) try p.inspects_streams.put(a, entry.value_ptr.*, {});
         replay.program(entry.value_ptr.*) catch |err| if (err == error.OutOfMemory) return err;
     }
@@ -247,62 +302,71 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
 }
 
 // Use the same four-byte buffer and failure result as Darwin's std_detect.
-fn darwinFeature(h: *std.crypto.hash.Blake3, name: [:0]const u8) void {
+fn darwinFeature(h: *crypto.hash.Blake3, name: [:0]const u8) void {
     var value: i32 = 0;
     var len: usize = @sizeOf(i32);
     const enabled = std.c.sysctlbyname(name, &value, &len, null, 0) == 0 and value != 0;
     h.update(&.{@intFromBool(enabled)});
 }
 
-fn darwinMachine(h: *std.crypto.hash.Blake3) !void {
+fn darwinMachine(h: *crypto.hash.Blake3) !void {
     var hostname: [256]u8 = undefined;
     if (std.c.gethostname(&hostname, hostname.len) != 0) return error.HostNameUnavailable;
-    h.update(std.mem.sliceTo(&hostname, 0));
+    h.update(mem.sliceTo(&hostname, 0));
     h.update("\x00");
     // Darwin _SC_NPROCESSORS_CONF and _SC_NPROCESSORS_ONLN, distinct from
     // the number of workers the compiler can use.
-    for ([_]c_int{ 57, 58, 72 }) |query| h.update(std.mem.asBytes(&std.c.sysconf(query)));
+    for ([_]c_int{ 57, 58, 72 }) |query| h.update(mem.asBytes(&std.c.sysconf(query)));
     if (builtin.cpu.arch != .aarch64) return;
-    for ([_][:0]const u8{ "hw.optional.floatingpoint", "hw.optional.AdvSIMD", "hw.optional.arm.AdvSIMD", "hw.optional.armv8_crc32" }) |name| darwinFeature(h, name);
+    for ([_][:0]const u8{
+        "hw.optional.floatingpoint", "hw.optional.AdvSIMD", "hw.optional.arm.AdvSIMD",
+        "hw.optional.armv8_crc32",
+    }) |name| {
+        darwinFeature(h, name);
+    }
     // All feature probes in std_detect/src/detect/os/darwin/aarch64.rs.
-    const features = "AES BF16 BTI CRC32 CSSC DIT DotProd DPB DPB2 ECV FCMA FHM FlagM FlagM2 FP16 FRINTTS HBC I8MM JSCVT " ++
+    const features =
+        "AES BF16 BTI CRC32 CSSC DIT DotProd DPB DPB2 ECV FCMA FHM FlagM FlagM2 FP16 FRINTTS HBC I8MM JSCVT " ++
         "LRCPC LRCPC2 LSE LSE2 MTE MTE2 PAuth PMULL RDM SB SHA1 SHA256 SHA3 SHA512 SME SME2 SME2p1 SME_B16B16 " ++
         "SME_F16F16 SME_F64F64 SME_I16I64 SSBS SVE_B16B16 WFxT";
-    var it = std.mem.tokenizeScalar(u8, features, ' ');
+    var it = mem.tokenizeScalar(u8, features, ' ');
     while (it.next()) |feature| {
         var buf: [64]u8 = undefined;
-        darwinFeature(h, try std.fmt.bufPrintSentinel(&buf, "hw.optional.arm.FEAT_{s}", .{feature}, 0));
+        darwinFeature(h, try fmt.bufPrintSentinel(&buf, "hw.optional.arm.FEAT_{s}", .{feature}, 0));
     }
 }
 
-/// What a test can depend on without naming it: the compiler, the system with its C library, the processor and the settings of Rust's runtime.
-fn outside(a: A, io: Io, env: *const std.process.Environ.Map, program: S, goal: Goal) ![16]u8 {
-    var h: std.crypto.hash.Blake3 = .init(.{});
+/// What a test can depend on without naming it: the compiler, the system with its C library, the processor and the
+/// settings of Rust's runtime.
+fn outside(a: A, io: Io, env: *const process.Environ.Map, program: S, goal: Goal) ![16]u8 {
+    var h: crypto.hash.Blake3 = .init(.{});
     h.update(try Io.Dir.cwd().realPathFileAlloc(io, program, a));
     h.update("\x00");
-    const own = try std.process.executablePathAlloc(io, a);
+    const own = try process.executablePathAlloc(io, a);
     h.update(@import("sources").version);
-    h.update(std.mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).size));
-    h.update(std.mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).mtime.nanoseconds));
+    h.update(mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).size));
+    h.update(mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).mtime.nanoseconds));
     const u = std.posix.uname();
-    inline for (.{ "sysname", "release", "version", "machine" }) |name| h.update(std.mem.sliceTo(&@field(u, name), 0));
-    const cpu = @import("builtin").cpu;
+    inline for (.{ "sysname", "release", "version", "machine" }) |name| h.update(mem.sliceTo(&@field(u, name), 0));
+    const cpu = builtin.cpu;
     h.update(cpu.model.name);
-    h.update(std.mem.asBytes(&@as(u64, std.heap.pageSize())));
+    h.update(mem.asBytes(&@as(u64, heap.pageSize())));
     if (builtin.os.tag == .macos) try darwinMachine(&h);
-    h.update(std.mem.asBytes(&@as(u64, std.Thread.getCpuCount() catch 0)));
+    h.update(mem.asBytes(&@as(u64, std.Thread.getCpuCount() catch 0)));
     var it = env.iterator();
     var sum: [16]u8 = @splat(0);
     // The order of a map says nothing.
-    while (it.next()) |e| if (std.mem.startsWith(u8, e.key_ptr.*, "RUST") or std.mem.startsWith(u8, e.key_ptr.*, "CARGO_")) {
-        var one: std.crypto.hash.Blake3 = .init(.{});
-        one.update(e.key_ptr.*);
-        one.update("=");
-        one.update(e.value_ptr.*);
-        var part: [16]u8 = undefined;
-        one.final(&part);
-        for (&sum, part) |*x, y| x.* ^= y;
-    };
+    while (it.next()) |e| {
+        if (mem.startsWith(u8, e.key_ptr.*, "RUST") or mem.startsWith(u8, e.key_ptr.*, "CARGO_")) {
+            var one: crypto.hash.Blake3 = .init(.{});
+            one.update(e.key_ptr.*);
+            one.update("=");
+            one.update(e.value_ptr.*);
+            var part: [16]u8 = undefined;
+            one.final(&part);
+            for (&sum, part) |*x, y| x.* ^= y;
+        }
+    }
     h.update(&sum);
     // Footprints describe the program before native optimization.
     if (goal != .build) h.update(@tagName(goal));
@@ -317,26 +381,30 @@ pub const variable = "BLAZE_TESTS";
 /// Flags can disable learning without changing the world of a test.
 pub fn tell(a: A, io: Io, program: S, selection: ?Plan, folder: S, retries: *const Retries) !void {
     const r = if (selection) |p| p.record else try read(a, io, program);
-    if (!std.meta.eql(r.program, try stamp(io, program))) return error.MissingTestFootprint;
+    if (!meta.eql(r.program, try stamp(io, program))) return error.MissingTestFootprint;
     var out: std.ArrayList(u8) = .empty;
     // The std of Windows gives a test no world of its own.
     if (builtin.os.tag != .windows) for (r.tests) |t| if (t.fixed) try out.print(a, "{s}\n", .{t.path});
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "fixed" }), .data = out.items });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fs.path.join(a, &.{ folder, "fixed" }), .data = out.items });
     out.clearRetainingCapacity();
     // A wait on shared memory (e.g. a static OnceLock) can otherwise need
     // a wake from a different world. Include real tests in the same group.
-    var groups: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var groups: AutoHashMapUnmanaged(u32, void) = .empty;
     for (r.tests) |t| if (t.fixed) if (t.group) |g| try groups.put(a, g, {});
-    for (r.tests) |t| if (t.group) |g| {
-        if (groups.contains(g)) try out.print(a, "{d} {s}\n", .{ g, t.path });
-    };
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "groups" }), .data = out.items });
+    for (r.tests) |t| {
+        if (t.group) |g| {
+            if (groups.contains(g)) try out.print(a, "{d} {s}\n", .{ g, t.path });
+        }
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fs.path.join(a, &.{ folder, "groups" }), .data = out.items });
     out.clearRetainingCapacity();
     if (selection) |p| for (r.tests, p.leave) |t, leave| if (leave) try out.print(a, "{s}\n", .{t.path});
-    if (retries.done.count() != 0) for (r.tests) |t| {
-        if (retries.done.contains(t.path)) try out.print(a, "{s}\n", .{t.path});
-    };
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "leave" }), .data = out.items });
+    if (retries.done.count() != 0) {
+        for (r.tests) |t| {
+            if (retries.done.contains(t.path)) try out.print(a, "{s}\n", .{t.path});
+        }
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fs.path.join(a, &.{ folder, "leave" }), .data = out.items });
 }
 
 /// After a run that nobody can read the results of, and that failed.
@@ -347,23 +415,26 @@ pub fn forget(a: A, io: Io, program: S) !void {
 }
 
 const Results = struct {
-    ok: std.StringHashMapUnmanaged(void) = .empty,
+    ok: StringHashMapUnmanaged(void) = .empty,
     failed: bool = false,
 };
 
 fn readLog(a: A, io: Io, folder: S) !S {
-    return Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "log" }), a, .limited(256 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
+    return Io.Dir.cwd().readFileAlloc(io, try fs.path.join(a, &.{ folder, "log" }), a, .limited(256 << 20)) catch |err|
+        if (err == error.FileNotFound) "" else return err;
 }
 
 fn results(a: A, io: Io, folder: S) !Results {
     const log = try readLog(a, io, folder);
     var out: Results = .{};
-    var lines = std.mem.splitScalar(u8, log, '\n');
+    var lines = mem.splitScalar(u8, log, '\n');
     // Text without an end of line may be half a name.
-    while (lines.next()) |line| if (lines.index != null) {
-        if (std.mem.startsWith(u8, line, "ok ")) try out.ok.put(a, line["ok ".len..], {});
-        if (std.mem.startsWith(u8, line, "failed")) out.failed = true;
-    };
+    while (lines.next()) |line| {
+        if (lines.index != null) {
+            if (mem.startsWith(u8, line, "ok ")) try out.ok.put(a, line["ok ".len..], {});
+            if (mem.startsWith(u8, line, "failed")) out.failed = true;
+        }
+    }
     return out;
 }
 
@@ -378,7 +449,7 @@ pub const Inventory = struct {
     reported: usize = 0,
 
     fn emit(self: *const Inventory, row: anytype) !void {
-        try std.json.Stringify.value(row, .{}, self.out);
+        try json.Stringify.value(row, .{}, self.out);
         try self.out.writeByte('\n');
     }
 
@@ -405,7 +476,7 @@ pub const Inventory = struct {
     }
 
     pub fn verify(self: *const Inventory, io: Io, file: S, i: usize) !void {
-        if (!std.meta.eql(self.suites[i].program, try stamp(io, file))) return error.MissingTestFootprint;
+        if (!meta.eql(self.suites[i].program, try stamp(io, file))) return error.MissingTestFootprint;
     }
 
     const Outcome = enum { ok, failed, ignored, kept };
@@ -418,27 +489,27 @@ pub const Inventory = struct {
         if (selection) |p| {
             if (p.leave.len != tests.len) return error.MissingTestFootprint;
             for (p.record.tests, tests) |ran, listed| {
-                if (!std.mem.eql(u8, ran.path, listed.path)) return error.MissingTestFootprint;
+                if (!mem.eql(u8, ran.path, listed.path)) return error.MissingTestFootprint;
             }
         }
-        var observed: std.StringHashMapUnmanaged(Outcome) = .empty;
+        var observed: StringHashMapUnmanaged(Outcome) = .empty;
         if (folder) |dir| {
-            var lines = std.mem.splitScalar(u8, try readLog(a, io, dir), '\n');
+            var lines = mem.splitScalar(u8, try readLog(a, io, dir), '\n');
             while (lines.next()) |line| {
                 if (lines.index == null) {
                     if (line.len != 0) self.complete = false;
                     break;
                 }
-                const split = std.mem.findScalarLast(u8, line, ' ') orelse {
+                const split = mem.findScalarLast(u8, line, ' ') orelse {
                     self.complete = false;
                     continue;
                 };
                 const label = line[0..split];
-                const outcome: Outcome = if (std.mem.eql(u8, label, "ok"))
+                const outcome: Outcome = if (mem.eql(u8, label, "ok"))
                     .ok
-                else if (std.mem.eql(u8, label, "failed") or std.mem.startsWith(u8, label, "failed: "))
+                else if (mem.eql(u8, label, "failed") or mem.startsWith(u8, label, "failed: "))
                     .failed
-                else if (std.mem.eql(u8, label, "ignored") or std.mem.startsWith(u8, label, "ignored: "))
+                else if (mem.eql(u8, label, "ignored") or mem.startsWith(u8, label, "ignored: "))
                     .ignored
                 else {
                     self.complete = false;
@@ -451,7 +522,10 @@ pub const Inventory = struct {
         var failed = false;
         for (tests, 0..) |t, index| {
             if (!self.filter.takes(t.path)) continue;
-            const outcome: Outcome = if (selection != null and selection.?.leave[index]) .kept else (observed.fetchRemove(t.path) orelse continue).value;
+            const outcome: Outcome = if (selection != null and selection.?.leave[index])
+                .kept
+            else
+                (observed.fetchRemove(t.path) orelse continue).value;
             if ((outcome == .ignored) != t.ignored.?) self.complete = false;
             failed = failed or outcome == .failed;
             try self.emit(.{ .event = "result", .suite = file, .name = t.path, .outcome = @tagName(outcome) });
@@ -471,13 +545,13 @@ pub const Inventory = struct {
 
 test "rust.check test inventory keeps selection, ignored and cached tests and detects interruptions" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const files = [_]S{ try std.fs.path.join(a, &.{ dir, "empty" }), try std.fs.path.join(a, &.{ dir, "integration" }) };
+    const files = [_]S{ try fs.path.join(a, &.{ dir, "empty" }), try fs.path.join(a, &.{ dir, "integration" }) };
     for (files) |file| try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = "a" });
     try note(a, t.io, files[0], &.{}, &.{}, null);
     try note(a, t.io, files[1], &.{
@@ -493,32 +567,47 @@ test "rust.check test inventory keeps selection, ignored and cached tests and de
     const alone = try Inventory.open(a, t.io, &files, &.{}, &listing.writer, true);
     try alone.finish(0, true);
     try t.expectEqual(3, alone.listed);
-    try t.expect(std.mem.find(u8, listing.written(), "\"empty_suite\"") != null);
-    try t.expect(std.mem.find(u8, listing.written(), "\"ignored\":true") != null);
+    try t.expect(mem.find(u8, listing.written(), "\"empty_suite\"") != null);
+    try t.expect(mem.find(u8, listing.written(), "\"ignored\":true") != null);
     var filtered: Io.Writer.Allocating = .init(a);
     try t.expectEqual(1, (try Inventory.open(a, t.io, &files, &.{ "--exact", "old" }, &filtered.writer, true)).listed);
-    try t.expectError(error.InventoryRequiresNameFilters, Inventory.open(a, t.io, &files, &.{"--skip"}, &filtered.writer, true));
-    for ([_]S{ "ok fresh\n", "failed fresh\n", "ok fresh" }, [_]u8{ 0, 101, 0 }, [_]bool{ true, true, false }) |last, code, complete| {
+    try t.expectError(
+        error.InventoryRequiresNameFilters,
+        Inventory.open(a, t.io, &files, &.{"--skip"}, &filtered.writer, true),
+    );
+    for ([_]S{
+        "ok fresh\n",
+        "failed fresh\n",
+        "ok fresh",
+    }, [_]u8{ 0, 101, 0 }, [_]bool{ true, true, false }) |last, code, complete| {
         var out: Io.Writer.Allocating = .init(a);
         var inv = try Inventory.open(a, t.io, &files, &.{}, &out.writer, false);
-        var listed = std.mem.tokenizeScalar(u8, listing.written(), '\n');
-        var combined = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        var listed = mem.tokenizeScalar(u8, listing.written(), '\n');
+        var combined = mem.tokenizeScalar(u8, out.written(), '\n');
         _ = listed.next();
         _ = combined.next();
         while (combined.next()) |line| try t.expectEqualStrings(listed.next().?, line);
-        try t.expect(std.mem.find(u8, out.written(), "\"finished\"") == null);
-        const selected: Plan = .{ .record = inv.suites[1], .salt = @splat(0), .leave = &.{ true, false, false }, .takes = &.{ true, true, true } };
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "log", .data = try std.mem.concat(a, u8, &.{ "ignored: pending fix pending\n", last }) });
+        try t.expect(mem.find(u8, out.written(), "\"finished\"") == null);
+        const selected: Plan = .{
+            .record = inv.suites[1],
+            .salt = @splat(0),
+            .leave = &.{ true, false, false },
+            .takes = &.{ true, true, true },
+        };
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "log",
+            .data = try mem.concat(a, u8, &.{ "ignored: pending fix pending\n", last }),
+        });
         try inv.report(a, t.io, files[0], 0, null, null, 0);
         try inv.report(a, t.io, files[1], 1, selected, dir, code);
         try inv.finish(code, false);
-        try t.expect(std.mem.find(u8, out.written(), "\"kept\"") != null);
+        try t.expect(mem.find(u8, out.written(), "\"kept\"") != null);
         try t.expectEqual(@as(usize, if (complete) 3 else 2), inv.reported);
-        var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        var lines = mem.tokenizeScalar(u8, out.written(), '\n');
         var finished = false;
         while (lines.next()) |line| {
-            const row = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
-            if (!std.mem.eql(u8, row.object.get("event").?.string, "finished")) continue;
+            const row = try json.parseFromSliceLeaky(json.Value, a, line, .{});
+            if (!mem.eql(u8, row.object.get("event").?.string, "finished")) continue;
             try t.expectEqual(complete, row.object.get("complete").?.bool);
             try t.expectEqual(@as(i64, code), row.object.get("status").?.integer);
             finished = true;
@@ -530,29 +619,36 @@ test "rust.check test inventory keeps selection, ignored and cached tests and de
 }
 
 pub const Retries = struct {
-    done: std.StringHashMapUnmanaged(void) = .empty,
+    done: StringHashMapUnmanaged(void) = .empty,
     remaining: ?usize = null,
     failed: bool = false,
 
     /// Only the watchdog writes this name and exits 86. Each retry removes one
     /// fixed test. Its group cannot pass as a whole any more (Record.whole).
     pub fn retry(self: *Retries, a: A, io: Io, program: S, selection: ?Plan, folder: S) !?S {
-        const name = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "retry" }), a, .limited(1 << 20)) catch |err| return if (err == error.FileNotFound) null else err;
+        const name = Io.Dir.cwd().readFileAlloc(
+            io,
+            try fs.path.join(a, &.{ folder, "retry" }),
+            a,
+            .limited(1 << 20),
+        ) catch |err| return if (err == error.FileNotFound) null else err;
         const r = if (selection) |p| p.record else try read(a, io, program);
-        if (!std.meta.eql(r.program, try stamp(io, program))) return error.MissingTestFootprint;
+        if (!meta.eql(r.program, try stamp(io, program))) return error.MissingTestFootprint;
         const left = self.remaining orelse r.tests.len;
         if (left == 0) return null;
         for (r.tests, 0..) |*t, i| {
-            if (!t.fixed or !std.mem.eql(u8, t.path, name)) continue;
+            if (!t.fixed or !mem.eql(u8, t.path, name)) continue;
             if (selection) |p| if (p.leave[i] or !p.takes[i]) return null;
             const ran = try results(a, io, folder);
             self.failed = self.failed or ran.failed;
             // Do not repeat completed independent side effects. No interrupted
             // attempt contributes a pass to the next invocation.
-            if (selection != null) for (r.tests) |other| {
-                if (!other.fixed and other.group == null and ran.ok.contains(other.path))
-                    try self.done.put(a, other.path, {});
-            };
+            if (selection != null) {
+                for (r.tests) |other| {
+                    if (!other.fixed and other.group == null and ran.ok.contains(other.path))
+                        try self.done.put(a, other.path, {});
+                }
+            }
             t.stalled();
             try write(a, io, program, r);
             self.remaining = left - 1;
@@ -566,7 +662,7 @@ pub const Retries = struct {
 pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
     const ok = (try results(a, io, folder)).ok;
     var passed: std.array_hash_map.Auto([32]u8, Pass) = .empty;
-    var hashes: std.StringHashMapUnmanaged(Snapshot) = .empty;
+    var hashes: StringHashMapUnmanaged(Snapshot) = .empty;
     const fresh = try a.alloc([]const answers.Question, p.leave.len);
     var index: usize = 0;
     @memset(fresh, &.{});
@@ -598,10 +694,14 @@ pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
         }
     }
     // One that passed before and now does not, with nothing changed, fails at times: it runs until it passes again.
-    var failed: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    var failed: AutoHashMapUnmanaged([32]u8, void) = .empty;
     for (p.record.tests, p.takes, now) |t, ran, passes| if (ran and !passes) try failed.put(a, p.salted(t.key), {});
     const most = @max(kept.least, kept.each * p.record.tests.len);
-    for (p.record.passed) |old| if (passed.count() < most and !failed.contains(old.key) and !passed.contains(old.key)) try passed.put(a, old.key, old);
+    for (p.record.passed) |old| {
+        if (passed.count() < most and !failed.contains(old.key) and !passed.contains(old.key)) {
+            try passed.put(a, old.key, old);
+        }
+    }
     var r = p.record;
     r.passed = passed.values();
     try write(a, io, program, r);
@@ -611,14 +711,14 @@ test "rust.reuse a test program has a plan of what to leave out, but on Windows 
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "program", .data = "x" });
     const file = try tmp.dir.realPathFileAlloc(t.io, "program", a);
     const tests = &[_]footprint.Test{.{ .path = "one", .key = @splat(1), .outside = null }};
     try note(a, t.io, file, tests, null, null);
-    const env: std.process.Environ.Map = .init(a);
+    const env: process.Environ.Map = .init(a);
     const all = builtin.os.tag == .windows or try std.Thread.getCpuCount() == 1;
     const first = try plan(a, t.io, file, &.{}, &env, false, ".", .build);
     try t.expectEqual(all, first == null);
@@ -636,7 +736,10 @@ test "rust.reuse a test program has a plan of what to leave out, but on Windows 
 // Serialize identical harnesses. A fresh directory beside the executable keeps
 // temp_dir stable, including across filtered runs and changes in test order.
 pub fn lock(a: A, io: Io, file: S) !Io.File {
-    return Io.Dir.cwd().createFile(io, try std.mem.concat(a, u8, &.{ file, ".lock" }), .{ .truncate = false, .lock = .exclusive });
+    return Io.Dir.cwd().createFile(io, try mem.concat(a, u8, &.{ file, ".lock" }), .{
+        .truncate = false,
+        .lock = .exclusive,
+    });
 }
 
 /// Windows gives a folder the rights of the one that it is in.
@@ -644,13 +747,13 @@ const private: Io.File.Permissions = if (builtin.os.tag == .windows) .default_di
 
 pub fn room(a: A, io: Io, file: S) !S {
     const cwd = Io.Dir.cwd();
-    const folder = try std.mem.concat(a, u8, &.{ file, ".world" });
+    const folder = try mem.concat(a, u8, &.{ file, ".world" });
     cwd.createDir(io, folder, private) catch |err| {
         if (err != error.PathAlreadyExists) return err;
         // Preserve any interrupted run, never adopt its inputs or temp files.
         var suffix: [16]u8 = undefined;
         io.random(&suffix);
-        const stale = try std.fmt.allocPrint(a, "{s}.{s}", .{ folder, std.fmt.bytesToHex(suffix, .lower) });
+        const stale = try fmt.allocPrint(a, "{s}.{s}", .{ folder, fmt.bytesToHex(suffix, .lower) });
         try cwd.rename(folder, cwd, stale, io);
         try cwd.createDir(io, folder, private);
     };
@@ -658,6 +761,7 @@ pub fn room(a: A, io: Io, file: S) !S {
 }
 
 const Snapshot = struct { bytes: S, digest: [64]u8 };
+
 fn field(r: *Io.Reader) !S {
     if (r.bufferedLen() < 4) return error.InvalidLog;
     const n = try r.takeInt(u32, .little);
@@ -665,8 +769,15 @@ fn field(r: *Io.Reader) !S {
     return r.take(n);
 }
 
-fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMapUnmanaged(Snapshot), plan_: *const Plan) ![]const answers.Question {
-    const name = try std.fmt.allocPrint(a, "{s}/inputs-{d}", .{ folder, index });
+fn observations(
+    a: A,
+    io: Io,
+    folder: S,
+    index: usize,
+    hashes: *StringHashMapUnmanaged(Snapshot),
+    plan_: *const Plan,
+) ![]const answers.Question {
+    const name = try fmt.allocPrint(a, "{s}/inputs-{d}", .{ folder, index });
     const data = try Io.Dir.cwd().readFileAlloc(io, name, a, .limited(100 << 20));
     if (data.len == 0) return error.InvalidLog;
     var r = Io.Reader.fixed(data);
@@ -689,25 +800,33 @@ fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMa
         var digest: [64]u8 = undefined;
         if (kind == 'i') {
             // The matching program question verifies the binary on replay.
-            if (missing or bytes.len != 0 or !std.mem.eql(u8, given, absolute) or !plan_.programs.contains(absolute)) return error.UnknownProgram;
+            if (missing or bytes.len != 0 or !mem.eql(u8, given, absolute) or !plan_.programs.contains(absolute)) {
+                return error.UnknownProgram;
+            }
             if (plan_.inspects_streams.contains(absolute)) return error.InheritedStream;
             continue;
         }
         if (kind == 'p') {
-            if (missing or bytes.len != 0 or !std.mem.eql(u8, given, absolute)) return error.InvalidLog;
+            if (missing or bytes.len != 0 or !mem.eql(u8, given, absolute)) return error.InvalidLog;
             digest = plan_.programs.get(absolute) orelse return error.UnknownProgram;
         } else if (kind == 'f' and !missing) {
             const entry = try hashes.getOrPut(a, absolute);
             if (!entry.found_existing) entry.value_ptr.* = .{ .bytes = bytes, .digest = hash(bytes) };
-            if (!std.mem.eql(u8, entry.value_ptr.bytes, bytes)) return error.ChangedFile;
+            if (!mem.eql(u8, entry.value_ptr.bytes, bytes)) return error.ChangedFile;
             digest = entry.value_ptr.digest;
         } else digest = hash(bytes);
-        try out.append(a, .{ .kind = kind, .given = given, .absolute = absolute, .missing = missing, .digest = digest });
+        try out.append(a, .{
+            .kind = kind,
+            .given = given,
+            .absolute = absolute,
+            .missing = missing,
+            .digest = digest,
+        });
     }
 }
 
 fn hash(bytes: S) [64]u8 {
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return std.fmt.bytesToHex(digest, .lower);
+    crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return fmt.bytesToHex(digest, .lower);
 }

@@ -1,7 +1,7 @@
-//! An edit whose functions ask the program for something else than they did. A queue that knows what the last program has
-//! gives them what they ask for (`code/past.zig`): what is there keeps its number and its place, and all that is new comes
-//! after it. Then `mono/renumber.zig` says from the notes of both which numbers and places a walk of the whole program
-//! would give. Nobody looks at a function that is as it was.
+//! An edit whose functions ask the program for something else than they did. A queue that knows what the last program
+//! has gives them what they ask for (`code/past.zig`): what is there keeps its number and its place, and all that is
+//! new comes after it. Then `mono/renumber.zig` says from the notes of both which numbers and places a walk of the
+//! whole program would give. Nobody looks at a function that is as it was.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const ids = @import("ids.zig");
@@ -12,7 +12,6 @@ const recursion = @import("recursion.zig");
 const last = @import("last.zig");
 const limits = @import("mono/effects/limits.zig");
 const nonshared = @import("mono/nonshared.zig");
-const IdMap = @import("map.zig").Map;
 const Kept = @import("kept.zig").Kept;
 const Map = @import("mono/renumber.zig").Map;
 const gone = @import("mono/renumber.zig").gone;
@@ -23,6 +22,8 @@ const Def = ids.Def;
 const Program = last.Program;
 const Follow = last.Follow;
 const S = []const u8;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
 const T = @FieldType(mono.Job, "key");
 const Notes = @FieldType(@FieldType(Program, "notes"), "notes");
 
@@ -37,7 +38,15 @@ pub fn of(f: *Follow, ahead: *record.Ahead) !Result {
     const k = f.k;
     const depth = if (main.q.reads) |r| r.depth() else undefined;
     const mark = main.q.mark();
-    var g: Grown = .{ .f = f, .a = f.a, .scratch = main.scratch, .l = f.l, .notes = f.l.notes.notes, .q = undefined, .past = undefined };
+    var g: Grown = .{
+        .f = f,
+        .a = f.a,
+        .scratch = main.scratch,
+        .l = f.l,
+        .notes = f.l.notes.notes,
+        .q = undefined,
+        .past = undefined,
+    };
     defer main.attach();
     defer ahead.queue = main;
     const made = g.make(ahead) catch |err| {
@@ -63,9 +72,9 @@ const Grown = struct {
     names: past.Names = undefined,
     why: ?S = null,
     /// Functions to make: they ask for something else, or nobody asked for them in the last program.
-    pending: std.ArrayList(Pending) = .empty,
+    pending: ArrayList(Pending) = .empty,
     made: std.AutoArrayHashMapUnmanaged(u32, Made) = .empty,
-    owners: std.ArrayList(Def) = .empty,
+    owners: ArrayList(Def) = .empty,
     limits: limits.Limits = .{},
 
     const Pending = struct { function: u32, key: T };
@@ -83,14 +92,25 @@ const Grown = struct {
         const out = try g.a.create(mono.Product);
         out.* = f.queue.out.*;
         out.module = .{ .word = out.module.word };
-        inline for (comptime std.meta.fieldNames(last.Data)) |name| @field(out.module, name) = try last.copy(g.a, @field(l.module, name));
+        inline for (comptime std.meta.fieldNames(last.Data)) |name| {
+            @field(out.module, name) = try last.copy(g.a, @field(l.module, name));
+        }
         for (out.module.extern_syms.items, 0..) |name, i| try out.module.extern_sym_map.put(g.a, name, @intCast(i));
         for (f.patches.items) |x| {
-            std.mem.writeInt(u32, out.module.globals.items[x.offset + l.at[0] ..][0..4], x.line, .little);
-            std.mem.writeInt(u32, out.module.globals.items[x.offset + l.at[1] ..][0..4], x.column, .little);
+            mem.writeInt(u32, out.module.globals.items[x.offset + l.at[0] ..][0..4], x.line, .little);
+            mem.writeInt(u32, out.module.globals.items[x.offset + l.at[1] ..][0..4], x.column, .little);
         }
         g.notes.pieces = try g.withoutStale(&out.module);
-        g.past = .{ .a = g.scratch, .namer = last.namer(f.k), .names = &l.parts, .kept = l.called, .notes = &g.notes, .module = &out.module, .pieces = l.module.pieces.items, .pointers = l.module.data_pointers.items };
+        g.past = .{
+            .a = g.scratch,
+            .namer = last.namer(f.k),
+            .names = &l.parts,
+            .kept = l.called,
+            .notes = &g.notes,
+            .module = &out.module,
+            .pieces = l.module.pieces.items,
+            .pointers = l.module.data_pointers.items,
+        };
         g.q = try f.queue.another(out, &g.past, &g.notes);
         defer f.queue.shared = g.q.shared;
         g.q.attach();
@@ -115,12 +135,16 @@ const Grown = struct {
         var stale: std.AutoHashMapUnmanaged(u32, void) = .empty;
         for (g.l.sites) |*x| if (x.node == .of and f.isEdited(x.item)) try stale.put(g.scratch, x.offset, {});
         if (stale.count() == 0) return out;
-        for (g.l.sites) |*x| if (x.node != .of or !f.isEdited(x.item)) {
-            _ = stale.remove(x.offset);
-        };
-        for (module.pieces.items, out) |x, *to| if (x.global and to.shared and stale.contains(x.at)) {
-            to.shared = false;
-        };
+        for (g.l.sites) |*x| {
+            if (x.node != .of or !f.isEdited(x.item)) {
+                _ = stale.remove(x.offset);
+            }
+        }
+        for (module.pieces.items, out) |x, *to| {
+            if (x.global and to.shared and stale.contains(x.at)) {
+                to.shared = false;
+            }
+        }
         return out;
     }
 
@@ -128,9 +152,11 @@ const Grown = struct {
     fn bring(g: *Grown) !void {
         const f = g.f;
         const k = f.k;
-        for (f.from, g.l.called, g.l.rows) |from, name, row| if (from.kind == .gone and name != 0 and row != last.no_row and k.reuse.holdsBeside(row)) {
-            try k.rows.put(k.a, name, .{ .file = 0, .row = @intCast(row) });
-        };
+        for (f.from, g.l.called, g.l.rows) |from, name, row| {
+            if (from.kind == .gone and name != 0 and row != last.no_row and k.reuse.holdsBeside(row)) {
+                try k.rows.put(k.a, name, .{ .file = 0, .row = @intCast(row) });
+            }
+        }
     }
 
     /// Makes what is asked for, until all that the program then has is there.
@@ -157,8 +183,14 @@ const Grown = struct {
             }
             if (log.lost) return g.refuse("something depends on who asked first");
             if (q.pool.wanted.items.len != 0) return error.UnplacedConstant;
-            const notes = try log.after(g.a, &g.notes, @intCast(q.jobs.items.len), @intCast(q.out.module.extern_syms.items.len));
-            const map = try Map.of(g.a, g.scratch, &notes, q.out.module.pieces.items) orelse return g.refuse("the notes make no sense");
+            const notes = try log.after(
+                g.a,
+                &g.notes,
+                @intCast(q.jobs.items.len),
+                @intCast(q.out.module.extern_syms.items.len),
+            );
+            const map = try Map.of(g.a, g.scratch, &notes, q.out.module.pieces.items) orelse
+                return g.refuse("the notes make no sense");
             try g.back(&map);
             if (g.pending.items.len == 0) return .{ notes, map };
             const keys = try g.scratch.alloc(T, g.pending.items.len);
@@ -174,7 +206,12 @@ const Grown = struct {
             if (from.kind != .gone or to == gone or g.made.contains(@intCast(n))) continue;
             if (g.l.called[n] == 0) {
                 // The program has the function that it made for itself.
-                try g.made.put(g.scratch, @intCast(n), .{ .function = g.l.rest[from.at], .kept = false, .alone = false, .moved = false });
+                try g.made.put(g.scratch, @intCast(n), .{
+                    .function = g.l.rest[from.at],
+                    .kept = false,
+                    .alone = false,
+                    .moved = false,
+                });
                 continue;
             }
             const key = if (g.q.jobs.items[n].key != T.unit) g.q.jobs.items[n].key else blk: {
@@ -184,7 +221,8 @@ const Grown = struct {
                     unknown = true;
                     continue;
                 };
-                break :blk (try k.old(&k.sides[0], at) orelse return g.refuse("a function that nobody asked for names something that is gone")).key;
+                break :blk (try k.old(&k.sides[0], at) orelse
+                    return g.refuse("a function that nobody asked for names something that is gone")).key;
             };
             try g.pending.append(g.scratch, .{ .function = @intCast(n), .key = key });
         }
@@ -200,11 +238,13 @@ const Grown = struct {
         if (try g.limits.one(q, n)) return g.refuse("an edit limits what functions do");
         const linked = q.workOf(n).linked;
         var x: Made = .{ .function = undefined, .kept = false, .alone = linked == null, .moved = false };
-        if (linked) |own| if (own.own) {
-            const code = &own.code.?;
-            x.function = code.*.function;
-            x.moved = record.number(&x.function, code.*.sites, own.sites);
-        };
+        if (linked) |own| {
+            if (own.own) {
+                const code = &own.code.?;
+                x.function = code.*.function;
+                x.moved = record.number(&x.function, code.*.sites, own.sites);
+            }
+        }
         if (linked == null or !linked.?.own) x.function = try q.lower(n, g.a);
         const other = try q.ended(n, &x.function);
         x.kept = !other and linked != null and linked.?.kept;
@@ -222,7 +262,9 @@ const Grown = struct {
             if (try nonshared.has(name)) return g.refuse("the program needs its own copy of a new import");
         }
         // The archives define what the program asks for in this order.
-        for (map.numbers.symbols[0 .. l.symbols orelse 0], 0..) |to, i| if (to != i) return g.refuse("the archives are asked for other imports");
+        for (map.numbers.symbols[0 .. l.symbols orelse 0], 0..) |to, i| {
+            if (to != i) return g.refuse("the archives are asked for other imports");
+        }
         var before: u32 = 0;
         var where: u32 = 0;
         for (l.module.definitions.items) |x| {
@@ -242,16 +284,20 @@ const Grown = struct {
         for (map.askers, levels, 0..) |by, *to, n| to.* = if (by == n) 0 else levels[by] + 1;
         const order = try Map.order(g.scratch, map.numbers.functions);
         const drop = g.q.q.lang(.drop_glue);
-        for (levels, 0..) |level, n| if (level >= limit) {
-            const d = g.owners.items[order[n]];
-            var count: usize = 0;
-            var at: u32 = @intCast(n);
-            while (map.askers[at] != at) {
-                at = map.askers[at];
-                count += @intFromBool(g.owners.items[order[at]] == d);
+        for (levels, 0..) |level, n| {
+            if (level >= limit) {
+                const d = g.owners.items[order[n]];
+                var count: usize = 0;
+                var at: u32 = @intCast(n);
+                while (map.askers[at] != at) {
+                    at = map.askers[at];
+                    count += @intFromBool(g.owners.items[order[at]] == d);
+                }
+                if ((if (drop == d) count / 4 else count) > limit) {
+                    return g.refuse("functions ask for each other without an end");
+                }
             }
-            if ((if (drop == d) count / 4 else count) > limit) return g.refuse("functions ask for each other without an end");
-        };
+        }
     }
 
     /// The last program with all that is new.
@@ -288,8 +334,12 @@ const Grown = struct {
     /// Those that no kept instance is, and that the last program did not have so.
     fn named(g: *Grown, p: *const Program) ![]const past.Parts.Function {
         const machines: past.Machines = try .of(&g.q);
-        var out: std.ArrayList(past.Parts.Function) = .empty;
-        for (g.made.keys()) |i| if (p.called[i] == 0 and (i >= g.l.called.len or g.l.called[i] != 0)) try out.append(g.a, .{ .number = i, .is = machines.is(&g.q, i) });
+        var out: ArrayList(past.Parts.Function) = .empty;
+        for (g.made.keys()) |i| {
+            if (p.called[i] == 0 and (i >= g.l.called.len or g.l.called[i] != 0)) {
+                try out.append(g.a, .{ .number = i, .is = machines.is(&g.q, i) });
+            }
+        }
         return out.items;
     }
 
@@ -299,8 +349,8 @@ const Grown = struct {
         const l = g.l;
         const a = g.a;
         const old = l.called.len;
-        const called = try std.mem.concat(a, u128, &.{ l.called, try zeros(a, u128, n - old) });
-        const rows = try std.mem.concat(a, u32, &.{ l.rows, try zeros(a, u32, n - old) });
+        const called = try mem.concat(a, u128, &.{ l.called, try zeros(a, u128, n - old) });
+        const rows = try mem.concat(a, u32, &.{ l.rows, try zeros(a, u32, n - old) });
         @memset(rows[old..], last.no_row);
         const attrs = try a.alloc(Program.Attrs, n);
         @memcpy(attrs[0..old], l.attrs);
@@ -309,26 +359,36 @@ const Grown = struct {
             called[i] = 0;
             rows[i] = last.no_row;
         }
-        var apart: std.ArrayList(Program.Apart) = .empty;
-        var moved: std.ArrayList(Program.Moved) = .empty;
-        var numbers: std.ArrayList(Program.Number) = .empty;
-        for (l.moved) |x| if (!g.made.contains(x.function)) {
-            try moved.append(a, .{ .function = x.function, .start = @intCast(numbers.items.len), .len = x.len });
-            try numbers.appendSlice(a, l.numbers[x.start..][0..x.len]);
-        };
+        var apart: ArrayList(Program.Apart) = .empty;
+        var moved: ArrayList(Program.Moved) = .empty;
+        var numbers: ArrayList(Program.Number) = .empty;
+        for (l.moved) |x| {
+            if (!g.made.contains(x.function)) {
+                try moved.append(a, .{ .function = x.function, .start = @intCast(numbers.items.len), .len = x.len });
+                try numbers.appendSlice(a, l.numbers[x.start..][0..x.len]);
+            }
+        }
         for (k.used.items) |*x| {
             const code = &x.record.result.code.?;
             if (g.made.get(x.function).?.kept) called[x.function] = x.name;
             if (x.from != .held or x.from.held.file != 0) {
-                try apart.append(a, .{ .function = x.function, .asks = try k.asks(x.key, x.record) orelse return g.refuse("nobody can keep an edited function"), .known = try .of(a, code, x.numbers) });
+                try apart.append(a, .{
+                    .function = x.function,
+                    .asks = try k.asks(x.key, x.record) orelse return g.refuse("nobody can keep an edited function"),
+                    .known = try .of(a, code, x.numbers),
+                });
                 continue;
             }
             rows[x.function] = x.from.held.row;
             if (!g.made.get(x.function).?.moved) continue;
-            try moved.append(a, .{ .function = x.function, .start = @intCast(numbers.items.len), .len = @intCast(code.sites.len) });
+            try moved.append(a, .{
+                .function = x.function,
+                .start = @intCast(numbers.items.len),
+                .len = @intCast(code.sites.len),
+            });
             for (code.sites, x.numbers) |site, to| try numbers.append(a, .{ .at = site.at, .to = to });
         }
-        std.mem.sort(Program.Moved, moved.items, {}, struct {
+        mem.sort(Program.Moved, moved.items, {}, struct {
             fn before(_: void, x: Program.Moved, y: Program.Moved) bool {
                 return x.function < y.function;
             }
@@ -341,6 +401,7 @@ const Grown = struct {
         p.numbers = numbers.items;
         try g.chosen(p);
     }
+
     fn zeros(a: A, comptime X: type, n: usize) ![]X {
         const out = try a.alloc(X, n);
         @memset(out, 0);
@@ -352,7 +413,7 @@ const Grown = struct {
         const f = g.f;
         const map = &p.map.?;
         const from = try g.scratch.alloc(Follow.From, p.called.len);
-        var rest: std.ArrayList(ssa.Function) = .empty;
+        var rest: ArrayList(ssa.Function) = .empty;
         f.again.clearRetainingCapacity();
         for (from, p.called, 0..) |*to, name, i| {
             const there = map.numbers.functions[i] != gone;
@@ -391,8 +452,10 @@ const Grown = struct {
         for (now.sites) |*x| try new.put(g.scratch, same(x), {});
         const states = try last.filesOf(f.k, g.scratch);
         var files: std.array_hash_map.Auto(u128, u128) = .empty;
-        for ([_][]const Program.File{ g.l.files_of_sites, now.files }) |list| for (list) |x| try files.put(g.scratch, x.name, states.get(x.name) orelse x.state);
-        var sites: std.ArrayList(Program.Spot) = .empty;
+        for ([_][]const Program.File{ g.l.files_of_sites, now.files }) |list| {
+            for (list) |x| try files.put(g.scratch, x.name, states.get(x.name) orelse x.state);
+        }
+        var sites: ArrayList(Program.Spot) = .empty;
         for (g.l.sites) |*x| {
             if (x.node == .of and f.isEdited(x.item) or new.contains(same(x))) continue;
             try sites.append(a, x.*);
@@ -409,21 +472,29 @@ const Grown = struct {
         if (g.q.locations.offsets) |o| p.at = o[1..3].*;
         if (g.l.spans.len != 0) {
             const spans, _ = try g.q.pool.spans(a, &g.q.dispatch.vtables, false);
-            p.spans = try std.mem.concat(a, @TypeOf(spans[0]), &.{ g.l.spans, spans });
+            p.spans = try mem.concat(a, @TypeOf(spans[0]), &.{ g.l.spans, spans });
         }
         try g.closures(p);
     }
 
     fn closures(g: *Grown, p: *Program) !void {
-        var alone: std.ArrayList(u32) = .empty;
+        var alone: ArrayList(u32) = .empty;
         for (g.made.keys(), g.made.values()) |i, x| if (x.alone) try alone.append(g.scratch, i);
         var known: std.AutoHashMapUnmanaged(Def, void) = .empty;
         for (g.l.closures) |x| try known.put(g.scratch, x.def, {});
-        var out: std.ArrayList(Program.Closure) = .empty;
+        var out: ArrayList(Program.Closure) = .empty;
         try out.appendSlice(g.a, g.l.closures);
-        for (try @import("mono/mentioned.zig").of(&g.q, alone.items)) |x| if (!known.contains(x.def)) {
-            try out.append(g.a, .{ .def = x.def, .says = if (x.suspends) null else try g.f.k.says(g.q.q, x.def) orelse return g.refuse("nobody can keep a closure") });
-        };
+        for (try @import("mono/mentioned.zig").of(&g.q, alone.items)) |x| {
+            if (!known.contains(x.def)) {
+                try out.append(g.a, .{
+                    .def = x.def,
+                    .says = if (x.suspends)
+                        null
+                    else
+                        try g.f.k.says(g.q.q, x.def) orelse return g.refuse("nobody can keep a closure"),
+                });
+            }
+        }
         p.closures = out.items;
     }
 
@@ -432,8 +503,14 @@ const Grown = struct {
         const l = g.l;
         var h = std.crypto.hash.Blake3.init(.{});
         const m = &p.module;
-        for ([_]S{ &l.id, std.mem.sliceAsBytes(p.called[l.called.len..]), std.mem.sliceAsBytes(p.owners[l.called.len..]), m.rodata.items[l.module.rodata.items.len..], m.globals.items[l.module.globals.items.len..] }) |x| {
-            h.update(std.mem.asBytes(&x.len));
+        for ([_]S{
+            &l.id,
+            mem.sliceAsBytes(p.called[l.called.len..]),
+            mem.sliceAsBytes(p.owners[l.called.len..]),
+            m.rodata.items[l.module.rodata.items.len..],
+            m.globals.items[l.module.globals.items.len..],
+        }) |x| {
+            h.update(mem.asBytes(&x.len));
             h.update(x);
         }
         for (m.extern_syms.items[l.module.extern_syms.items.len..]) |name| {

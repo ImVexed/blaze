@@ -1,7 +1,7 @@
 //! What the definitions of a program's own crates say to others. The bodies of ordinary functions are not in it, and
 //! neither is what stands in them, so a build that finds the same as the last one knows that only what functions do
-//! changed. An instance that sees a closure is made again when the function around the closure is another one, and what the
-//! program makes for itself has `Kept.says`.
+//! changed. An instance that sees a closure is made again when the function around the closure is another one, and what
+//! the program makes for itself has `Kept.says`.
 const std = @import("std");
 const ids = @import("ids.zig");
 const facts_mod = @import("facts.zig");
@@ -12,8 +12,8 @@ const parts = facts_mod.parts;
 const Def = ids.Def;
 const A = std.mem.Allocator;
 
-/// Of one definition. The order of the definitions is not in it, for those that an edit adds come last, so all together say
-/// the sum of these.
+/// Of one definition. The order of the definitions is not in it, for those that an edit adds come last, so all together
+/// say the sum of these.
 pub const Said = [2]u128;
 pub const nothing: Said = @splat(0);
 
@@ -43,10 +43,16 @@ fn one(f: *const Facts, i: usize) Said {
     if (d == Def.none) return nothing;
     const digests = f.digests[i * parts ..][0..parts];
     const body = if (feeds(f, d)) |item| f.digests[f.position(item).? * parts + @backingInt(Part.body)] else 0;
-    var all = [_]u128{ f.names[i], digests[@backingInt(Part.shell)], digests[@backingInt(Part.scope)], digests[@backingInt(Part.children)], body };
+    var all = [_]u128{
+        f.names[i],                          digests[@backingInt(Part.shell)], digests[@backingInt(Part.scope)],
+        digests[@backingInt(Part.children)], body,
+    };
     const home = f.home(d);
     // Such a one has the digest of the part that it stands in.
-    if (home != d and feeds(f, home) == null and all[1] == f.digests[f.position(home).? * parts + @backingInt(Part.body)]) {
+    if (home != d and
+        feeds(f, home) == null and
+        all[1] == f.digests[f.position(home).? * parts + @backingInt(Part.body)])
+    {
         all[1] = 0;
         all[4] = 0;
     }
@@ -64,6 +70,7 @@ pub fn each(a: A, f: *const Facts, team: Team) A.Error![]Said {
     const Work = struct {
         f: *const Facts,
         out: []Said,
+
         fn of(w: *const @This(), _: usize, i: usize) void {
             w.out[i] = one(w.f, i);
         }
@@ -75,13 +82,22 @@ pub fn each(a: A, f: *const Facts, team: Team) A.Error![]Said {
 
 /// Brings `list` up to date after an edit. `inside` got other bodies or are new, with all that lies in them, and `around`
 /// got something that has a name.
-pub fn renew(a: A, f: *const Facts, list: []Said, inside: []const []const Def, around: []const Def, gone: []const Def) A.Error!void {
+pub fn renew(
+    a: A,
+    f: *const Facts,
+    list: []Said,
+    inside: []const []const Def,
+    around: []const Def,
+    gone: []const Def,
+) A.Error!void {
     var all: std.ArrayList(Def) = .empty;
     defer all.deinit(a);
-    for (inside) |these| for (these) |d| {
-        try all.append(a, d);
-        try facts_mod.within(a, f.db.crates.unkept[d.crate], d, &all);
-    };
+    for (inside) |these| {
+        for (these) |d| {
+            try all.append(a, d);
+            try facts_mod.within(a, f.db.crates.unkept[d.crate], d, &all);
+        }
+    }
     try all.appendSlice(a, around);
     for (all.items) |d| {
         const i = f.position(d).?;
@@ -92,8 +108,10 @@ pub fn renew(a: A, f: *const Facts, list: []Said, inside: []const []const Def, a
 
 pub fn sum(list: []const Said) [32]u8 {
     var out: Said = nothing;
-    for (list) |x| for (&out, x) |*to, y| {
-        to.* +%= y;
-    };
+    for (list) |x| {
+        for (&out, x) |*to, y| {
+            to.* +%= y;
+        }
+    }
     return @bitCast(out);
 }

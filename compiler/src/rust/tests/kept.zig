@@ -11,8 +11,11 @@ const work = @import("../../fast/work_pool.zig");
 const prelude = @import("programs.zig").items;
 const A = std.mem.Allocator;
 const S = []const u8;
+const debug = std.debug;
+const heap = std.heap;
 
 threadlocal var text: S = "";
+
 fn read(_: A, _: S) !S {
     return text;
 }
@@ -32,11 +35,13 @@ const Built = struct {
         return build(a, pool, source, last, verdict == .known, .instances);
     }
 
-    /// `through` and `direct`: `small` depends on two more crates, on the lower one only through the upper one or also itself.
-    /// `omit_owners` and `omit_both` say nothing of the bodies in the program, and the second still has instances.
+    /// `through` and `direct`: `small` depends on two more crates, on the lower one only through the upper one or also
+    /// itself. `omit_owners` and `omit_both` say nothing of the bodies in the program, and the second still has
+    /// instances.
     const Mode = enum { instances, program_only, omit_owners, omit_both, through, direct };
+
     fn build(a: A, pool: *work.WorkPool, source: S, last: Left, known: bool, mode: Mode) !Built {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
         text = source;
@@ -44,15 +49,55 @@ const Built = struct {
         const Dep = @import("../names/crate.zig").Dependency;
         var deps: []const Dep = &.{};
         if (mode == .through or mode == .direct) {
-            const lower: Dep = .{ .name = "lower", .crate = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "lower", .file = "lower.rs", .read = read, .source = "#![no_core]", .edition = .rust2024 }) };
-            const upper: Dep = .{ .name = "upper", .crate = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "upper", .file = "upper.rs", .read = read, .source = "#![no_core]", .edition = .rust2024, .deps = try mem.dupe(Dep, &.{lower}) }) };
+            const lower: Dep = .{
+                .name = "lower",
+                .crate = try s.add(.{
+                    .symbols = s.symbols,
+                    .id = @fromBackingInt(0),
+                    .name = "lower",
+                    .file = "lower.rs",
+                    .read = read,
+                    .source = "#![no_core]",
+                    .edition = .rust2024,
+                }),
+            };
+            const upper: Dep = .{
+                .name = "upper",
+                .crate = try s.add(.{
+                    .symbols = s.symbols,
+                    .id = @fromBackingInt(1),
+                    .name = "upper",
+                    .file = "upper.rs",
+                    .read = read,
+                    .source = "#![no_core]",
+                    .edition = .rust2024,
+                    .deps = try mem.dupe(Dep, &.{lower}),
+                }),
+            };
             deps = try mem.dupe(Dep, if (mode == .through) &.{upper} else &.{ upper, lower });
         }
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(if (deps.len == 0) 0 else 2), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024, .deps = deps });
+        const c = try s.add(.{
+            .symbols = s.symbols,
+            .id = @fromBackingInt(if (deps.len == 0) 0 else 2),
+            .name = "small",
+            .file = "small.rs",
+            .read = read,
+            .edition = .rust2024,
+            .deps = deps,
+        });
         var db = try s.queries(@intCast(pool.threadCount()));
         var past: reuse.Past = .{ .key = @splat(7), .bytes = last.checked };
-        const found = try check.program(mem, t.allocator, &db, &.{.{ .crate = c, .known = known }}, .{ .pool = pool }, if (known) null else &past, .graph, null);
-        for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+        const found = try check.program(
+            mem,
+            t.allocator,
+            &db,
+            &.{.{ .crate = c, .known = known }},
+            .{ .pool = pool },
+            if (known) null else &past,
+            .graph,
+            null,
+        );
+        for (found.faults) |f| debug.print("{t} {s}\n", .{ f.cause, f.reason });
         try t.expectEqual(0, found.status());
         // The program writes into them.
         var files: Kept.Files = undefined;
@@ -61,26 +106,43 @@ const Built = struct {
         defer kept.close();
         const held = kept.proof != null;
         // No build turns the graph of an earlier one again.
-        for ([_]?*const reuse.Reuse{ &kept.reuse, if (kept.since) |*since| since else null }) |x| if (x) |r| {
-            if (r.old.units.len != 0) try t.expect(r.old.offsets.len != 0);
+        for ([_]?*const reuse.Reuse{ &kept.reuse, if (kept.since) |*since| since else null }) |x| {
+            if (x) |r| {
+                if (r.old.units.len != 0) try t.expect(r.old.offsets.len != 0);
+            }
+        }
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = if (mode != .program_only and mode != .omit_owners) try kept.keeper() else null,
         };
-        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = if (mode != .program_only and mode != .omit_owners) try kept.keeper() else null };
-        errdefer std.debug.print("fault {?s}\n", .{product.fault});
+        errdefer debug.print("fault {?s}\n", .{product.fault});
         try mono.fromDatabase(mem, &db, c, pool, &product, null);
         kept.watch(if (mode == .omit_owners or mode == .omit_both) &.{} else product.owners);
         _ = try kept.finish(mem);
         var names: std.array_hash_map.String(void) = .empty;
         var taken: usize = 0;
-        for (kept.used.items) |x| if (x.from == .made) {
-            const d = db.types.get(x.key).fn_def.def;
-            try names.put(mem, if (c.column(d, .name) == .empty) @tagName(c.column(d, .kind)) else c.symbols.get(c.column(d, .name)), {});
-        } else {
-            taken += 1;
-        };
+        for (kept.used.items) |x| {
+            if (x.from == .made) {
+                const d = db.types.get(x.key).fn_def.def;
+                try names.put(
+                    mem,
+                    if (c.column(d, .name) == .empty)
+                        @tagName(c.column(d, .kind))
+                    else
+                        c.symbols.get(c.column(d, .name)),
+                    {},
+                );
+            } else {
+                taken += 1;
+            }
+        }
         var there: usize = 0;
-        for (product.module.functions.items) |*f| for (files) |file| {
-            there += @intFromBool(f.insts.len != 0 and @intFromPtr(f.insts.bytes) -% @intFromPtr(file.ptr) < file.len);
-        };
+        for (product.module.functions.items) |*f| {
+            for (files) |file| {
+                there += @intFromBool(f.insts.len != 0 and
+                    @intFromPtr(f.insts.bytes) -% @intFromPtr(file.ptr) < file.len);
+            }
+        }
         // Nobody copies the body of one that is taken.
         try t.expectEqual(taken, there);
         std.mem.sort(S, names.keys(), {}, struct {
@@ -95,8 +157,16 @@ const Built = struct {
             if (x.file == 0) left.instances[1] = &.{};
             left.instances[x.file] = try aligned(a, x.parts);
         }
-        return .{ .code = try a.dupe(u8, code), .made = try std.mem.join(a, " ", names.keys()), .taken = taken, .left = left, .held = held, .lost = kept.lost };
+        return .{
+            .code = try a.dupe(u8, code),
+            .made = try std.mem.join(a, " ", names.keys()),
+            .taken = taken,
+            .left = left,
+            .held = held,
+            .lost = kept.lost,
+        };
     }
+
     fn aligned(a: A, parts: []const S) ![]align(16) const u8 {
         var n: usize = 0;
         for (parts) |p| n += p.len;
@@ -133,7 +203,7 @@ const program = prelude ++
 test "rust.kept an edit makes the instances that read what it changed, and the program is that of a build from nothing" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const first: Built = try .of(a, lease.pool, program, .{}, .asked);
@@ -145,8 +215,8 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
     const after: Built = try .of(a, lease.pool, program, silent.left, .known);
     try t.expectEqualSlices(u8, first.code, after.code);
     try t.expectEqualStrings("", after.made);
-    // What is replaced, by what, and the functions of which an instance is made again. Whoever finds a method in an impl
-    // reads which items it has.
+    // What is replaced, by what, and the functions of which an instance is made again. Whoever finds a method in an
+    // impl reads which items it has.
     for ([_][3]S{
         .{ "fn small", "/// Said.\nfn small", "" },
         .{ "{ s.side }", "{ s.side + 1 }", "small" },
@@ -154,10 +224,14 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
         .{ "i32 = 3", "i32 = 4", "area" },
         .{ "[5, 6]", "[5, 7]", "listed" },
         .{ "fn apart", "fn new() {}\nfn apart", "" },
-        .{ "impl Shape for Square { fn area(&self) -> i32 { self.side }", "impl Shape for Square { fn area(&self) -> i32 { self.side } fn twice(&self) -> i32 { 1 }", "area start total twice" },
+        .{
+            "impl Shape for Square { fn area(&self) -> i32 { self.side }",
+            "impl Shape for Square { fn area(&self) -> i32 { self.side } fn twice(&self) -> i32 { 1 }",
+            "area start total twice",
+        },
         .{ "apart(x) +", "apart(x) + apart(2) +", "start" },
     }) |case| {
-        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, program, case[0]));
         const source = try std.mem.replaceOwned(u8, a, program, case[0], case[1]);
         const whole: Built = try .of(a, lease.pool, source, .{}, .asked);
@@ -174,7 +248,7 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
 test "rust.kept two files are the program of one that was written at once" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const edited = try std.mem.replaceOwned(u8, a, program, "{ s.side }", "{ s.side + 1 }");
@@ -186,16 +260,19 @@ test "rust.kept two files are the program of one that was written at once" {
     try t.expect(after.left.instances[1].len != 0 and !after.held);
     var left = after.left;
     // What it is, whether it is the last one, and the functions of which an instance is made.
-    for ([_]struct { S, S, bool }{ .{ edited, whole.code, true }, .{ program, first.code, false }, .{ program, first.code, true }, .{ edited, whole.code, false }, .{ edited, whole.code, true } }, 0..) |case, i| {
-        errdefer std.debug.print("step {d}\n", .{i});
+    for ([_]struct { S, S, bool }{
+        .{ edited, whole.code, true },  .{ program, first.code, false }, .{ program, first.code, true },
+        .{ edited, whole.code, false }, .{ edited, whole.code, true },
+    }, 0..) |case, i| {
+        errdefer debug.print("step {d}\n", .{i});
         const next: Built = try .of(a, lease.pool, case[0], left, .asked);
         try t.expectEqualSlices(u8, case[1], next.code);
         try t.expectEqual(case[2], next.held);
         try t.expectEqualStrings(if (i == 3) "small" else "", next.made);
         left = next.left;
     }
-    // All that the second file has holds, and something that only the first has does not. What the program read says so,
-    // and so do the instances by themselves.
+    // All that the second file has holds, and something that only the first has does not. What the program read says
+    // so, and so do the instances by themselves.
     const both = try std.mem.replaceOwned(u8, a, edited, "= TABLE; b }", "= TABLE; b + 1 }");
     const fresh: Built = try .of(a, lease.pool, both, .{}, .asked);
     for ([_]Built.Mode{ .instances, .omit_both }) |mode| {
@@ -207,16 +284,26 @@ test "rust.kept two files are the program of one that was written at once" {
         try t.expectEqualStrings("listed", inside.made);
         try t.expect(!inside.held);
     }
-    // Who writes the first file can end before the second one is gone. The rows that the second one names are then others:
-    // `listed` is where `small` was, of which it says that nobody uses it.
+    // Who writes the first file can end before the second one is gone. The rows that the second one names are then
+    // others: `listed` is where `small` was, of which it says that nobody uses it.
     try t.expectEqual(1, std.mem.count(u8, edited, "{ small("));
     const turned = try std.mem.replaceOwned(u8, a, edited, "{ small(", "{ listed() + small(");
-    const below: Built = try .build(a, lease.pool, edited, (try Built.build(a, lease.pool, program, .{}, false, .omit_both)).left, false, .omit_both);
+    const below: Built = try .build(
+        a,
+        lease.pool,
+        edited,
+        (try Built.build(a, lease.pool, program, .{}, false, .omit_both)).left,
+        false,
+        .omit_both,
+    );
     const third: Built = try .build(a, lease.pool, turned, .{}, false, .omit_both);
-    const torn: Left = .{ .checked = third.left.checked, .instances = .{ third.left.instances[0], below.left.instances[1] } };
+    const torn: Left = .{
+        .checked = third.left.checked,
+        .instances = .{ third.left.instances[0], below.left.instances[1] },
+    };
     const last = try std.mem.replaceOwned(u8, a, turned, "= TABLE; b }", "= TABLE; b + 1 }");
     for ([_]S{ program, edited, turned, last }, 0..) |source, n| {
-        errdefer std.debug.print("source {d}\n", .{n});
+        errdefer debug.print("source {d}\n", .{n});
         const next: Built = try .build(a, lease.pool, source, torn, false, .omit_both);
         try t.expectEqualSlices(u8, (try Built.of(a, lease.pool, source, .{}, .asked)).code, next.code);
         try t.expect(!next.held);
@@ -226,11 +313,17 @@ test "rust.kept two files are the program of one that was written at once" {
 test "rust.kept an instance that is taken still says what it does for each constant that a call passes" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const source = try std.mem.concat(a, u8, &.{
-        try std.mem.replaceOwned(u8, a, program, "small(&Square { side: x }) +", "small(&Square { side: x }) + near() +"),
+        try std.mem.replaceOwned(
+            u8,
+            a,
+            program,
+            "small(&Square { side: x }) +",
+            "small(&Square { side: x }) + near() +",
+        ),
         \\enum Way { Here, There }
         \\extern "C" { fn away(); }
         \\fn go(way: Way) { match way { Way::Here => {} Way::There => unsafe { away() } } }
@@ -250,7 +343,7 @@ test "rust.kept an instance that is taken still says what it does for each const
 test "rust.kept an instance with the identity or the name of a type is kept until what names the type changes" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const source = prelude ++
@@ -288,7 +381,7 @@ test "rust.kept an instance with the identity or the name of a type is kept unti
         .{ "Deep<T>(", "Deep<T = i32>(", "long start" },
         .{ "One(i32)", "One(i64)", "start" },
     }) |case| {
-        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        errdefer debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, source, case[0]));
         const edited = try std.mem.replaceOwned(u8, a, source, case[0], case[1]);
         const whole: Built = try .of(a, lease.pool, edited, .{}, .asked);
@@ -302,7 +395,7 @@ test "rust.kept an instance with the identity or the name of a type is kept unti
 test "rust.kept an instance that names a symbol is kept until who defines the symbol changes" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const source = prelude ++
@@ -324,7 +417,13 @@ test "rust.kept an instance that names a symbol is kept until who defines the sy
         .{ source, "{ x + 1 }", "{ x + 2 }", "apart", 0 },
         // No record is of a function with the convention of C.
         .{ source, "-> i32 { x }", "-> i32 { x + 5 }", "", 0 },
-        .{ source, "fn apart", "mod also { #[unsafe(no_mangle)] extern \"C\" fn far(x: i32) -> i32 { x + 3 } } fn apart", "asks leaves", 0 },
+        .{
+            source,
+            "fn apart",
+            "mod also { #[unsafe(no_mangle)] extern \"C\" fn far(x: i32) -> i32 { x + 3 } } fn apart",
+            "asks leaves",
+            0,
+        },
         .{ source, "#[unsafe(no_mangle)] extern", "extern", "asks leaves", 0 },
         .{ source, "fn apart", "fn other() {} fn apart", "", 0 },
         .{ source, source, text_only, "asks leaves", 0 },
@@ -333,7 +432,7 @@ test "rust.kept an instance that names a symbol is kept until who defines the sy
         .{ with_item, "N: i32 = 3", "N: i32 = 4", "asks leaves", 2 },
     }) |case| {
         const before, const from, const to, const made, const lost = case;
-        errdefer std.debug.print("{s} -> {s}\n", .{ from, to });
+        errdefer debug.print("{s} -> {s}\n", .{ from, to });
         try t.expectEqual(1, std.mem.count(u8, before, from));
         const edited = try std.mem.replaceOwned(u8, a, before, from, to);
         const first: Built = try .of(a, lease.pool, before, .{}, .asked);
@@ -350,7 +449,7 @@ test "rust.kept an instance that names a symbol is kept until who defines the sy
 test "rust.mono native program reads reject a reached edit and expose a missing owner" {
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const source = prelude ++
@@ -374,15 +473,31 @@ test "rust.mono native two programs share a new instance and save its original r
     const lease = try work.acquirePool(t.io, 2);
     defer lease.release();
     const pool = lease.pool;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     text = program;
     var s: Session = try .init(a, &.{});
-    const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+    const c = try s.add(.{
+        .symbols = s.symbols,
+        .id = @fromBackingInt(0),
+        .name = "small",
+        .file = "small.rs",
+        .read = read,
+        .edition = .rust2024,
+    });
     var db = try s.queries(@intCast(pool.threadCount()));
     var past: reuse.Past = .{ .key = @splat(7) };
-    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c, .known = false }}, .{ .pool = pool }, &past, .graph, null);
+    const found = try check.program(
+        a,
+        t.allocator,
+        &db,
+        &.{.{ .crate = c, .known = false }},
+        .{ .pool = pool },
+        &past,
+        .graph,
+        null,
+    );
     try t.expectEqual(0, found.status());
     var shared: Kept.Shared = .{};
     var last: Left = .{};
@@ -390,7 +505,10 @@ test "rust.mono native two programs share a new instance and save its original r
         const k = try Kept.open(a, t.allocator, &db, &past, @splat(9), @splat(&.{}), .{ .pool = pool });
         defer k.close();
         shared.join(k, .{ .panic = try c.options.panics(), .target = null, .code = true });
-        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = try k.keeper() };
+        var product: mono.Product = .{
+            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .kept = try k.keeper(),
+        };
         try mono.fromDatabase(a, &db, c, pool, &product, null);
         k.watch(product.owners);
         try t.expect(k.used.items.len > 0);

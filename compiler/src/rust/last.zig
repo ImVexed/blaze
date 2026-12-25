@@ -1,12 +1,12 @@
-//! The program that the last build linked. Most edits change what a function does and not which functions, tables and data
-//! it asks for. Everything in the program then has the number and the place that it had, so a build takes the last program,
-//! gives it the new bodies, and walks nothing.
+//! The program that the last build linked. Most edits change what a function does and not which functions, tables and
+//! data it asks for. Everything in the program then has the number and the place that it had, so a build takes the last
+//! program, gives it the new bodies, and walks nothing.
 //!
 //! What has to be the same for that: all that definitions say to others (`Kept.shape`), what each function that is made
-//! again asks the program for and says to its callers (`Kept.asks`), what the tables and functions that the program makes
-//! for itself see of closures (`Kept.says`), and which caller locations are one record, for an edit moves the lines below
-//! it. A function that asks for something else gets that as in a new program, but for all that the last one has: `grown.zig`.
-//! Whatever else is not the same, is a reason to walk the program as if it was new.
+//! again asks the program for and says to its callers (`Kept.asks`), what the tables and functions that the program
+//! makes for itself see of closures (`Kept.says`), and which caller locations are one record, for an edit moves the
+//! lines below it. A function that asks for something else gets that as in a new program, but for all that the last one
+//! has: `grown.zig`. Whatever else is not the same, is a reason to walk the program as if it was new.
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const ids = @import("ids.zig");
@@ -22,6 +22,9 @@ const Part = @import("types/reads.zig").Part;
 const parts = @import("facts.zig").parts;
 const A = std.mem.Allocator;
 const Def = ids.Def;
+const ArrayList = std.ArrayList;
+const mem = std.mem;
+const meta = std.meta;
 const Key = [32]u8;
 const S = []const u8;
 const Site = @FieldType(mono.LinkedProgram.Location, "site");
@@ -92,9 +95,15 @@ pub const Program = struct {
     }
 
     pub const Attrs = struct { attrs: ssa.Attributes, heap: @FieldType(ssa.Function, "system_heap") };
-    /// The place of a caller location, as an edit elsewhere leaves it: a node of `item` by its order, or where `item` is
-    /// declared, or one that no item is known to have. `offset` is where its record is in the globals.
-    pub const Spot = struct { offset: u32, file: u32, item: Def, node: union(enum) { of: u32, declared, unknown }, called: bool };
+    /// The place of a caller location, as an edit elsewhere leaves it: a node of `item` by its order, or where `item`
+    /// is declared, or one that no item is known to have. `offset` is where its record is in the globals.
+    pub const Spot = struct {
+        offset: u32,
+        file: u32,
+        item: Def,
+        node: union(enum) { of: u32, declared, unknown },
+        called: bool,
+    };
     /// Two builds that agree on `state` have each token of the file at the same place and with the same number.
     pub const File = struct { name: u128, state: u128 };
     /// `numbers` of a function, from `start` on.
@@ -143,9 +152,9 @@ pub const Data = blk: {
     const others = .{ "functions", "extern_sym_map", "traces" };
     var names: []const S = &.{};
     var types: []const type = &.{};
-    for (std.meta.fieldNames(ssa.Module)) |name| {
+    for (meta.fieldNames(ssa.Module)) |name| {
         if (for (others) |x| {
-            if (std.mem.eql(u8, x, name)) break true;
+            if (mem.eql(u8, x, name)) break true;
         } else false) continue;
         names = names ++ .{name};
         types = types ++ .{@FieldType(ssa.Module, name)};
@@ -153,8 +162,8 @@ pub const Data = blk: {
     break :blk @Struct(.auto, null, names, types[0..names.len], &@splat(.{}));
 };
 
-/// The program in `p`, for whoever writes it before anything changes `p`. `rewritten`: which files this build writes. The
-/// caller says what the others are.
+/// The program in `p`, for whoever writes it before anything changes `p`. `rewritten`: which files this build writes.
+/// The caller says what the others are.
 pub fn capture(k: *Kept, a: A, p: *const mono.Product, rewritten: [2]bool) !?Program {
     const linked = p.linked orelse return null;
     if (linked.valued) return null;
@@ -165,7 +174,7 @@ pub fn capture(k: *Kept, a: A, p: *const mono.Product, rewritten: [2]bool) !?Pro
     for (k.used.items) |*x| called[x.function] = x.name;
     for (linked.replaced) |i| called[i] = 0;
     const attrs = try a.alloc(Program.Attrs, n);
-    var rest: std.ArrayList(ssa.Function) = .empty;
+    var rest: ArrayList(ssa.Function) = .empty;
     for (p.module.functions.items, called, attrs) |*f, name, *to| {
         to.* = .{ .attrs = f.attrs, .heap = f.system_heap };
         if (name == 0) try rest.append(a, f.*);
@@ -174,20 +183,29 @@ pub fn capture(k: *Kept, a: A, p: *const mono.Product, rewritten: [2]bool) !?Pro
     for (bodies, 0..) |*to, i| to.* = facts.digests[i * parts + @backingInt(Part.body)];
     const places = try placesOf(k, a, linked.sites);
     var data: Data = undefined;
-    inline for (comptime std.meta.fieldNames(Data)) |name| @field(data, name) = @field(p.module, name);
+    inline for (comptime meta.fieldNames(Data)) |name| @field(data, name) = @field(p.module, name);
 
     // The program can have made another body of an instance.
-    var functions: std.ArrayList(past.Names.Function) = .empty;
-    for (k.used.items) |*x| if (called[x.function] == 0) try functions.append(a, .{ .name = x.name, .number = x.function });
+    var functions: ArrayList(past.Names.Function) = .empty;
+    for (k.used.items) |*x| {
+        if (called[x.function] == 0) try functions.append(a, .{ .name = x.name, .number = x.function });
+    }
     var named: past.Names = try .of(a, namer(k), &linked.parts);
     try functions.appendSlice(a, named.functions);
     named.functions = functions.items;
     const others = try othersOf(k, a, linked, rewritten) orelse return null;
     const closures = try a.alloc(Program.Closure, linked.closures.len);
     var q = k.db.worker(a, 0);
-    for (closures, linked.closures) |*to, x| to.* = .{ .def = x.def, .says = if (x.suspends) null else try k.says(&q, x.def) orelse return null };
+    for (closures, linked.closures) |*to, x| {
+        to.* = .{ .def = x.def, .says = if (x.suspends) null else try k.says(&q, x.def) orelse return null };
+    }
     var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]S{ std.mem.sliceAsBytes(called), std.mem.sliceAsBytes(p.owners), p.module.rodata.items, p.module.globals.items, std.mem.asBytes(&n) }) |x| h.update(x);
+    for ([_]S{
+        mem.sliceAsBytes(called), mem.sliceAsBytes(p.owners), p.module.rodata.items, p.module.globals.items,
+        mem.asBytes(&n),
+    }) |x| {
+        h.update(x);
+    }
     for (p.module.extern_syms.items) |name| {
         h.update(name);
         h.update("\x00");
@@ -234,6 +252,7 @@ pub fn namer(k: *Kept) past.Namer {
             const x: *Kept = @ptrCast(@alignCast(of));
             return x.sides[0].name(t);
         }
+
         fn itemOf(of: *anyopaque, d: Def) u128 {
             const x: *Kept = @ptrCast(@alignCast(of));
             return x.reuse.facts.name(d);
@@ -246,19 +265,26 @@ pub fn namer(k: *Kept) past.Namer {
 pub fn locateRows(k: *const Kept, a: A, p: *Program, rows: ?[]const u32) !void {
     const out = try a.alloc(u32, p.called.len);
     @memset(out, no_row);
-    for (k.used.items, 0..) |*x, i| if (p.called[x.function] != 0) {
-        out[x.function] = if (rows) |r| r[i] else if (x.from == .held and x.from.held.file == 0) x.from.held.row else no_row;
-    };
+    for (k.used.items, 0..) |*x, i| {
+        if (p.called[x.function] != 0) {
+            out[x.function] = if (rows) |r|
+                r[i]
+            else if (x.from == .held and x.from.held.file == 0)
+                x.from.held.row
+            else
+                no_row;
+        }
+    }
     p.rows = out;
 }
 
-/// Which functions of `p` are as a row of the first file has them. `left`: what this build writes. Null where the numbers in
-/// that file are of no program that is known.
+/// Which functions of `p` are as a row of the first file has them. `left`: what this build writes. Null where the
+/// numbers in that file are of no program that is known.
 pub fn standingIn(k: *const Kept, a: A, p: *const mono.Product, left: ?Kept.Left) !?mono.Standing {
     const linked = p.linked orelse return null;
     const new = if (left) |x| x.rows else null;
     const id, const numbers = if (new != null) .{ left.?.id, k.numbers } else k.heads[0];
-    for ([_]Key{ numbers, k.root }) |x| if (std.mem.allEqual(u8, &x, 0)) return null;
+    for ([_]Key{ numbers, k.root }) |x| if (mem.allEqual(u8, &x, 0)) return null;
     var file: Key = undefined;
     var h = std.crypto.hash.Blake3.init(.{});
     for ([_]S{ &id, &numbers, &k.root }) |x| h.update(x);
@@ -266,11 +292,20 @@ pub fn standingIn(k: *const Kept, a: A, p: *const mono.Product, left: ?Kept.Left
     if (k.followed != null) return .{ .file = file, .rows = k.standing.rows, .numbers = k.standing.numbers };
     const rows = try a.alloc(u32, p.module.functions.items.len);
     @memset(rows, no_row);
-    for (k.used.items, 0..) |*x, i| rows[x.function] = if (new) |r| r[i] else if (x.from == .held and x.from.held.file == 0) x.from.held.row else no_row;
+    for (k.used.items, 0..) |*x, i| {
+        rows[x.function] = if (new) |r|
+            r[i]
+        else if (x.from == .held and x.from.held.file == 0)
+            x.from.held.row
+        else
+            no_row;
+    }
     // The new file has the numbers of this program.
-    for ([_][]const u32{ linked.replaced, if (new == null) linked.moved else &.{} }) |list| for (list) |i| {
-        rows[i] = no_row;
-    };
+    for ([_][]const u32{ linked.replaced, if (new == null) linked.moved else &.{} }) |list| {
+        for (list) |i| {
+            rows[i] = no_row;
+        }
+    }
     return .{ .file = file, .rows = rows };
 }
 
@@ -280,20 +315,28 @@ pub fn filesOf(k: *const Kept, a: A) !IdMap(u128, u128) {
     const below = k.reuse.facts.crates;
     for (k.db.crates.unkept[below..], below..) |c, id| {
         var texts = c.texts.iterator();
-        while (texts.next()) |e| if (!e.value_ptr.part) {
-            const x = e.value_ptr;
-            const of = try out.getOrPutValue(a, nameOf(@intCast(id), x.file), 0);
-            // A file can be in a crate more than once.
-            of.value_ptr.* +%= x.tokens orelse Text.tokensOf(x, c.sources()[@backingInt(e.key_ptr.*)].tokens.starts orelse continue);
-        };
+        while (texts.next()) |e| {
+            if (!e.value_ptr.part) {
+                const x = e.value_ptr;
+                const of = try out.getOrPutValue(a, nameOf(@intCast(id), x.file), 0);
+                // A file can be in a crate more than once.
+                of.value_ptr.* +%= x.tokens orelse
+                    Text.tokensOf(x, c.sources()[@backingInt(e.key_ptr.*)].tokens.starts orelse continue);
+            }
+        }
     }
     return out;
 }
+
 fn nameOf(crate: u32, file: S) u128 {
-    return @import("names/text.zig").digestOf(&.{ std.mem.asBytes(&crate), file });
+    return @import("names/text.zig").digestOf(&.{ mem.asBytes(&crate), file });
 }
 
-pub fn placesOf(k: *Kept, a: A, list: []const mono.LinkedProgram.Location) !struct { sites: []const Program.Spot, files: []const Program.File } {
+pub fn placesOf(
+    k: *Kept,
+    a: A,
+    list: []const mono.LinkedProgram.Location,
+) !struct { sites: []const Program.Spot, files: []const Program.File } {
     var arena: std.heap.ArenaAllocator = .init(k.backing);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -307,9 +350,14 @@ pub fn placesOf(k: *Kept, a: A, list: []const mono.LinkedProgram.Location) !stru
         const known = !x.by.isMade() and facts.position(x.by) != null;
         to.* = .{ .item = if (!known) .none else if (x.definition) x.by else facts.home(x.by), .i = @intCast(i) };
     }
-    std.mem.sort(@TypeOf(from[0]), from, {}, struct {
+    mem.sort(@TypeOf(from[0]), from, {}, struct {
         fn before(_: void, x: @TypeOf(from[0]), y: @TypeOf(from[0])) bool {
-            return if (x.item.crate != y.item.crate) x.item.crate < y.item.crate else if (x.item.index != y.item.index) x.item.index < y.item.index else x.i < y.i;
+            return if (x.item.crate != y.item.crate)
+                x.item.crate < y.item.crate
+            else if (x.item.index != y.item.index)
+                x.item.index < y.item.index
+            else
+                x.i < y.i;
         }
     }.before);
     var nodes: Nodes = .{ .k = k, .a = scratch };
@@ -318,7 +366,20 @@ pub fn placesOf(k: *Kept, a: A, list: []const mono.LinkedProgram.Location) !stru
         const text = (try Locations.in(k.db.crates.unkept[it.site.crate], it.site, it.called)).text;
         const name = nameOf(it.site.crate, text.file);
         const file = try files.getOrPutValue(a, name, states.get(name) orelse return error.InvalidRecord);
-        to.* = .{ .offset = it.offset, .file = @intCast(file.index), .item = x.item, .called = it.called, .node = if (x.item == Def.none) .unknown else if (it.definition) .declared else if (try nodes.find(x.item, it.site)) |n| .{ .of = n } else .unknown };
+        to.* = .{
+            .offset = it.offset,
+            .file = @intCast(file.index),
+            .item = x.item,
+            .called = it.called,
+            .node = if (x.item == Def.none)
+                .unknown
+            else if (it.definition)
+                .declared
+            else if (try nodes.find(x.item, it.site)) |n|
+                .{ .of = n }
+            else
+                .unknown,
+        };
     }
     const out = try a.alloc(Program.File, files.count());
     for (out, files.keys(), files.values()) |*to, name, state| to.* = .{ .name = name, .state = state };
@@ -346,6 +407,7 @@ const Nodes = struct {
         }
         return n.list;
     }
+
     /// Null for a place in another item, or for a token that is not the node's own.
     fn find(n: *Nodes, item: Def, site: Site) !?u32 {
         const place = site.origin.place;
@@ -357,11 +419,12 @@ const Nodes = struct {
 };
 
 const Others = struct { moved: []const Program.Moved, numbers: []const Program.Number, apart: []const Program.Apart };
+
 /// What the files do not say about the numbers in the program.
 fn othersOf(k: *Kept, a: A, linked: mono.LinkedProgram, rewritten: [2]bool) !?Others {
-    var moved: std.ArrayList(Program.Moved) = .empty;
-    var numbers: std.ArrayList(Program.Number) = .empty;
-    var apart: std.ArrayList(Program.Apart) = .empty;
+    var moved: ArrayList(Program.Moved) = .empty;
+    var numbers: ArrayList(Program.Number) = .empty;
+    var apart: ArrayList(Program.Apart) = .empty;
     var next: usize = 0;
     for (k.used.items) |*x| {
         const code = &x.record.result.code.?;
@@ -369,11 +432,19 @@ fn othersOf(k: *Kept, a: A, linked: mono.LinkedProgram, rewritten: [2]bool) !?Ot
         const other = next < linked.moved.len and linked.moved[next] == x.function;
         const file: ?u1 = if (x.from == .held) x.from.held.file else null;
         if (other and !rewritten[file.?]) {
-            try moved.append(a, .{ .function = x.function, .start = @intCast(numbers.items.len), .len = @intCast(code.sites.len) });
+            try moved.append(a, .{
+                .function = x.function,
+                .start = @intCast(numbers.items.len),
+                .len = @intCast(code.sites.len),
+            });
             for (code.sites, x.numbers) |site, to| try numbers.append(a, .{ .at = site.at, .to = to });
         }
         if (rewritten[0] or file == 0) continue;
-        try apart.append(a, .{ .function = x.function, .asks = try k.asks(x.key, x.record) orelse return null, .known = try .of(a, code, x.numbers) });
+        try apart.append(a, .{
+            .function = x.function,
+            .asks = try k.asks(x.key, x.record) orelse return null,
+            .known = try .of(a, code, x.numbers),
+        });
     }
     return .{ .moved = moved.items, .numbers = numbers.items, .apart = apart.items };
 }
@@ -384,11 +455,22 @@ pub fn follow(k: *Kept, l: *const Program, queue: *mono.Queue, workers: ?*work.W
     if (recursion.of(queue.q) != recursion.default) return "the crate has a recursion limit";
     if (k.files[0] == null) return "no instances are kept";
     for (k.heads, l.files, [_]bool{ true, k.since != null }) |head, about, there| {
-        if (there and !std.mem.eql(u8, &head[0], &about) and !std.mem.eql(u8, &head[1], &l.id)) return "the instances are of another program";
+        if (there and !mem.eql(u8, &head[0], &about) and !mem.eql(u8, &head[1], &l.id)) {
+            return "the instances are of another program";
+        }
     }
     const facts = &k.reuse.facts;
-    if (!std.mem.eql(u128, l.names, facts.names) or !std.mem.eql(u8, &l.shape, &try k.shape())) return "more than the bodies of functions changed";
-    var f: Follow = .{ .k = k, .l = l, .queue = queue, .pool = pool, .a = queue.a, .edited = try .initEmpty(queue.scratch, facts.names.len) };
+    if (!mem.eql(u128, l.names, facts.names) or !mem.eql(u8, &l.shape, &try k.shape())) {
+        return "more than the bodies of functions changed";
+    }
+    var f: Follow = .{
+        .k = k,
+        .l = l,
+        .queue = queue,
+        .pool = pool,
+        .a = queue.a,
+        .edited = try .initEmpty(queue.scratch, facts.names.len),
+    };
     for (l.bodies, 0..) |digest, i| if (digest != facts.digests[i * parts + @backingInt(Part.body)]) f.edited.set(i);
     return f.run();
 }
@@ -404,15 +486,23 @@ pub const Follow = struct {
     /// By function: a row that holds in the first file, a place in `Program.rest`, or in `again`.
     from: []From = &.{},
     /// Functions that are made again, or are in the second file.
-    others: std.ArrayList(Other) = .empty,
+    others: ArrayList(Other) = .empty,
     /// The code of those, with the numbers of `Program`.
-    again: std.ArrayList(ssa.Function) = .empty,
+    again: ArrayList(ssa.Function) = .empty,
     /// By the name of one of `others`, its row in each file where that no longer holds.
     old: IdMap(u128, [2]?u31) = .empty,
-    patches: std.ArrayList(Patch) = .empty,
+    patches: ArrayList(Patch) = .empty,
 
     pub const From = packed struct(u32) { at: u30, kind: enum(u2) { first, rest, again, gone } };
-    const Other = struct { function: u32, asks: Key, known: Known, summary: ?record.Summary = null, made: ?record.Ahead.Made = null, key: T = undefined, numbers: []const u32 = &.{} };
+    const Other = struct {
+        function: u32,
+        asks: Key,
+        known: Known,
+        summary: ?record.Summary = null,
+        made: ?record.Ahead.Made = null,
+        key: T = undefined,
+        numbers: []const u32 = &.{},
+    };
     pub const Patch = struct { offset: u32, line: u32, column: u32 };
 
     pub fn isEdited(f: *const Follow, d: Def) bool {
@@ -431,7 +521,7 @@ pub const Follow = struct {
         const others = try f.remake(&ahead);
         if (others == .refused) return others.refused;
         timer.lap("last remake");
-        if (others == .same) if (try f.locate(true) == null) {
+        if (others == .same and try f.locate(true) == null) {
             timer.lap("last locate");
             for (f.others.items) |*x| try f.link(x);
             const why = try f.finish(f.l) orelse {
@@ -440,7 +530,8 @@ pub const Follow = struct {
             };
             f.forget();
             return why;
-        };
+        }
+
         f.patches.clearRetainingCapacity();
         const p = switch (try @import("grown.zig").of(f, &ahead)) {
             .refused => |why| return why,
@@ -464,7 +555,9 @@ pub const Follow = struct {
         for (f.l.called, f.l.rows, f.from, 0..) |name, row, *to, i| {
             const there = f.l.there(i) != null;
             if (name == 0) {
-                if (there and i < f.l.owners.len and f.isEdited(f.l.owners[i])) return "the program makes an edited function for itself";
+                if (there and i < f.l.owners.len and f.isEdited(f.l.owners[i])) {
+                    return "the program makes an edited function for itself";
+                }
                 to.* = .{ .at = rest, .kind = if (there) .rest else .gone };
                 rest += 1;
                 continue;
@@ -494,24 +587,35 @@ pub const Follow = struct {
         const a = f.queue.scratch;
         try f.old.ensureTotalCapacity(a, @intCast(f.others.items.len));
         for (f.others.items) |x| f.old.putAssumeCapacity(f.l.called[x.function], @splat(null));
-        for (k.files, k.counts, 0..) |file, count, n| if (file != null) {
-            const r = k.graphOf(@intCast(n));
-            for (0..count) |i| {
-                const name = r.nameBeside(i);
-                const at = f.old.getPtr(name) orelse continue;
-                if (r.holdsBeside(i)) try k.rows.put(k.a, name, .{ .file = @intCast(n), .row = @intCast(i) }) else at[n] = @intCast(i);
+        for (k.files, k.counts, 0..) |file, count, n| {
+            if (file != null) {
+                const r = k.graphOf(@intCast(n));
+                for (0..count) |i| {
+                    const name = r.nameBeside(i);
+                    const at = f.old.getPtr(name) orelse continue;
+                    if (r.holdsBeside(i)) {
+                        try k.rows.put(k.a, name, .{ .file = @intCast(n), .row = @intCast(i) });
+                    } else {
+                        at[n] = @intCast(i);
+                    }
+                }
             }
-        };
+        }
     }
 
     const Asked = union(enum) { same, others, refused: S };
+
     /// Makes what is in no file, and compares what it asks for.
     fn remake(f: *Follow, ahead: *record.Ahead) !Asked {
         const k = f.k;
-        for (f.l.closures) |x| if (f.isEdited(x.def)) {
-            const now = try k.says(f.queue.q, x.def);
-            if (x.says == null or now == null or !std.mem.eql(u8, &x.says.?, &now.?)) return .{ .refused = "the program has a table or a shim of a closure that is another one now" };
-        };
+        for (f.l.closures) |x| {
+            if (f.isEdited(x.def)) {
+                const now = try k.says(f.queue.q, x.def);
+                if (x.says == null or now == null or !mem.eql(u8, &x.says.?, &now.?)) {
+                    return .{ .refused = "the program has a table or a shim of a closure that is another one now" };
+                }
+            }
+        }
         const keys = try f.queue.scratch.alloc(T, f.others.items.len);
         for (keys, f.others.items) |*to, *x| to.* = x.key;
         try ahead.these(keys);
@@ -519,11 +623,13 @@ pub const Follow = struct {
         for (f.l.module.extern_syms.items, 0..) |name, i| try symbols.put(f.queue.scratch, name, @intCast(i));
         var same = true;
         for (f.others.items) |*x| {
-            const made = ahead.made.get(x.key) orelse return .{ .refused = "an edited function has a fault, or is the program's to make" };
+            const made = ahead.made.get(x.key) orelse
+                return .{ .refused = "an edited function has a fault, or is the program's to make" };
             if (made.from == null) return .{ .refused = "nobody keeps an edited function" };
-            const now = try k.asks(x.key, made.record) orelse return .{ .refused = "nobody can keep an edited function" };
+            const now = try k.asks(x.key, made.record) orelse
+                return .{ .refused = "nobody can keep an edited function" };
             x.made = made;
-            same = same and std.mem.eql(u8, &now, &x.asks);
+            same = same and mem.eql(u8, &now, &x.asks);
             if (!same) continue;
             // It can name now what it only mentioned.
             x.numbers = try x.known.at(f.a, &made.record.result.code.?, &symbols) orelse blk: {
@@ -543,8 +649,15 @@ pub const Follow = struct {
             const name = f.l.called[x.function];
             const gone = f.old.get(name).?;
             // The later file has what the last build made.
-            const newest: Held = k.rows.get(name) orelse if (gone[1]) |row| .{ .file = 1, .row = row } else if (gone[0]) |row| .{ .file = 0, .row = row } else return "a function of the last program is in no file";
-            const old = try k.old(&k.sides[0], newest) orelse return "a function of the last program names something that is gone";
+            const newest: Held = k.rows.get(name) orelse
+                if (gone[1]) |row|
+                    .{ .file = 1, .row = row }
+                else if (gone[0]) |row|
+                    .{ .file = 0, .row = row }
+                else
+                    return "a function of the last program is in no file";
+            const old = try k.old(&k.sides[0], newest) orelse
+                return "a function of the last program names something that is gone";
             x.key = old.key;
             x.summary = old.record.result.code.?.summary;
             if (apart.get(x.function)) |known| {
@@ -555,7 +668,8 @@ pub const Follow = struct {
             // When the last program was kept, it was in the first file.
             const row = f.l.rows[x.function];
             if (row == no_row) return "a function of the last program is in no file";
-            const first = try k.old(&k.sides[0], .{ .file = 0, .row = @intCast(row) }) orelse return "a function of the last program names something that is gone";
+            const first = try k.old(&k.sides[0], .{ .file = 0, .row = @intCast(row) }) orelse
+                return "a function of the last program names something that is gone";
             const code = &first.record.result.code.?;
             x.asks = try k.asks(first.key, first.record) orelse return "a file has what it cannot have";
             x.known = try .of(f.a, code, try f.numbersOf(x.function, code));
@@ -572,10 +686,13 @@ pub const Follow = struct {
         if (i == f.l.moved.len or f.l.moved[i].function != function) return &.{};
         return f.l.numbers[f.l.moved[i].start..][0..f.l.moved[i].len];
     }
+
     fn numbersOf(f: *Follow, function: u32, code: *const record.Code) ![]const u32 {
         const moved = f.movedOf(function);
         const out = try f.a.alloc(u32, code.sites.len);
-        for (code.sites, out, 0..) |site, *to, i| to.* = if (moved.len != 0) moved[i].to else record.numberAt(&code.function, site.at).*;
+        for (code.sites, out, 0..) |site, *to, i| {
+            to.* = if (moved.len != 0) moved[i].to else record.numberAt(&code.function, site.at).*;
+        }
         return out;
     }
 
@@ -590,29 +707,43 @@ pub const Follow = struct {
         for (changed, l.files_of_sites) |*to, x| to.* = now.get(x.name) != x.state;
         var there: Records = .{ .f = f };
         var nodes: Nodes = .{ .k = k, .a = scratch };
-        for (l.sites) |*x| if (changed[x.file]) {
-            const site: Site = switch (x.node) {
-                .unknown => return "a caller location stands in no function that is known",
-                .declared => @import("mono/dispatch.zig").definitionSite(f.queue.q, x.item),
-                // What it asks for now is in `others`.
-                .of => |n| if (f.isEdited(x.item)) continue else blk: {
-                    const place = (try nodes.of(x.item))[n];
-                    break :blk .{ .crate = x.item.crate, .origin = .{ .place = place, .token = k.db.crates.unkept[x.item.crate].ast(place.buffer).token(place.node) } };
-                },
-            };
-            if (try there.add(site, x.called, x.offset)) |why| return why;
-        };
+        for (l.sites) |*x| {
+            if (changed[x.file]) {
+                const site: Site = switch (x.node) {
+                    .unknown => return "a caller location stands in no function that is known",
+                    .declared => @import("mono/dispatch.zig").definitionSite(f.queue.q, x.item),
+                    // What it asks for now is in `others`.
+                    .of => |n| if (f.isEdited(x.item)) continue else blk: {
+                        const place = (try nodes.of(x.item))[n];
+                        break :blk .{
+                            .crate = x.item.crate,
+                            .origin = .{
+                                .place = place,
+                                .token = k.db.crates.unkept[x.item.crate].ast(place.buffer).token(place.node),
+                            },
+                        };
+                    },
+                };
+                if (try there.add(site, x.called, x.offset)) |why| return why;
+            }
+        }
         if (!same) return null;
-        for (f.others.items) |*x| for (x.made.?.record.needs, x.known.needs) |need, n| if (need == .site) {
-            if (need.site.site.crate < k.reuse.facts.crates) continue;
-            if (n == unknown) return "a caller location that nobody names";
-            if (try there.add(need.site.site, need.site.called, n)) |why| return why;
-        };
+        for (f.others.items) |*x| {
+            for (x.made.?.record.needs, x.known.needs) |need, n| {
+                if (need == .site) {
+                    if (need.site.site.crate < k.reuse.facts.crates) continue;
+                    if (n == unknown) return "a caller location that nobody names";
+                    if (try there.add(need.site.site, need.site.called, n)) |why| return why;
+                }
+            }
+        }
         // One that nobody names any more would not be there.
-        for (l.sites) |*x| if (changed[x.file] and !there.by_offset.contains(x.offset)) {
-            if (l.map) |*m| if (m.numbers.globals.within(x.offset) == null) continue;
-            return "a caller location is gone";
-        };
+        for (l.sites) |*x| {
+            if (changed[x.file] and !there.by_offset.contains(x.offset)) {
+                if (l.map) |*m| if (m.numbers.globals.within(x.offset) == null) continue;
+                return "a caller location is gone";
+            }
+        }
         return null;
     }
 
@@ -627,12 +758,18 @@ pub const Follow = struct {
             const f = r.f;
             const at = try Locations.in(f.k.db.crates.unkept[site.crate], site, called);
             const where = at.text.noted(at.byte);
-            const place: Place = .{ .file = nameOf(site.crate, at.text.file), .line = where.line, .column = where.column };
+            const place: Place = .{
+                .file = nameOf(site.crate, at.text.file),
+                .line = where.line,
+                .column = where.column,
+            };
             const there = try r.by_place.getOrPut(f.queue.scratch, place);
             if (there.found_existing and there.value_ptr.* != offset) return "two caller locations are one now";
             there.value_ptr.* = offset;
             const other = try r.by_offset.getOrPut(f.queue.scratch, offset);
-            if (other.found_existing) return if (std.meta.eql(other.value_ptr.*, place)) null else "one caller location is two now";
+            if (other.found_existing) {
+                return if (meta.eql(other.value_ptr.*, place)) null else "one caller location is two now";
+            }
             other.value_ptr.* = place;
             try f.patches.append(f.a, .{ .offset = offset, .line = where.line, .column = where.column });
             return null;
@@ -665,15 +802,20 @@ pub const Follow = struct {
         const out = f.queue.out;
         out.module = .{ .word = out.module.word };
         const map = if (p.map) |*m| m else null;
-        if (map) |m| m.data(a, f.queue.scratch, &p.module, p.notes.notes.pieces, p.threads_end, &out.module) catch |err| return if (err == error.Gone) nameless else err else {
-            inline for (comptime std.meta.fieldNames(Data)) |name| @field(out.module, name) = try copy(a, @field(p.module, name));
+        if (map) |m| {
+            m.data(a, f.queue.scratch, &p.module, p.notes.notes.pieces, p.threads_end, &out.module) catch |err|
+                return if (err == error.Gone) nameless else err;
+        } else {
+            inline for (comptime meta.fieldNames(Data)) |name| {
+                @field(out.module, name) = try copy(a, @field(p.module, name));
+            }
             for (out.module.extern_syms.items, 0..) |name, i| try out.module.extern_sym_map.put(a, name, @intCast(i));
         }
         const lines = out.module.globals.items;
         for (f.patches.items) |x| {
             const at = if (map) |m| m.numbers.globals.within(x.offset) orelse continue else x.offset;
-            std.mem.writeInt(u32, lines[at + p.at[0] ..][0..4], x.line, .little);
-            std.mem.writeInt(u32, lines[at + p.at[1] ..][0..4], x.column, .little);
+            mem.writeInt(u32, lines[at + p.at[0] ..][0..4], x.line, .little);
+            mem.writeInt(u32, lines[at + p.at[1] ..][0..4], x.column, .little);
         }
         const used = try a.alloc(u8, Kept.setSize(k.counts[0]));
         @memset(used, 0);
@@ -686,9 +828,11 @@ pub const Follow = struct {
             .rest, .again => {
                 const to = &functions.items[p.there(i).?];
                 to.* = if (from.kind == .rest) try copy(a, p.rest[from.at]) else f.again.items[from.at];
-                if (map) |m| if (to.machine) |x| {
-                    to.machine = m.machine(a, x) catch |err| return if (err == error.Gone) nameless else err;
-                };
+                if (map) |m| {
+                    if (to.machine) |x| {
+                        to.machine = m.machine(a, x) catch |err| return if (err == error.Gone) nameless else err;
+                    }
+                }
             },
         };
         // The numbers that last. The program that has them can go before the machine code is made.
@@ -709,6 +853,7 @@ pub const Follow = struct {
         out.begins = p.begins;
         return null;
     }
+
     const nameless = "a part of the program names one that is gone";
 
     const Each = struct {
@@ -751,10 +896,12 @@ fn ownersOf(a: A, p: *const Program, count: usize) ![]const Def {
     const m = if (p.map) |*x| x else return copy(a, p.owners);
     const out = try a.alloc(Def, count);
     @memset(out, .none);
-    for (p.owners, 0..) |d, i| if (m.numbers.functions[i] != renumber.gone) {
-        const to = m.numbers.functions[i];
-        out[to] = if (d.isMade() and d != Def.none and d.index != 0) try .init(.made, to + 1) else d;
-    };
+    for (p.owners, 0..) |d, i| {
+        if (m.numbers.functions[i] != renumber.gone) {
+            const to = m.numbers.functions[i];
+            out[to] = if (d.isMade() and d != Def.none and d.index != 0) try .init(.made, to + 1) else d;
+        }
+    }
     // The program's entry comes last, and is made from nothing.
     return if (count != 0 and out[count - 1] == Def.none) out[0 .. count - 1] else out;
 }
@@ -772,7 +919,12 @@ fn spansOf(a: A, map: ?*const Map, all: @FieldType(mono.Product, "spans")) !@Fie
 }
 
 /// The thread-locals go by their numbers.
-fn threadsOf(a: A, map: ?*const Map, block: ssa.Threads, all: @FieldType(mono.Product, "threads")) !@FieldType(mono.Product, "threads") {
+fn threadsOf(
+    a: A,
+    map: ?*const Map,
+    block: ssa.Threads,
+    all: @FieldType(mono.Product, "threads"),
+) !@FieldType(mono.Product, "threads") {
     const m = map orelse return copy(a, all);
     const order = try Map.order(a, m.numbers.threads);
     if (all.len == 0) return &.{};
@@ -795,16 +947,22 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
                 return out;
             }
             const out = try a.alloc(p.child, v.len);
-            if (comptime @import("../store/dense.zig").dense(p.child)) @memcpy(out, v) else for (out, v) |*to, x| to.* = try copy(a, x);
+            if (comptime @import("../store/dense.zig").dense(p.child)) {
+                @memcpy(out, v);
+            } else for (out, v) |*to, x| {
+                to.* = try copy(a, x);
+            }
             return out;
         },
         .optional => return if (v) |x| try copy(a, x) else null,
         .@"struct" => |s| {
             if (s.layout == .@"packed") return v;
             if (comptime @hasDecl(V, "Field") and @hasDecl(V, "Slice")) return v.clone(a);
-            if (comptime @hasField(V, "items") and @hasField(V, "capacity")) return .fromOwnedSlice(try copy(a, v.items));
+            if (comptime @hasField(V, "items") and @hasField(V, "capacity")) {
+                return .fromOwnedSlice(try copy(a, v.items));
+            }
             var out: V = undefined;
-            inline for (comptime std.meta.fieldNames(V)) |name| @field(out, name) = try copy(a, @field(v, name));
+            inline for (comptime meta.fieldNames(V)) |name| @field(out, name) = try copy(a, @field(v, name));
             return out;
         },
         .@"union" => return switch (v) {

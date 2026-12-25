@@ -11,6 +11,7 @@ comptime {
     for (lists) |name| if (!dense.dense(Of(name)) or @alignOf(Of(name)) > @alignOf(ssa.Inst)) @compileError(name);
     for (@typeInfo(ssa.Inst).@"struct".field_types) |T| if (!dense.dense(T)) @compileError(@typeName(T));
 }
+
 fn Of(comptime name: []const u8) type {
     return std.meta.Child(@FieldType(@FieldType(ssa.Function, name), "items"));
 }
@@ -28,7 +29,16 @@ const Plain = extern struct {
     pad: [5]u8 = @splat(0),
 
     fn of(f: *const ssa.Function) Plain {
-        var out: Plain = .{ .attrs = @bitCast(f.attrs), .distinct = f.param_noalias_mask, .insts = @intCast(f.insts.len), .lists = undefined, .params = @splat(.void), .count = f.param_count, .result = f.ret_type, .convention = f.convention };
+        var out: Plain = .{
+            .attrs = @bitCast(f.attrs),
+            .distinct = f.param_noalias_mask,
+            .insts = @intCast(f.insts.len),
+            .lists = undefined,
+            .params = @splat(.void),
+            .count = f.param_count,
+            .result = f.ret_type,
+            .convention = f.convention,
+        };
         inline for (lists, &out.lists) |name, *len| len.* = @intCast(@field(f, name).items.len);
         @memcpy(out.params[0..f.param_count], f.param_types[0..f.param_count]);
         return out;
@@ -61,7 +71,15 @@ pub fn over(bytes: Bytes) ?ssa.Function {
     if (bytes.len < @sizeOf(Plain)) return null;
     const p: *const Plain = @ptrCast(bytes.ptr);
     if (bytes.len != p.size() or p.count > ssa.MAX_PARAMS) return null;
-    var f: ssa.Function = .{ .name = "", .param_noalias_mask = p.distinct, .attrs = @bitCast(p.attrs), .param_types = p.params, .param_count = p.count, .ret_type = p.result, .convention = p.convention };
+    var f: ssa.Function = .{
+        .name = "",
+        .param_noalias_mask = p.distinct,
+        .attrs = @bitCast(p.attrs),
+        .param_types = p.params,
+        .param_count = p.count,
+        .ret_type = p.result,
+        .convention = p.convention,
+    };
     var at: usize = @sizeOf(Plain);
     inline for (lists, p.lists) |name, len| {
         const T = Of(name);
@@ -100,7 +118,10 @@ test "ir.ssa a body is the same in the memory of a file" {
     try t.expectEqual(null, over(bytes[0 .. bytes.len - 4]));
     try t.expectEqual(null, over(bytes[0..8]));
     const g = over(bytes).?;
-    try t.expect(std.meta.eql(f.signature().result, g.ret_type) and f.attrs == g.attrs and f.param_noalias_mask == g.param_noalias_mask and f.convention == g.convention);
+    try t.expect(std.meta.eql(f.signature().result, g.ret_type) and
+        f.attrs == g.attrs and
+        f.param_noalias_mask == g.param_noalias_mask and
+        f.convention == g.convention);
     try t.expectEqualSlices(ssa.IrType, f.signature().params, g.signature().params);
     inline for (lists) |name| try t.expectEqualSlices(Of(name), @field(f, name).items, @field(g, name).items);
     for (0..f.insts.len) |i| try t.expectEqual(f.insts.get(i), g.insts.get(i));
