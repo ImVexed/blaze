@@ -420,6 +420,23 @@ fn imm32(f: *const ssa.Function, v: u32) ?i32 {
     return math.cast(i32, @as(i64, @bitCast(f.constValueAt(v))));
 }
 
+/// The operand of `x & mask` whose low half, or low 16 or 8 bits, are the result. One copy takes them out.
+fn lowPart(f: *const ssa.Function, x: ssa.Inst) ?struct { of: u32, bits: u8 } {
+    if (x.op != .bit_and or x.ty == .u16) return null;
+    for ([_][2]u32{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
+        const ops_ = f.insts.items(.op);
+        if (ops_[pair[1]] != .const_u64 or ops_[pair[0]] == .const_u64) continue;
+        const bits: u8 = switch (f.constValueAt(pair[1])) {
+            math.maxInt(u8) => 8,
+            math.maxInt(u16) => 16,
+            math.maxInt(u32) => 32,
+            else => continue,
+        };
+        return .{ .of = pair[0], .bits = bits };
+    }
+    return null;
+}
+
 fn emitAlu(c: *Lower, row: mir.Inst, dst: Loc, ty: ssa.IrType) CodegenError!Reg {
     const direct = !c.strict and ty != .u16;
     if (row.op == .add and row.shift.amount != 0) {
@@ -1040,7 +1057,8 @@ fn ArchConfig(comptime win: bool) type {
         /// or a choice over its second value. `lea` adds, and `imul` multiplies by a constant, into another register.
         pub fn writesOver(f: *const ssa.Function, i: usize) bool {
             return switch (f.insts.items(.op)[i]) {
-                .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .select => true,
+                .bit_and => lowPart(f, f.insts.get(i)) == null,
+                .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .select => true,
                 .sub, .mul => f.insts.items(.op)[f.insts.items(.rhs)[i]] != .const_u64,
                 else => false,
             };
@@ -1051,6 +1069,7 @@ fn ArchConfig(comptime win: bool) type {
             const x = func.insts.get(user);
             const fits_i32 = math.cast(i32, @as(i64, @bitCast(val))) != null;
             const inst_ops = func.insts.items(.op);
+            if (lowPart(func, x)) |low| if (low.of != c) return true;
             return switch (x.op) {
                 .add, .bit_and, .bit_or, .bit_xor => blk: {
                     const other = inst_ops[if (is_rhs) x.lhs else x.rhs];
@@ -1943,7 +1962,13 @@ const Lower = struct {
         } else if (selected.op == .ldr_index or selected.op == .str_index) {
             result = try emitIndexedMem(lowering, inst_index, ssa_inst, selected);
         } else if (selected.op != .expand) {
-            result = try emitAlu(lowering, selected, lowering.loc[inst_index], ssa_inst.ty);
+            result = if (lowering.strict) try emitAlu(lowering, selected, lowering.loc[inst_index], ssa_inst.ty) else low: {
+                const part_ = lowPart(lowering.f, ssa_inst) orelse
+                    break :low try emitAlu(lowering, selected, lowering.loc[inst_index], ssa_inst.ty);
+                const to: Reg = if (inGpr(lowering.loc[inst_index])) reg(lowering.loc[inst_index]) else .rax;
+                try enc.movLow(machine_code, a, to, try lowering.regOr(part_.of, to), part_.bits);
+                break :low to;
+            };
         } else switch (ssa_inst.op) {
             .block, .param, .nop, .argument_area, .stack_alloc, .phi => return,
             .jump => try lowering.edge(block_id, ssa_inst.aux),

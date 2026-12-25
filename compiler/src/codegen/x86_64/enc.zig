@@ -155,6 +155,14 @@ pub fn movReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, false, 0x89, num(src), dst);
 }
 
+/// The low 8, 16 or 32 bits of `src`, and zeros above them.
+pub fn movLow(b: Buf, a: Allocator, dst: Reg, src: Reg, bits: u8) !void {
+    if (bits == 32) return movReg32(b, a, dst, src);
+    // Without a prefix 4 to 7 name the second bytes of the first four registers.
+    try rex(b, a, false, num(dst), 0, num(src), bits == 8 and num(src) >= 4);
+    try b.appendSlice(a, &.{ 0x0f, if (bits == 8) 0xb6 else 0xb7, 0xc0 | low(dst) << 3 | low(src) });
+}
+
 pub fn addReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x01, num(src), dst);
 }

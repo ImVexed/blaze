@@ -1110,3 +1110,44 @@ test "x86 a comparison that only a branch or a choice reads takes no register" {
     // Only those into the register of the result. No parameter makes room for an answer.
     try testing.expectEqual(2, moves);
 }
+
+test "x86 the low half of a word is one copy" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "halves", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const low = try b.bitAnd(p, try b.constU64(0xffff_ffff));
+    const short = try b.bitAnd(try b.constU64(0xffff), q);
+    const byte = try b.bitAnd(q, try b.constU64(0xff));
+    // What they came from is read once more, so each needs a register of its own.
+    try b.ret(try b.add(try b.mul(low, try b.add(p, short)), try b.mul(byte, q)));
+    _ = try m.addFunction(a, try b.finish());
+    var code = try x.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = code.functionBytes(0) };
+    var parts: [3]usize = @splat(0);
+    var constants: usize = 0;
+    var pos: u32 = 0;
+    while (pos < decoder.code.len) : (pos = decoder.decode(pos).?.next) {
+        const s = decoder.decode(pos).?;
+        if (s.kind == .imm) constants += 1;
+        if (s.kind == .mask) parts[switch (s.keep) {
+            0xff => 0,
+            0xffff => 1,
+            0xffff_ffff => 2,
+            else => return error.TestUnexpectedResult,
+        }] += 1;
+    }
+    try testing.expectEqual([3]usize{ 1, 1, 1 }, parts);
+    try testing.expectEqual(0, constants);
+    if (comptime live_x86) {
+        var arena = try JitArena.load(a, &code);
+        defer arena.deinit();
+        const run = try arena.getFn(*const fn (u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+        const v = [2]u64{ 0x1234_5678_9abc_def1, 0xfedc_ba98_7654_32a7 };
+        try testing.expectEqual(0x9abc_def1 *% (v[0] +% 0x32a7) +% 0xa7 *% v[1], run(v[0], v[1]));
+    }
+}
