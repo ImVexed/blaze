@@ -173,8 +173,6 @@ const Built = struct {
     alone: bool = false,
     programs: @import("settled.zig").Programs = .{},
     test_plan: ?session.Plan = null,
-    /// The programs are as they were, but tests are to run that nobody has read yet.
-    unread: bool = false,
 };
 
 /// What `load` does beside loading.
@@ -417,10 +415,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
         record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file, build_of);
         const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.reader(io), .{ .pool = workers })) {
             .yes => reuse: {
-                if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made, how.select)) {
-                    how.from.built.unread = true;
-                    break :reuse null;
-                }
+                if (how.tests and how.from == .built and !try passed.ready(a, io, record.built.made, how.select, .{ .pool = workers })) break :reuse null;
                 if (how.from == .built) {
                     how.from.built.dir = dir;
                     how.from.built.alone = file != null;
@@ -1849,7 +1844,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
             break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
         };
-        var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal, .select = if (built.unread) null else o.select };
+        var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal, .select = o.select };
         var settings = optimization;
         const collect = (o.tests or o.sample_run) and target == .aarch64_macos and o.goal != .size and !l.alone and at < asked and o.output == null;
         if (collect) settings.map = &dest.sampler_map;
@@ -1895,7 +1890,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             try notDone(a, w, "write", file, err);
             return .{ .status = 2, .library = l.library };
         };
-        if (o.tests) try passed.note(a, io, out, p.tests, if (at < asked) l.package.plan.built[i].?.cases else null);
+        if (o.tests) try passed.note(a, io, out, p.tests, if (at < asked) l.package.plan.built[i].?.cases else null, if (p.reach) |*g| (if (at < asked) g else null) else null);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
     }
@@ -2026,7 +2021,7 @@ pub fn userHome() !S {
 }
 
 /// `tests`: those of a harness.
-pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: ?executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64 };
+pub const Program = struct { tests: []const mono.footprint.Test = &.{}, reach: ?mono.footprint.Graph = null, image: ?executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64 };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
@@ -2067,7 +2062,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const early = dest != null and place != null and policy == null and optimization.inventory == null and root.harness != Def.none;
     if (early) if (place.?.kept.proof) |proof| {
         const prepared = now();
-        if (try dest.?.earlier(a, io, home, target, proof, linked, witness)) |tests| {
+        if (try dest.?.earlier(a, io, home, target, proof, linked, witness, .{ .pool = workers })) |tests| {
             try instances.Shelf.close(place.?, a, false);
             if (timing()) std.debug.print("us prepare {d} mono 0 save and verify 0 test footprints 0 kept {s}\n", .{ (prepared - start) / 1000, dest.?.name });
             return .{ .tests = tests, .image = null, .product = product, .lower_ns = prepared - start, .native_ns = now() - prepared };
@@ -2118,7 +2113,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     } else if (dest) |d| if (optimization.inventory == null and try d.holds(a, io, home, &product.module, symbols, target, product.entry, linked)) {
         if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module, linked.libraries.keys())) {
             if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ product.module.functions.items.len, d.name });
-            return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
+            return .{ .tests = tests, .reach = reach, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
         }
     };
     var hits: usize = 0;
@@ -2191,7 +2186,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
             return null;
         };
     }
-    return .{ .tests = tests, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
+    return .{ .tests = tests, .reach = reach, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
 /// One line for each cause, the one that stops most functions first.
@@ -4157,25 +4152,41 @@ test "rust.check tests run again according to trusted footprints in their own cr
     , &out.writer);
     try t.expectEqual(0, try runMade(a, t.io, hooks, .{ .quiet = true }, &.{}, &out.writer));
     try trial.runs(hooks, &.{"setter other"});
-    // What is to run is read, and the others say that nobody read them. A second question can read all of them.
+    // What is to run is read, and the others say that nobody read them. The next question reads its own without a build,
+    // and says what a build for it does.
     try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data =
         \\#[blaze::footprint(hooks, trusted = "may replace the panic handler")] fn install() { let _ = 1; }
         \\#[test] fn setter() { install(); }
         \\#[test] fn other() { install as fn(); }
         \\#[test] fn third() {}
     });
-    for ([_][]const S{ &.{"third"}, &.{ "--exact", "other" }, &.{} }, [_]?usize{ 2, null, 0 }) |words, unread| {
+    const questions = [_][]const S{ &.{"third"}, &.{ "--exact", "other" }, &.{} };
+    var before: ?@FieldType(@FieldType(passed.Plan, "record"), "tests") = null;
+    for (questions, [_]usize{ 2, 2, 0 }, 1..) |words, unread, next| {
         const select = try passed.Filter.of(a, words);
         const some = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .select = select, .target = trial.host }, trial.lease.pool, &out.writer);
         try t.expectEqual(0, some.status);
         const p = (try passed.plan(a, t.io, some.programs[0], words, &try testEnvironment(a, t.io, some, try unitOf(a, some, some.programs[0], true)), false, some.dir, .build)).?;
         var n: usize = 0;
         for (p.record.tests) |x| n += @intFromBool(x.unread);
-        if (unread) |wanted| try t.expectEqual(wanted, n);
-        try t.expect(try passed.ready(a, t.io, some.programs, select));
-        try t.expectEqual(n == 0, try passed.ready(a, t.io, some.programs, null));
-        if (unread == 2) for (p.record.tests) |x| try t.expectEqual(std.mem.eql(u8, x.path, "third"), x.fixed and x.outside == null);
+        try t.expectEqual(unread, n);
+        if (before) |tests| try t.expectEqualDeep(tests, p.record.tests);
+        try t.expect(try passed.ready(a, t.io, some.programs, select, .{}));
+        for (p.record.tests) |x| if (!x.unread) try t.expectEqual(unread == 2 and std.mem.eql(u8, x.path, "third"), x.fixed and x.outside == null);
         try t.expectEqual(0, try runMade(a, t.io, some, .{ .quiet = true }, words, &out.writer));
+        const other = questions[next % questions.len];
+        const graph_file = try std.mem.concat(a, u8, &.{ some.programs[0], ".reach" });
+        const bytes = try Io.Dir.cwd().readFileAlloc(t.io, graph_file, a, .unlimited);
+        for ([_]usize{ 0, 40, bytes.len - 1 }) |at| {
+            bytes[at] ^= 1;
+            try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = graph_file, .data = bytes });
+            try t.expectEqual(unread == 0, try passed.ready(a, t.io, some.programs, try passed.Filter.of(a, other), .{}));
+            bytes[at] ^= 1;
+        }
+        try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = graph_file, .data = bytes });
+        try t.expect(try passed.ready(a, t.io, some.programs, try passed.Filter.of(a, other), .{}));
+        before = (try passed.plan(a, t.io, some.programs[0], other, &try testEnvironment(a, t.io, some, try unitOf(a, some, some.programs[0], true)), false, some.dir, .build)).?.record.tests;
+        try t.expectEqual(0, try runMade(a, t.io, some, .{ .quiet = true }, other, &out.writer));
     }
 }
 

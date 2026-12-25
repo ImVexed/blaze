@@ -8,6 +8,8 @@ const ssa = @import("../ir/ssa/mod.zig");
 const add = ssa.digest.add;
 const publication = @import("../store/publication.zig");
 const Witness = @import("files.zig").Witness;
+const Team = @import("../fast/team.zig").Team;
+const passed = @import("passed.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
 const Key = [32]u8;
 const S = []const u8;
@@ -31,7 +33,7 @@ pub const Output = struct {
     /// `archives.Found.digest`, before `archives.unresolved` adds to it.
     linked: Key = @splat(0),
     /// The tests that are to run, or null for all of them.
-    select: ?@import("passed.zig").Filter = null,
+    select: ?passed.Filter = null,
 
     fn importsOf(a: A, m: *const ssa.Module) ![]const []u8 {
         var imports: std.ArrayList([]u8) = .empty;
@@ -54,18 +56,13 @@ pub const Output = struct {
     }
 
     /// `found` is what `linked` is of.
-    pub fn earlier(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key, found: archives.Found, witness: ?*Witness) !?[]const Test {
+    pub fn earlier(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key, found: archives.Found, witness: ?*Witness, team: Team) !?[]const Test {
         try o.bind(a, io, home, target, proof);
         if (!try o.verify(a, io) or o.details.len == 0) return null;
         const saved = std.json.parseFromSliceLeaky(Details, a, o.details, .{}) catch |err| return if (err == error.OutOfMemory) err else null;
         if (builtin.os.tag == .macos and target == .aarch64_macos and try archives.absent(a, saved.imports, found.libraries.keys()) != null) return null;
         if (!try archives.stillThere(a, io, saved.added, found, witness)) return null;
-        // A second question about the same program: now all of them are read, so that there is no third.
-        for (saved.tests) |t| if (t.unread and (o.select == null or o.select.?.takes(t.path))) {
-            o.select = null;
-            return null;
-        };
-        return saved.tests;
+        return if (passed.lacks(saved.tests, o.select)) passed.described(a, io, o.file, o.select, team) else saved.tests;
     }
 
     pub fn remember(o: *Output, a: A, io: Io, home: S, target: executable.Target, proof: Key, tests: []const Test, m: *const ssa.Module, added: []const archives.Needed) !void {
@@ -162,31 +159,29 @@ test "rust.mono native test image checks all data, names and published bytes" {
     const tests = [_]Test{.{ .path = "one", .key = @splat(0xff), .outside = "clock", .group = 1 }};
     try out.remember(a, t.io, home, target, @splat(3), &tests, &m, &.{});
     try out.write(a, t.io, &image, entry);
-    try t.expectEqualDeep(@as([]const Test, &tests), (try out.earlier(a, t.io, home, target, @splat(3), found, null)).?);
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(4), found, null) == null);
+    try t.expectEqualDeep(@as([]const Test, &tests), (try out.earlier(a, t.io, home, target, @splat(3), found, null, .{})).?);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(4), found, null, .{}) == null);
     out.goal = .speed;
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null, .{}) == null);
     out.goal = .build;
     // Another archive, or a library that a name in the module finds elsewhere now.
     found.archives = &.{.{ .name = "x", .bytes = "one", .whole = false }};
     out.linked = found.digest();
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null, .{}) == null);
     found.archives = &.{};
     out.linked = found.digest();
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) != null);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null, .{}) != null);
     try out.remember(a, t.io, home, target, @splat(3), &tests, &m, &.{.{ .name = "nowhere", .soname = "libnowhere.so" }});
     try out.write(a, t.io, &image, entry);
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
-    // What was not read for one selection is read for every other one, and then for all.
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null, .{}) == null);
+    // What was not read for one selection has to come from the graph.
     const part = [_]Test{ tests[0], .{ .path = "two", .key = @splat(0), .outside = "unread", .unread = true } };
     try out.remember(a, t.io, home, target, @splat(3), &part, &m, &.{});
     try out.write(a, t.io, &image, entry);
     out.select = .{ .words = &.{"one"}, .exact = true };
-    try t.expectEqualDeep(@as([]const Test, &part), (try out.earlier(a, t.io, home, target, @splat(3), found, null)).?);
+    try t.expectEqualDeep(@as([]const Test, &part), (try out.earlier(a, t.io, home, target, @splat(3), found, null, .{})).?);
     out.select = .{ .words = &.{"two"}, .exact = true };
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
-    try t.expect(out.select == null);
-    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null) == null);
+    try t.expect(try out.earlier(a, t.io, home, target, @splat(3), found, null, .{}) == null);
     try out.remember(a, t.io, home, target, @splat(3), &tests, &m, &.{});
     try out.write(a, t.io, &image, entry);
     try t.expect(!try out.holds(a, t.io, home, &m, &.{}, target, entry, found));
