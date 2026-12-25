@@ -1028,11 +1028,13 @@ test "rust.reuse a build of edited bodies in the image of a program gives the co
                 tail ++
                 "More.or()} pub struct More; impl Of for More { fn of(&self)->i32 {1} fn or(&self)->i32 {2} }",
             .edited = null,
-            .made = 2,
+            // Two that the last program had are made before it is known that nobody asks for them.
+            .made = 4,
         },
         .{ .edited = null, .made = 5 },
         .{ .main = "fn main() {} fn start(x:i32)->i32 { app::total(app::One(x)) }", .edited = null, .made = 2 },
-        .{ .edited = 1, .made = 11 },
+        // What the last program did not ask for is still in the first file.
+        .{ .edited = 1, .made = 0, .second = 1 },
         // The second file gets one instance after the other, and the first one all of them.
         .{ .lib = head ++ "both(STEP, x.of())" ++ tail ++ "part::inner()}", .edited = 2, .made = 1 },
         .{
