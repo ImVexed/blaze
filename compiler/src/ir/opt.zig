@@ -22,6 +22,7 @@ pub const tried = @import("opt/tried.zig");
 const driver = @import("opt/driver.zig");
 pub const Kept = driver.Kept;
 pub const compactModule = driver.compactModule;
+pub const clean = driver.clean;
 pub const finish = driver.finish;
 pub const optimizeModule = driver.optimizeModule;
 pub const optimizeModuleWithOptions = driver.optimizeModuleWithOptions;

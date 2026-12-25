@@ -490,7 +490,7 @@ const Follow = struct {
         if (ids.len == 0) return;
         f.changed = true;
         const part: opt.Part = try .of(f.a, f.input, ids);
-        var view = try @import("../native.zig").prepareFor(f.a, f.team, &part.module, f.vectors);
+        var view = try @import("../native.zig").prepareBuild(f.a, f.team, &part.module, f.vectors);
         try regalloc_check.signatures(&view);
         for (ids, view.functions.items[0..ids.len]) |id, *x| {
             part.back(x);

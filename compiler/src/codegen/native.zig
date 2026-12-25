@@ -138,7 +138,7 @@ fn buildX86(a: A, target: executable.Target, input: *const ssa.Module, cache: ?C
             return x86.assemble(a, team, &made.module, &made.program, mode, if (made.moves) |*x| x else null);
         }
     }
-    var view = try prepareFor(scratch, team, input, target.vectors());
+    var view = try prepareBuild(scratch, team, input, target.vectors());
     const stays = try opt.reached.stays(scratch, team, &view, .all, null);
     const moves = if (stays) |x| x.moves else null;
     timer.lap("native optimize");
@@ -231,6 +231,14 @@ fn generate(
 /// What every build does: marked leaves in place of their calls, and vectors. The input keeps its columns.
 pub fn prepare(a: A, input: *const ssa.Module) !ssa.Module {
     return prepareFor(a, .{}, input, executable.host_vectors);
+}
+
+/// The functions of a build without a goal, as code is made from them. Each depends on nothing but itself and the callees
+/// that `opt.offers` names.
+pub fn prepareBuild(a: A, team: Team, input: *const ssa.Module, vectors: bool) !ssa.Module {
+    var view = try prepareFor(a, team, input, vectors);
+    try opt.clean(a, team.pool, &view);
+    return view;
 }
 
 pub fn prepareFor(a: A, team: Team, input: *const ssa.Module, vectors: bool) !ssa.Module {
@@ -485,7 +493,8 @@ fn optimizeCached(a: A, input: *const ssa.Module, goal: Goal, vectors: bool, reu
     defer if (lease) |l| l.release();
     const team: Team = .{ .pool = if (lease) |l| l.pool else null };
     var view = switch (goal) {
-        .build, .speed => try prepareFor(a, team, input, vectors),
+        .build => try prepareBuild(a, team, input, vectors),
+        .speed => try prepareFor(a, team, input, vectors),
         // Substituting tiny marked leaves often removes a whole call sequence.
         .size => try opt.inlineSingle(a, team, input),
     };
