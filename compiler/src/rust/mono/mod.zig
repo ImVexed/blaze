@@ -2596,11 +2596,13 @@ pub const Queue = struct {
 
     /// Reads the `global_asm!` blocks of every crate. In a lane a block that fails defines nothing.
     pub fn assemblies(self: *Queue, coverage: ?*Coverage, lane: bool) !void {
-        for (self.q.db.crates.unkept) |crate| {
+        for (self.q.db.crates.unkept, 0..) |crate, n| {
             if (self.holds(crate)) {
-                for (crate.rows.items(.kind), 0..) |kind, i| {
-                    if (kind != .global_asm) continue;
-                    const d = try Def.init(crate.options.id, @intCast(i));
+                var blocks: ArrayList(Def) = .empty;
+                var all = self.q.db.those(n, &.{.global_asm});
+                while (all.next()) |d| try blocks.append(self.a, d);
+                crate.inText(blocks.items);
+                for (blocks.items) |d| {
                     self.q.why = null;
                     self.out.step = null;
                     self.out.at = d;
@@ -3413,11 +3415,9 @@ pub fn fromDatabase(
             }
             wrap = true;
         }
-        for (root.rows.items(.kind), 0..) |kind, i| {
-            if (kind != .fn_ and kind != .assoc_fn and kind != .static) continue;
-            const exported = try Def.init(root.options.id, @intCast(i));
-            if (exported == d or adapters.exported(&q, exported) == null) continue;
-            if (kind == .static) return error.GapStaticExport;
+        for (try adapters.exports(&queue, root)) |exported| {
+            if (exported == d) continue;
+            if (root.column(exported, .kind) == .static) return error.GapStaticExport;
             if ((try q.generics(exported)).count() != 0) return error.GapGenericExport;
             try queue.seed(exported);
         }

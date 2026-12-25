@@ -1603,6 +1603,7 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
             .{ .items = "pub const NEW:i32=9; pub fn front(x:i32)->i32 {both(x, NEW)}", .asks = "both(1, front(x))" },
             .{ .items = "pub fn unused()->i32 {1}", .asks = "1" },
             .{ .items = "#[no_mangle] pub fn front(x:i32)->i32 {both(x, 3)}", .asks = "front(x)" },
+            .{ .asks = "{ #[used] static HELD:i32=5; 6 }" },
         },
         &.{
             .{ .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {self.0} }", .asks = "any(S(x))" },
@@ -1729,6 +1730,38 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
     // Else this shows little.
     errdefer debug.print("{d} followed, {d} grown\n", .{ followed, grown });
     try t.expect(grown >= steps / 4);
+}
+
+test "rust.reuse exported functions come in the order of the text, whichever of them an edit added" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "pub fn one()->i32 {1}" });
+    const first = "#[no_mangle] pub fn first(x:i32)->i32 {x} ";
+    const second = "#[no_mangle] pub fn second(x:i32)->i32 {start(x)} ";
+    const third = "#[no_mangle] pub fn third(_x:i32)->i32 {3} ";
+    for ([_]S{
+        first ++ third,
+        first ++ second ++ third,
+        second ++ third ++ first,
+        // One that only lies in a function.
+        "fn around() { " ++ second ++ "} " ++ third,
+        "fn around() { " ++ first ++ second ++ "} " ++ third,
+    }) |text| {
+        const all = try std.mem.concat(a, u8, &.{ "fn main() {} fn start(_x:i32)->i32 {app::one()} ", text });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = all });
+        errdefer debug.print("{s}\n", .{text});
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+    }
 }
 
 test "rust.reuse a build follows the last program where it links compiled C" {

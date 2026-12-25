@@ -273,15 +273,15 @@ pub const Facts = struct {
     }
 
     /// All of the program's own that `provides` a symbol, in the order that decides between two of them.
-    fn providers(f: *const Facts) u128 {
+    fn providers(f: *const Facts, a: A) A.Error!u128 {
         var out: Sink = .{};
-        for (f.db.crates.unkept[f.crates..]) |c| {
-            for (c.rows.items(.kind), 0..) |kind, i| {
-                if (kind != .fn_ and kind != .static and kind != .global_asm) continue;
-                const d: Def = .{ .crate = @intCast(@backingInt(c.options.id)), .index = @intCast(i) };
+        for (f.db.crates.unkept[f.crates..], f.crates..) |c, n| {
+            var list: ArrayList(Def) = .empty;
+            var all = f.db.those(n, &.{ .fn_, .static, .global_asm });
+            while (all.next()) |d| if (provides(c, d)) try list.append(a, d);
+            c.inText(list.items);
+            for (list.items) |d| {
                 const at = f.position(d).?;
-                // An edit took it out.
-                if (f.db.definitions[f.below + at] == Def.none or !provides(c, d)) continue;
                 out.wide(f.names[at]);
                 // The attributes, and the text of an assembly block.
                 out.wide(f.digests[at * parts + @backingInt(Part.shell)]);
@@ -305,7 +305,7 @@ pub const Facts = struct {
     pub fn buckets(f: *const Facts, a: A) A.Error!IdMap(u128, u128) {
         var out: IdMap(u128, u128) = .empty;
         const all: Key = .providers;
-        try out.put(a, f.bucketName(raw(all)), f.providers());
+        try out.put(a, f.bucketName(raw(all)), try f.providers(a));
         var tables: Tables = .of(f);
         while (tables.next()) |index| {
             try out.ensureUnusedCapacity(a, index.ranges.count());
@@ -374,7 +374,7 @@ pub const Facts = struct {
         for (edited) |d| {
             if (provides(f.db.crates.unkept[d.crate], d)) {
                 const all: Key = .providers;
-                return list.put(a, f.bucketName(raw(all)), f.providers());
+                return list.put(a, f.bucketName(raw(all)), try f.providers(a));
             }
         }
     }

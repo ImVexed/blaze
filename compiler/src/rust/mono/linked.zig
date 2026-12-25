@@ -16,6 +16,7 @@ const StaticStringMap = std.StaticStringMap;
 const fmt = std.fmt;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
+const ArrayList = std.ArrayList;
 
 /// What macOS has besides its frameworks: the name to link by, and the file that it stands for.
 const apple = StaticStringMap(S).initComptime(.{
@@ -73,22 +74,24 @@ pub fn named(
     target: Target,
     out: *std.StringArrayHashMapUnmanaged(void),
 ) !void {
-    for (q.db.crates.unkept[crate].rows.items(.kind), 0..) |kind, i| {
-        if (kind == .foreign_mod) {
-            var links: std.ArrayList(Link) = .empty;
-            try read(a, q, .{ .crate = @intCast(crate), .index = @intCast(i) }, &links);
-            for (links.items) |link| {
-                if (link.shared()) {
-                    const path = try installed(a, link.name, link.kind == .framework, target) orelse continue;
-                    if ((Import{ .library = path, .name = "" }).found()) try out.put(a, path, {});
-                }
+    var blocks: ArrayList(ids.Def) = .empty;
+    var all = q.db.those(crate, &.{.foreign_mod});
+    while (all.next()) |block| try blocks.append(a, block);
+    q.db.crates.unkept[crate].inText(blocks.items);
+    for (blocks.items) |block| {
+        var links: ArrayList(Link) = .empty;
+        try read(a, q, block, &links);
+        for (links.items) |link| {
+            if (link.shared()) {
+                const path = try installed(a, link.name, link.kind == .framework, target) orelse continue;
+                if ((Import{ .library = path, .name = "" }).found()) try out.put(a, path, {});
             }
         }
     }
 }
 
 pub fn library(a: Allocator, q: *Worker, block: ids.Def, target: ?Target) !?S {
-    var links: std.ArrayList(Link) = .empty;
+    var links: ArrayList(Link) = .empty;
     try read(a, q, block, &links);
     var result: ?S = null;
     // A name that says no library finds the right one of these by itself (`named`).
@@ -151,7 +154,7 @@ const win32 = StaticStringMap(void).initComptime(.{
     .{"cfgmgr32"},
 });
 
-fn read(a: Allocator, q: *Worker, block: ids.Def, out: *std.ArrayList(Link)) !void {
+fn read(a: Allocator, q: *Worker, block: ids.Def, out: *ArrayList(Link)) !void {
     for (q.attrs(block)) |place| {
         const home = q.fact(block, .shell);
         const tree = &q.src(block, place).tree;

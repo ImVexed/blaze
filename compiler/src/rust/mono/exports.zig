@@ -13,14 +13,12 @@ const Def = ids.Def;
 pub fn make(queue: *mono.Queue, root: *const names.Crate, workers: anytype, measurement: ?mono.Measurement) !void {
     const q = queue.q;
     var list: std.ArrayList(ssa.Module.Export) = .empty;
-    for (root.rows.items(.kind), 0..) |kind, i| {
-        if (kind != .fn_ and kind != .assoc_fn and kind != .static) continue;
-        const d = try Def.init(root.options.id, @intCast(i));
-        const name = @import("dispatch.zig").exported(q, d) orelse continue;
+    for (try @import("dispatch.zig").exports(queue, root)) |d| {
+        const name = @import("dispatch.zig").exported(q, d).?;
         errdefer if (queue.out.at == Def.none) {
             queue.out.at = d;
         };
-        if (kind == .static) return error.GapStaticExport;
+        if (root.column(d, .kind) == .static) return error.GapStaticExport;
         if ((try q.generics(d)).count() != 0) return error.GapGenericExport;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
         if (sig.abi == .empty or sig.flags.variadic or queue.follows(sig.abi) != queue.out.target) {

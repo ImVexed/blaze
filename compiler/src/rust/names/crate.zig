@@ -545,6 +545,18 @@ pub const Crate = struct {
         return c.symbols.get(s);
     }
 
+    /// Puts definitions of this crate in the order of the text. No program may follow their numbers: those that an edit
+    /// added have the last ones, and those that a body holds come after the ones of its module.
+    pub fn inText(c: *const Crate, list: []Def) void {
+        mem.sort(Def, list, c.rows.items(.place), struct {
+            fn before(places: []const Place, x: Def, y: Def) bool {
+                const p, const q = .{ places[x.index], places[y.index] };
+                if (p.buffer != q.buffer) return @backingInt(p.buffer) < @backingInt(q.buffer);
+                return @backingInt(p.node) < @backingInt(q.node);
+            }
+        }.before);
+    }
+
     pub fn langItems(c: *const Crate) []const Item {
         return c.langs.items;
     }

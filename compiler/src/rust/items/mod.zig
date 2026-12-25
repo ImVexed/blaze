@@ -300,6 +300,40 @@ pub fn Database(comptime Names: type) type {
             return .{ .db = db, .a = a, .types = db.types, .lane = lane, .current = @fromBackingInt(0) };
         }
 
+        /// The definitions of these kinds in a crate, by their numbers. One that an edit took out still has a row.
+        pub fn those(db: *const DB, crate: usize, comptime kinds: []const defs.Kind) Those(kinds) {
+            return .{
+                .kinds = db.crates.unkept[crate].rows.items(.kind),
+                .there = db.definitions[db.offsets[crate]..],
+            };
+        }
+
+        pub fn Those(comptime kinds: []const defs.Kind) type {
+            return struct {
+                kinds: []const defs.Kind,
+                there: []const Def,
+                at: usize = 0,
+
+                pub fn next(x: *@This()) ?Def {
+                    while (x.at < x.kinds.len) {
+                        const i = x.at;
+                        x.at += 1;
+                        if (std.mem.findScalar(defs.Kind, kinds, x.kinds[i]) != null and x.there[i] != Def.none) {
+                            return x.there[i];
+                        }
+                    }
+                    return null;
+                }
+            };
+        }
+
+        /// Whoever asks for the place of `d` gets it. The future of an `async fn` has the place of the function, which
+        /// comes first.
+        pub fn found(db: *DB, a: A, d: Def) A.Error!void {
+            const r = db.crates.unkept[d.crate].row(d);
+            if (r.kind != .constructor) _ = try db.places[d.crate].getOrPutValue(a, r.place, d);
+        }
+
         /// The database below that the crate of `d` belongs to, or this one.
         pub fn homeOf(db: *DB, d: Def) *DB {
             var at = db;

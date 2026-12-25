@@ -51,6 +51,21 @@ pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
     return symbols.exported(q.fact(d, .shell), d);
 }
 
+/// All of a crate that has such a symbol, in the order of the text.
+pub fn exports(queue: anytype, crate: anytype) ![]const Def {
+    const q = queue.q;
+    // One of these reads says all that functions and statics export, so a new attribute elsewhere is no news here.
+    q.readProviders();
+    var list: std.ArrayList(Def) = .empty;
+    var all = q.db.those(@backingInt(crate.options.id), &.{ .fn_, .assoc_fn, .static });
+    while (all.next()) |d| {
+        const name = if (crate.column(d, .kind) == .assoc_fn) exported(q, d) else symbols.exported(crate, d);
+        if (name != null) try list.append(queue.a, d);
+    }
+    crate.inText(list.items);
+    return list.items;
+}
+
 /// `#[track_caller]`, on the function or on the trait method it implements.
 pub fn tracked(q: *Worker, d: Def) !bool {
     if (has(q, d, .track_caller)) return true;
@@ -172,16 +187,20 @@ pub const Dispatch = struct {
                     try self.hooks.put(queue.a, item.def, item.name);
                 }
             }
-            for (crate.rows.items(.kind), 0..) |kind, i| {
-                if (kind != .fn_ and kind != .static) continue;
-                const d = try Def.init(crate.options.id, @intCast(i));
+            if (runtime == .other) continue;
+            var list: std.ArrayList(Def) = .empty;
+            var all = q.db.those(n, &.{ .fn_, .static });
+            while (all.next()) |d| {
                 switch (q.node(d)) {
                     .item_fn => |x| if (x.body == .none) continue,
                     .item_static => |x| if (x.value == .none) continue,
                     else => continue,
                 }
-                const found = defined(q, d) orelse continue;
-                if (runtime == .other) continue;
+                if (defined(q, d) != null) try list.append(queue.a, d);
+            }
+            crate.inText(list.items);
+            for (list.items) |d| {
+                const found = defined(q, d).?;
                 const weak = linkage(q, d) == .weak;
                 const slot = try self.providers.getOrPut(queue.a, found);
                 // The program says what a panic does. What a library says is for programs that do not.
