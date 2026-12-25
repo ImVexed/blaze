@@ -774,7 +774,9 @@ const Rig = struct {
             const aligned = try a.alignedAlloc(u8, .@"16", bytes.len);
             @memcpy(aligned, bytes);
             const part: kept.Kept.Part = .of(aligned);
-            for (part.places) |x| @constCast(part.code)[@intCast(x.at + x.len - 1)] ^= 1;
+            for (part.places) |x| {
+                if (x.len != 0) @constCast(part.code)[@intCast(x.at + x.len - 1)] ^= 1;
+            }
             try dir.writeFile(t.io, .{ .sub_path = e.path, .data = aligned });
             found += part.places.len;
         }
