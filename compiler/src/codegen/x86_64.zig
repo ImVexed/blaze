@@ -1028,11 +1028,11 @@ fn ArchConfig(comptime win: bool) type {
         }
 
         pub const REMAT_CONSTANTS = true;
-        /// Whether an instruction writes its result over its left operand, or over either of two that can change places.
-        /// `lea` adds, and `imul` multiplies by a constant, into another register.
+        /// Whether an instruction writes its result over its left operand, or over either of two that can change places,
+        /// or a choice over its second value. `lea` adds, and `imul` multiplies by a constant, into another register.
         pub fn writesOver(f: *const ssa.Function, i: usize) bool {
             return switch (f.insts.items(.op)[i]) {
-                .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => true,
+                .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror, .select => true,
                 .sub, .mul => f.insts.items(.op)[f.insts.items(.rhs)[i]] != .const_u64,
                 else => false,
             };

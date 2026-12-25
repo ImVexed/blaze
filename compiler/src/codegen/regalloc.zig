@@ -780,7 +780,8 @@ pub fn For(comptime Config: type) type {
                 const home = alive.home[i];
                 const here = often[home];
                 if (@hasDecl(Config, "writesOver") and alive.of(i).len != 0 and Config.writesOver(func, i)) {
-                    const inputs = [_]ValueId{ func.insts.items(.lhs)[i], func.insts.items(.rhs)[i] };
+                    const x_ = func.insts.get(i);
+                    const inputs = [_]ValueId{ if (op == .select) x_.aux else x_.lhs, x_.rhs };
                     for (inputs[0..if (op.isCommutative()) 2 else 1]) |x| {
                         // One that is read later keeps its register.
                         if (alive.of(x).len == 0 or alive_.meet(alive.of(i), alive.of(x))) continue;

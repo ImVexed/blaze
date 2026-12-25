@@ -1047,3 +1047,34 @@ test "x86 the answer of a comparison is a number without a jump, in every regist
         try testing.expectEqual(0b010011011100, run(1, least));
     }
 }
+
+test "x86 a choice goes over the value that it keeps where its condition does not hold" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "choice", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const kept = try b.bitXor(p, try b.param(2));
+    const choice = try b.select(.u64, try b.cmp(.cmp_ult, p, q), q, kept);
+    try b.ret(try b.bitXor(choice, try b.bitXor(p, q)));
+    _ = try m.addFunction(a, try b.finish());
+    var code = try x.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = code.functionBytes(0) };
+    var before: ?u8 = null;
+    var pos: u32 = 0;
+    while (pos < decoder.code.len) : (pos = decoder.decode(pos).?.next) {
+        const s = decoder.decode(pos).?;
+        if (s.order == .choose) try testing.expectEqual(null, before);
+        before = if (s.kind == .move) s.rd else null;
+    }
+    if (comptime live_x86) {
+        var arena = try JitArena.load(a, &code);
+        defer arena.deinit();
+        const run = try arena.getFn(*const fn (u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) u64, 0);
+        try testing.expectEqual(@as(u64, 1), run(1, 5, 6));
+        try testing.expectEqual(@as(u64, 6 ^ 5), run(9, 5, 6));
+    }
+}
