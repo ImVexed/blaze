@@ -27,7 +27,8 @@ pub const Emitted = struct {
     framed: bool = true,
     landings: []const common.Landing = &.{},
     vectors: []const u5 = &.{},
-    pub const Edge = struct { end: usize, block: ?u32 };
+    /// A jump to a block, or out of the function. Its last four bytes hold the distance.
+    pub const Edge = struct { end: usize, block: ?u32, len: u8 = 5 };
 };
 
 fn regs(comptime list: []const u6) u64 {
@@ -119,7 +120,7 @@ pub fn input(
     const starts = try a.alloc(u32, e.starts.len);
     for (starts, e.starts) |*to, from| to.* = @intCast(from);
     var jumps: std.ArrayListUnmanaged(check.Jump) = .empty;
-    for (e.edges) |x| if (x.block) |target| try jumps.append(a, .{ .pos = @intCast(x.end - 5), .target = target });
+    for (e.edges) |x| if (x.block) |target| try jumps.append(a, .{ .pos = @intCast(x.end - x.len), .target = target });
     const List = std.ArrayListUnmanaged(check.Patch);
     var calls: List = .empty;
     var functions: List = .empty;

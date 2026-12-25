@@ -967,3 +967,47 @@ test "x86 a result takes the place of an operand that ends there" {
     // The one into the register of the result.
     try testing.expectEqual(1, moves);
 }
+
+test "x86 a loop goes round with one jump, and what follows a block needs none" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "sum", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const odd = try b.createBlock();
+    const next = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    try b.writeVar(0, entry, try b.param(1));
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const left = try b.sub(try b.readVar(0, loop), try b.constU64(1));
+    try b.writeVar(0, loop, left);
+    const word = try b.load64(try b.gep(p, left, 8), 0);
+    const sum = try b.add(try b.readVar(1, loop), word);
+    try b.writeVar(1, loop, sum);
+    try b.branch(try b.bitAnd(word, try b.constU64(1)), odd, next);
+    b.switchToBlock(odd);
+    try b.store64(p, sum, 0);
+    try b.jump(next);
+    b.switchToBlock(next);
+    try b.branch(left, loop, exit);
+    b.switchToBlock(exit);
+    try b.ret(sum);
+    for ([_]ssa.BlockId{ entry, loop, odd, next, exit }) |block| try b.sealBlock(block);
+    _ = try m.addFunction(a, try b.finish());
+    var code = try x.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = code.functionBytes(0) };
+    var count: [2]usize = @splat(0);
+    var pos: u32 = 0;
+    while (pos < decoder.code.len) : (pos = decoder.decode(pos).?.next) switch (decoder.decode(pos).?.kind) {
+        .jump => count[0] += 1,
+        .cond => count[1] += 1,
+        else => {},
+    };
+    try testing.expectEqual([2]usize{ 0, 2 }, count);
+}
