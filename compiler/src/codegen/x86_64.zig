@@ -770,7 +770,62 @@ const Lower = struct {
             try enc.jccRel32(c.b, c.a, .l, 0);
             try c.edges.append(c.tmp, .{ .end = c.b.items.len, .block = null });
         }
-        try c.hop(to);
+        // The next block needs no jump. Sandboxed code keeps the one form that its own check knows.
+        if (c.strict or to != from + 1) try c.hop(to);
+    }
+
+    /// Jumps to a block where `cc` holds.
+    fn hopIf(c: *Lower, cc: Cond, to: u32) !void {
+        try enc.jccRel32(c.b, c.a, cc, 0);
+        try c.edges.append(c.tmp, .{ .end = c.b.items.len, .block = to, .len = 6 });
+    }
+
+    fn carries(c: *Lower, from: usize, to: u32) !bool {
+        var moves: ArrayListUnmanaged(common.Move) = .empty;
+        try common.collectPhiMoves(c.tmp, c.f, @intCast(from), to, c.loc, &moves);
+        return moves.items.len != 0;
+    }
+
+    /// Goes from block `from` to `yes` where `cc` holds and to `no` elsewhere. The parity flag, which a comparison of
+    /// floats sets where one is no number, comes first if `nan` says where that goes.
+    fn part(c: *Lower, from: usize, cc: Cond, nan: ?bool, yes: u32, no: u32) !void {
+        const both = [2]u32{ no, yes };
+        const loaded = [2]bool{ try c.carries(from, no), try c.carries(from, yes) };
+        // The way that the conditional jump takes itself, as it has nothing to carry.
+        const straight: ?bool = if (nan != null and !loaded[@intFromBool(nan.?)])
+            nan
+        else if (!loaded[1] and (loaded[0] or yes != from + 1))
+            true
+        else if (!loaded[0])
+            false
+        else
+            null;
+        // Else it jumps over the code of one way to that of the other, which can go on into the next block.
+        const taken = straight orelse (yes == from + 1);
+        const test_ = if (taken) cc else @as(Cond, @fromBackingInt(@backingInt(cc) ^ 1));
+        const there = both[@intFromBool(taken)];
+        var over: ?usize = null;
+        if (nan) |to| {
+            if (to == taken and straight != null) {
+                try c.hopIf(.p, there);
+            } else {
+                try enc.jccRel32(c.b, c.a, .p, 0);
+                over = c.b.items.len;
+            }
+        }
+        if (straight != null) {
+            try c.hopIf(test_, there);
+            if (over) |at| try patch(c.b, at, c.b.items.len);
+            return c.edge(from, both[@intFromBool(!taken)]);
+        }
+        try enc.jccRel32(c.b, c.a, test_, 0);
+        const jump = c.b.items.len;
+        if (nan == !taken) try patch(c.b, over.?, c.b.items.len);
+        try c.carry(from, both[@intFromBool(!taken)]);
+        try c.hop(both[@intFromBool(!taken)]);
+        if (nan == taken) try patch(c.b, over.?, c.b.items.len);
+        try patch(c.b, jump, c.b.items.len);
+        try c.edge(from, there);
     }
 
     fn run(lowering: *Lower, trace: ?*@import("../ir/explain.zig").Trace) !void {
@@ -911,29 +966,25 @@ const Lower = struct {
                     // The unwinder put it in rax, where a result is stored from below.
                     .caught => {},
                     .branch => {
-                        var unordered_false: ?usize = null;
-                        if (fused) |cc| {
-                            // UCOMISD sets parity on unordered. NaN != x
-                            // skips JE, while NaN == x takes the false edge.
-                            switch (lowering.f.insts.items(.op)[ssa_inst.lhs]) {
-                                .fcmp_eq => {
-                                    try enc.jccRel32(machine_code, a, .p, 0);
-                                    unordered_false = machine_code.items.len;
-                                },
-                                .fcmp_ne => try enc.jccRel8(machine_code, a, .p, 6),
-                                else => {},
-                            }
-                            try enc.jccRel32(machine_code, a, @fromBackingInt(@backingInt(cc) ^ 1), 0);
-                            fused = null;
-                        } else {
+                        const cc = fused orelse blk: {
                             try lowering.read(ssa_inst.lhs, .rax);
                             try enc.testReg64(machine_code, a, .rax, .rax);
-                            try enc.jccRel32(machine_code, a, .e, 0);
+                            break :blk .ne;
+                        };
+                        if (!lowering.strict) {
+                            const nan: ?bool = if (fused == null) null else switch (lowering.f.insts.items(.op)[ssa_inst.lhs]) {
+                                .fcmp_eq => false,
+                                .fcmp_ne => true,
+                                else => null,
+                            };
+                            fused = null;
+                            try lowering.part(block_id, cc, nan, ssa_inst.rhs, ssa_inst.aux);
+                            continue;
                         }
+                        try enc.jccRel32(machine_code, a, .e, 0);
                         const end = machine_code.items.len;
                         try lowering.edge(block_id, ssa_inst.rhs);
                         try patch(machine_code, end, machine_code.items.len);
-                        if (unordered_false) |site| try patch(machine_code, site, machine_code.items.len);
                         try lowering.edge(block_id, ssa_inst.aux);
                     },
                     .trap => try machine_code.appendSlice(a, "\x0f\x0b"),
