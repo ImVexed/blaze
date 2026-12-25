@@ -15,7 +15,7 @@ pub const Growing = struct {
 
     pub const Error = error{ NoSpaceLeft, NoPreallocation } || Io.File.SetLengthError || std.posix.MMapError;
 
-    /// `expected` is what the file will hold, if known: growing past it maps all of it again.
+    /// `expected` is what the file will hold, if known. Without it the file takes up to twice that on the disk until it is done.
     pub fn init(io: Io, dir: Io.Dir, path: []const u8, expected: usize) (Error || Io.Dir.CreateFileAtomicError)!Growing {
         if (os == .windows) return error.NoPreallocation;
         var self: Growing = .{ .io = io, .atomic = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = .fromMode(0o600) }) };
@@ -59,6 +59,14 @@ pub const Growing = struct {
         // Without its blocks, a full disk would end the process at a write to the memory.
         try allocate(self.atomic.file.handle, old, new - old);
         try self.atomic.file.setLength(self.io, new);
+        // The pages that were written stay in the memory of the process. A new mapping has to ask for each one again.
+        if (os == .linux and old != 0) {
+            self.memory = std.posix.mremap(self.memory.ptr, old, new, .{ .MAYMOVE = true }, null) catch |err| return switch (err) {
+                error.InvalidSyscallParameters => error.Unexpected,
+                else => |e| e,
+            };
+            return;
+        }
         self.unmap();
         self.memory = try std.posix.mmap(null, new, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, self.atomic.file.handle, 0);
     }
@@ -125,4 +133,29 @@ test "store.growing_file what is added is in the file that gets the name" {
         defer t.allocator.free(got);
         try t.expectEqualSlices(u8, want, got);
     }
+}
+
+test "store.growing_file a file that grows does not ask for its pages again" {
+    if (os != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const linux = std.os.linux;
+    const Faults = struct {
+        fn now() isize {
+            var use: linux.rusage = undefined;
+            std.debug.assert(linux.errno(linux.getrusage(linux.rusage.THREAD, &use)) == .SUCCESS);
+            return use.minflt;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var file: Growing = try .init(t.io, tmp.dir, "f", 0);
+    defer file.deinit();
+    const size = 1024 * page;
+    _ = try file.add(size, 1);
+    @memset(file.bytes(), 1);
+    _ = try file.add(size, 1);
+    const before = Faults.now();
+    try t.expect(std.mem.allEqual(u8, file.bytes()[0..size], 1));
+    // The system can hand out sixteen pages at a time.
+    try t.expect(Faults.now() - before < 1024 / 16 / 4);
 }
