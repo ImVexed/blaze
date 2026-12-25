@@ -720,6 +720,31 @@ pub const Kept = struct {
         return k.keyOf(a, Asked, &x);
     }
 
+    /// An instance, and what `asks` says of it.
+    pub const Asking = struct { key: T, record: *const Record, asks: ?reuse.Key = null };
+
+    /// Those that have no answer yet get it, on all threads. One that still has none is in no file.
+    pub fn askAll(k: *Kept, list: []Asking) !void {
+        const Work = struct {
+            k: *Kept,
+            list: []Asking,
+            failed: std.atomic.Value(u16) = .init(0),
+
+            fn one(w: *@This(), _: usize, i: usize) void {
+                const x = &w.list[i];
+                const given = x.asks;
+                if (given != null and !std.debug.runtime_safety) return;
+                x.asks = w.k.asks(x.key, x.record) catch |err|
+                    return w.failed.store(@intFromError(err), .monotonic);
+                if (given) |then| std.debug.assert(mem.eql(u8, &then, &x.asks.?));
+            }
+        };
+        var work: Work = .{ .k = k, .list = list };
+        k.team.each(list.len, &work, Work.one);
+        const failed = work.failed.load(.monotonic);
+        if (failed != 0) return @errorFromInt(failed);
+    }
+
     /// What a closure is to those who do not have its body. Null where a file cannot have it.
     pub fn says(k: *const Kept, q: *DB.Worker, d: Def) !?reuse.Key {
         var arena: heap.ArenaAllocator = .init(k.backing);

@@ -365,6 +365,7 @@ const Grown = struct {
             rows[i] = last.no_row;
         }
         var apart: ArrayList(Program.Apart) = .empty;
+        var asked: ArrayList(Kept.Asking) = .empty;
         var moved: ArrayList(Program.Moved) = .empty;
         var numbers: ArrayList(Program.Number) = .empty;
         for (l.moved) |x| {
@@ -379,9 +380,10 @@ const Grown = struct {
             if (x.from != .held or x.from.held.file != 0) {
                 try apart.append(a, .{
                     .function = x.function,
-                    .asks = try k.asks(x.key, x.record) orelse return g.refuse("nobody can keep an edited function"),
+                    .asks = undefined,
                     .known = try .of(a, code, x.numbers),
                 });
+                try asked.append(g.scratch, f.asking(x.function, x.key, x.from, x.record));
                 continue;
             }
             rows[x.function] = x.from.held.row;
@@ -392,6 +394,10 @@ const Grown = struct {
                 .len = @intCast(code.sites.len),
             });
             for (code.sites, x.numbers) |site, to| try numbers.append(a, .{ .at = site.at, .to = to });
+        }
+        try k.askAll(asked.items);
+        for (apart.items, asked.items) |*to, x| {
+            to.asks = x.asks orelse return g.refuse("nobody can keep an edited function");
         }
         mem.sort(Program.Moved, moved.items, {}, struct {
             fn before(_: void, x: Program.Moved, y: Program.Moved) bool {

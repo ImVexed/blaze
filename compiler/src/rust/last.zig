@@ -88,6 +88,14 @@ pub const Program = struct {
     /// See `mono.LinkedProgram`. Nobody follows such a program.
     valued: bool = false,
 
+    /// Whether the files have the instances that this program knows.
+    fn about(l: *const Program, k: *const Kept) bool {
+        for (k.heads, l.files, [_]bool{ true, k.since != null }) |head, file, has| {
+            if (has and !mem.eql(u8, &head[0], &file) and !mem.eql(u8, &head[1], &l.id)) return false;
+        }
+        return true;
+    }
+
     /// The number that a part has in the program that was linked, or null where it does not have it any more.
     fn there(p: *const Program, function: usize) ?u32 {
         const m = if (p.map) |*x| x else return @intCast(function);
@@ -443,12 +451,24 @@ const Nodes = struct {
 
 const Others = struct { moved: []const Program.Moved, numbers: []const Program.Number, apart: []const Program.Apart };
 
+/// By name, what each instance of the second file asks for, as far as the last program says it.
+fn askedOf(k: *const Kept, a: A) !IdMap(u128, Key) {
+    var out: IdMap(u128, Key) = .empty;
+    const l = k.last orelse return out;
+    if (!l.about(k)) return out;
+    try out.ensureTotalCapacity(a, @intCast(l.apart.len));
+    for (l.apart) |*x| if (l.called[x.function] != 0) out.putAssumeCapacity(l.called[x.function], x.asks);
+    return out;
+}
+
 /// What the files do not say about the numbers in the program.
 fn othersOf(k: *Kept, a: A, linked: mono.LinkedProgram, rewritten: [2]bool) !?Others {
     var moved: ArrayList(Program.Moved) = .empty;
     var numbers: ArrayList(Program.Number) = .empty;
     var apart: ArrayList(Program.Apart) = .empty;
+    var asking: ArrayList(Kept.Asking) = .empty;
     var next: usize = 0;
+    const known = try askedOf(k, a);
     for (k.used.items) |*x| {
         const code = &x.record.result.code.?;
         while (next < linked.moved.len and linked.moved[next] < x.function) next += 1;
@@ -465,10 +485,17 @@ fn othersOf(k: *Kept, a: A, linked: mono.LinkedProgram, rewritten: [2]bool) !?Ot
         if (rewritten[0] or file == 0) continue;
         try apart.append(a, .{
             .function = x.function,
-            .asks = try k.asks(x.key, x.record) orelse return null,
+            .asks = undefined,
             .known = try .of(a, code, x.numbers),
         });
+        try asking.append(a, .{
+            .key = x.key,
+            .record = x.record,
+            .asks = if (file == 1) known.get(x.name) else null,
+        });
     }
+    try k.askAll(asking.items);
+    for (apart.items, asking.items) |*to, x| to.asks = x.asks orelse return null;
     return .{ .moved = moved.items, .numbers = numbers.items, .apart = apart.items };
 }
 
@@ -477,11 +504,7 @@ pub fn follow(k: *Kept, l: *const Program, queue: *mono.Queue, workers: ?*work.W
     const pool = workers orelse return "one thread";
     if (recursion.of(queue.q) != recursion.default) return "the crate has a recursion limit";
     if (k.files[0] == null) return "no instances are kept";
-    for (k.heads, l.files, [_]bool{ true, k.since != null }) |head, about, there| {
-        if (there and !mem.eql(u8, &head[0], &about) and !mem.eql(u8, &head[1], &l.id)) {
-            return "the instances are of another program";
-        }
-    }
+    if (!l.about(k)) return "the instances are of another program";
     const facts = &k.reuse.facts;
     const now = try definitions.Now.of(queue.scratch, k.backing, &l.definitions, facts) orelse
         return "the program has other crates";
@@ -523,6 +546,8 @@ pub const Follow = struct {
     others: ArrayList(Other) = .empty,
     /// The code of those, with the numbers of `Program`.
     again: ArrayList(ssa.Function) = .empty,
+    /// By function, what the last program knew of those that are not in the first file.
+    apart: IdMap(u32, *const Program.Apart) = .empty,
     /// By the name of one of `others`, its row in each file where that no longer holds.
     old: IdMap(u128, [2]?u31) = .empty,
     patches: ArrayList(Patch) = .empty,
@@ -683,18 +708,26 @@ pub const Follow = struct {
         try ahead.these(keys.items);
         var symbols: std.StringHashMapUnmanaged(u32) = .empty;
         for (f.l.module.extern_syms.items, 0..) |name, i| try symbols.put(f.queue.scratch, name, @intCast(i));
+        var asked: ArrayList(Kept.Asking) = try .initCapacity(f.queue.scratch, f.others.items.len);
+        for (f.others.items) |*x| {
+            if (x.lost) continue;
+            const made = ahead.made.get(x.key) orelse
+                return .{ .refused = "an edited function has a fault, or is the program's to make" };
+            const from = made.from orelse return .{ .refused = "nobody keeps an edited function" };
+            asked.appendAssumeCapacity(f.asking(x.function, x.key, from, made.record));
+            x.made = made;
+        }
+        try k.askAll(asked.items);
         var same = true;
+        var next: usize = 0;
         for (f.others.items) |*x| {
             if (x.lost) {
                 same = false;
                 continue;
             }
-            const made = ahead.made.get(x.key) orelse
-                return .{ .refused = "an edited function has a fault, or is the program's to make" };
-            if (made.from == null) return .{ .refused = "nobody keeps an edited function" };
-            const now = try k.asks(x.key, made.record) orelse
-                return .{ .refused = "nobody can keep an edited function" };
-            x.made = made;
+            const made = x.made.?;
+            const now = asked.items[next].asks orelse return .{ .refused = "nobody can keep an edited function" };
+            next += 1;
             same = same and mem.eql(u8, &now, &x.asks);
             if (!same) continue;
             // It can name now what it only mentioned.
@@ -709,8 +742,7 @@ pub const Follow = struct {
     /// What the last program knew of each of `others`.
     fn remember(f: *Follow) !?S {
         const k = f.k;
-        var apart: IdMap(u32, *const Program.Apart) = .empty;
-        for (f.l.apart) |*x| try apart.put(f.queue.scratch, x.function, x);
+        for (f.l.apart) |*x| try f.apart.put(f.queue.scratch, x.function, x);
         for (f.others.items) |*x| {
             const name = f.l.called[x.function];
             const gone = f.old.get(name).?;
@@ -730,7 +762,7 @@ pub const Follow = struct {
             // Where its body named what is gone, it asks for something else now.
             const record_then = old.record orelse continue;
             x.summary = record_then.result.code.?.summary;
-            if (apart.get(x.function)) |known| {
+            if (f.apart.get(x.function)) |known| {
                 x.asks = known.asks;
                 x.known = known.known;
                 continue;
@@ -745,6 +777,13 @@ pub const Follow = struct {
             x.known = try .of(f.a, code, try f.numbersOf(f.a, x.function, code));
         }
         return null;
+    }
+
+    /// For `Kept.askAll`. The last program knows it of a function that is still the one which that build left in the
+    /// second file.
+    pub fn asking(f: *const Follow, function: u32, key: T, from: record.From, r: *const record.Record) Kept.Asking {
+        const known = if (from == .held and from.held.file == 1) f.apart.get(function) else null;
+        return .{ .key = key, .record = r, .asks = if (known) |x| x.asks else null };
     }
 
     fn movedOf(f: *const Follow, function: u32) []const Program.Number {
