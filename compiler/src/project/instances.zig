@@ -23,6 +23,8 @@ pub const Shelf = struct {
     /// Of the check, then of the programs before: who made an answer says what it was made from.
     past: ?reuse.Past = null,
     shared: Kept.Shared = .{},
+    /// Gets the files whose memory the programs use, for whoever knows when nobody asks these any more.
+    maps: *std.ArrayList(publication.Mapping),
 
     const slots = 1 << 8;
 
@@ -34,7 +36,7 @@ pub const Shelf = struct {
         // Who is the last reader of a body frees it, so its instances are made one by one.
         if (db.passing) |p| if (p.until == .readers) return null;
         var h = Blake3.init(.{});
-        h.update("instances 1");
+        h.update("instances 2");
         h.update(&from.name);
         h.update(std.mem.asBytes(&@as(u64, root.options.name.len)));
         h.update(root.options.name);
@@ -49,9 +51,13 @@ pub const Shelf = struct {
         h.update(&from.key);
         var key: verdicts.Key = undefined;
         h.final(&key);
-        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/instances-1/{x:0>2}", .{ s.home, name[0] });
+        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/instances-2/{x:0>2}", .{ s.home, name[0] });
         comptime std.debug.assert(slots == 1 << 8);
-        const bytes: []align(16) const u8 = try publication.read(s.io, Io.Dir.cwd(), path, a, .@"16") orelse &.{};
+        try s.maps.ensureUnusedCapacity(a, 1);
+        const bytes: []align(16) u8 = if (try publication.map(s.io, Io.Dir.cwd(), path)) |memory| mapped: {
+            s.maps.appendAssumeCapacity(memory);
+            break :mapped memory;
+        } else &.{};
         if (s.past == null) s.past = s.own.past orelse .{ .key = from.key };
         const kept = try Kept.open(a, backing, db, &s.past.?, key, bytes, team);
         s.shared.join(kept, .{ .target = product.target, .panic = try root.options.panics(), .code = true, .obligations = db.obligations });

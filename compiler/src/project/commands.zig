@@ -1862,7 +1862,9 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var status = if (l.report.starts()) 0 else l.report.status();
     var stopped: std.ArrayList(report.Where) = .empty;
     const witness: ?*files.Witness = if (l.settling) |s| s.witness else null;
-    var shelf: instances.Shelf = .{ .io = io, .home = home, .own = l.judged };
+    // Without a program that somebody closes they stay as long as this process.
+    var maps: std.ArrayList(@import("../store/publication.zig").Mapping) = .empty;
+    var shelf: instances.Shelf = .{ .io = io, .home = home, .own = l.judged, .maps = if (l.program) |x| &x.maps else &maps };
     for (bins.items, 0..) |i, at| {
         if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;

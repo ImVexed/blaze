@@ -5,6 +5,7 @@ const std = @import("std");
 const ids = @import("ids.zig");
 const ty = @import("types/ty.zig");
 const ssa = @import("../ir/ssa/mod.zig");
+const columns = @import("../ir/ssa/columns.zig");
 const portable = @import("types/portable.zig");
 const digest = @import("types/digest.zig");
 const reads = @import("types/reads.zig");
@@ -38,7 +39,8 @@ const Wanted = union(enum) {
     site: struct { site: @import("code/constants.zig").Site, called: bool },
     own_site: struct { item: Def, node: u32, called: bool },
 };
-/// `ssa.Function` as columns.
+/// `ssa.Function` but for its columns, which are the front of the row. At its sites they have the numbers of the program
+/// that left the file.
 const Body = struct {
     name: S,
     distinct: u32,
@@ -46,15 +48,7 @@ const Body = struct {
     params: []const ssa.IrType,
     result: ssa.IrType,
     convention: @FieldType(ssa.Function, "convention"),
-    op: []const @FieldType(ssa.Inst, "op"),
-    ty: []const ssa.IrType,
-    lhs: []const u32,
-    rhs: []const u32,
-    aux: []const u32,
-    blocks: []const ssa.BlockInfo,
-    preds: []const ssa.BlockId,
-    phis: []const ssa.PhiIncoming,
-    args: []const ssa.ValueId,
+    columns: columns.Lens,
 };
 const Written = struct {
     summary: ?record.Summary,
@@ -112,7 +106,7 @@ pub const Kept = struct {
     };
 
     const From = record.From;
-    const Used = struct { name: u128, key: T, record: *const Record, from: From };
+    const Used = struct { name: u128, key: T, record: *const Record, from: From, numbers: []const u32 };
     const Head = extern struct { magic: u64 = 0x33736e69_6f625a42, graph: u64, lost: u32, program: u32 = 0 };
 
     /// What one thread needs. Its worker asks what `reuse.zig` compares, and its reads are those of the thread's lane too.
@@ -142,9 +136,9 @@ pub const Kept = struct {
         }
     };
 
-    /// `a` can be used by many threads. `past` is what a check of the same database left, and `key` names all that
+    /// `bytes` become the memory of the functions that the program takes. `a` can be used by many threads. `past` is what a check of the same database left, and `key` names all that
     /// decides about an instance and is not in the program's own crates, but for the passes that are left out.
-    pub fn open(a: A, backing: A, db: *DB, past: ?*const reuse.Past, given: portable.Key, bytes: []align(16) const u8, team: Team) !*Kept {
+    pub fn open(a: A, backing: A, db: *DB, past: ?*const reuse.Past, given: portable.Key, bytes: []align(16) u8, team: Team) !*Kept {
         var key = given;
         const left_out = std.mem.readInt(u64, key[0..8], .little) ^ @import("../ir/passes.zig").key();
         std.mem.writeInt(u64, key[0..8], left_out, .little);
@@ -246,13 +240,9 @@ pub const Kept = struct {
     fn take(of: *anyopaque, lane: usize, key: T) A.Error!?record.Keeper.Found {
         const k: *const Kept = @ptrCast(@alignCast(of));
         const side = &k.sides[lane];
-        const shared = if (k.shared) |s| s.entries.get(key) else null;
-        if (shared) |x| if (x.from == .made) return x;
+        if (k.shared) |s| if (s.entries.get(key)) |x| return x;
         const file = k.file orelse return null;
         const i = k.rows.get(try side.name(key) orelse return null) orelse return null;
-        // A disk row is numbered in its own graph. Borrow only the decoded
-        // code, retaining this program's own validated reads.
-        if (shared) |x| return .{ .record = x.record, .from = .{ .held = i } };
         const row = file.find(i, .instance) orelse return null;
         const x = file.one(k.a, Written, row.rest) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
         const needs = try k.a.alloc(Need, x.needs.len);
@@ -270,18 +260,11 @@ pub const Kept = struct {
             inline .bounds, .personality, .@"resume" => |_, tag| @unionInit(Need, @tagName(tag), {}),
         };
         const b = &x.body;
-        if (b.params.len > ssa.MAX_PARAMS) return null;
+        if (b.params.len > ssa.MAX_PARAMS or !std.mem.isAligned(@intFromPtr(row.front.ptr), @alignOf(ssa.Inst))) return null;
         var f: ssa.Function = .{ .name = b.name, .param_noalias_mask = b.distinct, .attrs = b.attrs, .param_count = @intCast(b.params.len), .ret_type = b.result, .convention = b.convention };
         @memcpy(f.param_types[0..b.params.len], b.params);
-        try f.insts.resize(k.a, b.op.len);
-        inline for (.{ "op", "ty", "lhs", "rhs", "aux" }, .{ .op, .ty, .lhs, .rhs, .aux }) |name, field| {
-            if (@field(b, name).len != b.op.len) return null;
-            @memcpy(f.insts.items(field), @field(b, name));
-        }
-        f.blocks = .fromOwnedSlice(@constCast(b.blocks));
-        f.block_preds = .fromOwnedSlice(@constCast(b.preds));
-        f.phi_incomings = .fromOwnedSlice(@constCast(b.phis));
-        f.call_args = .fromOwnedSlice(@constCast(b.args));
+        // They are in the bytes that `open` got, and nobody else takes this row.
+        if (!columns.over(@alignCast(@constCast(row.front)), b.columns, &f)) return null;
         const out = try k.a.create(Record);
         out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .summary = x.summary, .sites = x.sites, .data = x.data, .calls = x.calls, .pure = x.pure, .passes = x.passes, .ways = x.ways, .effects = x.effects, .made = x.made } } };
         return .{ .record = out, .from = .{ .held = i } };
@@ -296,15 +279,15 @@ pub const Kept = struct {
         r.fact(item, .body);
     }
 
-    /// The program links `r`, which a lane of a side made or `take` found.
-    fn use(of: *anyopaque, key: T, r: *const Record, from: From) A.Error!void {
+    /// The program links `r`, which a lane of a side made or `take` found. `numbers` are by its sites, or none.
+    fn use(of: *anyopaque, key: T, r: *const Record, from: From, numbers: []const u32) A.Error!void {
         const k: *Kept = @ptrCast(@alignCast(of));
         if (r.result != .code or r.result.code == null) return;
         try k.summaries.put(k.a, key, null);
-        try k.used.append(k.a, .{ .name = try k.sides[0].name(key) orelse return, .key = key, .record = r, .from = from });
+        try k.used.append(k.a, .{ .name = try k.sides[0].name(key) orelse return, .key = key, .record = r, .from = from, .numbers = numbers });
     }
 
-    fn write(k: *Kept, w: *portable.Writer, item: u32, x: *const Used) !bool {
+    fn write(k: *Kept, w: *portable.Writer, item: u32, x: *const Used, body: *std.array_list.Aligned(u8, .of(ssa.Inst))) !bool {
         const code = &x.record.result.code.?;
         const f = &code.function;
         if (f.machine != null) return false;
@@ -341,15 +324,7 @@ pub const Kept = struct {
                 .params = f.param_types[0..f.param_count],
                 .result = f.ret_type,
                 .convention = f.convention,
-                .op = f.insts.items(.op),
-                .ty = f.insts.items(.ty),
-                .lhs = f.insts.items(.lhs),
-                .rhs = f.insts.items(.rhs),
-                .aux = f.insts.items(.aux),
-                .blocks = f.blocks.items,
-                .preds = f.block_preds.items,
-                .phis = f.phi_incomings.items,
-                .args = f.call_args.items,
+                .columns = .of(f),
             },
             .sites = code.sites,
             .data = code.data,
@@ -367,7 +342,13 @@ pub const Kept = struct {
             w.failed = null;
             return if (err == error.OutOfMemory) error.OutOfMemory else false;
         }
-        try w.row(item, .instance, &.{ "", b.bytes.items });
+        try body.resize(w.a, row.body.columns.size());
+        columns.put(body.items, f);
+        var own = f.*;
+        _ = columns.over(body.items, row.body.columns, &own);
+        if (x.numbers.len != 0) record.number(&own, code.sites, x.numbers);
+        try w.alignTo(@alignOf(ssa.Inst));
+        try w.row(item, .instance, &.{ body.items, b.bytes.items });
         return true;
     }
 
@@ -432,10 +413,11 @@ pub const Kept = struct {
         k.program = r.close();
     }
 
-    /// Every lane has ended. Those whose answers the next program of this database finds.
+    /// Every lane has ended. Those whose answers the next program of this database finds. An instance from the file is this
+    /// program's own memory, so the next one takes it from its own file.
     pub fn finish(k: *Kept, a: A) ![]const *const reads.Reads {
         if (k.shared) |s| for (k.used.items) |x| {
-            if (!x.key.isLocal()) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
+            if (!x.key.isLocal() and x.from == .made) try s.entries.put(a, x.key, .{ .record = x.record, .from = x.from });
         };
         const lanes = try a.alloc(*const reads.Reads, k.checked.len + k.sides.len + 1);
         @memcpy(lanes[0..k.checked.len], k.checked);
@@ -469,8 +451,9 @@ pub const Kept = struct {
         const keep = try arena.allocator().alloc(bool, count + @as(usize, @intFromBool(k.program != null)));
         const list = try arena.allocator().alloc(reuse.Reuse.Beside, keep.len);
         var w: portable.Writer = .{ .a = arena.allocator(), .ts = k.db.types, .text = k.db.symbols, .own = .{ .offsets = k.db.offsets, .below = k.reuse.facts.below, .names = k.reuse.facts.names } };
+        var body: std.array_list.Aligned(u8, .of(ssa.Inst)) = .empty;
         for (k.used.items, keep[0..count], list[0..count], 0..) |*x, *yes, *to, i| {
-            yes.* = try k.write(&w, @intCast(i), x);
+            yes.* = try k.write(&w, @intCast(i), x, &body);
             to.* = .{ .name = x.name, .from = switch (x.from) {
                 .held => |old| .{ .held = old },
                 .made => |m| .{ .made = .{ .lane = m.lane, .ref = m.ref } },

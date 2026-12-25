@@ -53,7 +53,9 @@ const Built = struct {
         const found = try check.program(mem, t.allocator, &db, &.{.{ .crate = c, .known = known }}, .{ .pool = pool }, if (known) null else &past, .graph, null);
         for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
         try t.expectEqual(0, found.status());
-        const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), last.instances, .{ .pool = pool });
+        // The program writes into them.
+        const file: []align(16) u8 = @constCast(try aligned(mem, &.{last.instances}));
+        const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), file, .{ .pool = pool });
         defer kept.close();
         const held = kept.proof != null;
         var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = if (mode != .program_only and mode != .omit_owners) try kept.keeper() else null };
@@ -69,6 +71,10 @@ const Built = struct {
         } else {
             taken += 1;
         };
+        var there: usize = 0;
+        for (product.module.functions.items) |*f| there += @intFromBool(f.insts.len != 0 and @intFromPtr(f.insts.bytes) -% @intFromPtr(file.ptr) < file.len);
+        // Nobody copies the body of one that is taken.
+        try t.expectEqual(taken, there);
         std.mem.sort(S, names.keys(), {}, struct {
             fn before(_: void, x: S, y: S) bool {
                 return std.mem.lessThan(u8, x, y);

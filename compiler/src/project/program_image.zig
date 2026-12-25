@@ -5,6 +5,7 @@
 const std = @import("std");
 const dense = @import("../store/dense.zig");
 const heap_image = @import("../store/heap_image.zig");
+const publication = @import("../store/publication.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const check = @import("../rust/check.zig");
@@ -67,6 +68,8 @@ pub const Program = struct {
     /// Why there is an image, and it was not used, though nothing is wrong with the program.
     refused: ?anyerror = null,
     own: verdicts.Own = .{},
+    /// See `instances.Shelf`.
+    maps: std.ArrayList(publication.Mapping) = .empty,
 
     pub const Left = struct { front: session.Session, db: *const session.Database, report: check.Report, lanes: usize };
 
@@ -85,6 +88,8 @@ pub const Program = struct {
     pub fn close(p: *Program) void {
         if (p.image) |x| x.close();
         p.image = null;
+        for (p.maps.items) |memory| publication.unmap(memory);
+        p.maps = .empty;
     }
 
     /// Null where the libraries below change with this check.
@@ -396,7 +401,7 @@ const Rig = struct {
         program.checked();
         var said: Said = .{ .text = out.written(), .faults = report.status() != 0, .edited = if (program.own.edit) |e| e.edited.len else null, .refused = program.refused, .bodies = bodies, .instructions = meter.spent() };
         said.whole = try a.dupe(u8, program.whole);
-        if (building and report.status() == 0) try rig.make(a, mem, db, p.plan.built[p.plan.built.len - 1].?, if (keeping) &program.own else null, &said);
+        if (building and report.status() == 0) try rig.make(a, mem, db, p.plan.built[p.plan.built.len - 1].?, if (keeping) &program else null, &said);
         if (keeping) {
             if (report.status() == 0) {
                 var front = p.front;
@@ -408,10 +413,10 @@ const Rig = struct {
         return said;
     }
 
-    fn make(rig: Rig, a: A, mem: A, db: *session.Database, root: *const names.Crate, own: ?*const verdicts.Own, said: *Said) !void {
+    fn make(rig: Rig, a: A, mem: A, db: *session.Database, root: *const names.Crate, by: ?*Program, said: *Said) !void {
         var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }} };
-        var shelf: @import("instances.zig").Shelf = .{ .io = t.io, .home = rig.root, .own = own orelse &.{} };
-        const place = if (own != null) (try shelf.open(mem, t.allocator, db, root, &product, .{ .pool = rig.pool })).? else null;
+        var shelf: ?@import("instances.zig").Shelf = if (by) |x| .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps } else null;
+        const place = if (shelf) |*s| (try s.open(mem, t.allocator, db, root, &product, .{ .pool = rig.pool })).? else null;
         const kept_ = if (place) |x| x.kept else try @import("../rust/kept.zig").Kept.open(mem, t.allocator, db, null, @splat(9), &.{}, .{ .pool = rig.pool });
         defer if (place == null) kept_.close();
         product.kept = try kept_.keeper();
@@ -425,7 +430,7 @@ const Rig = struct {
             for (called.names, db.definitions[called.below..]) |name, d| try t.expect(d != @TypeOf(d).none or name == 0);
             said.lost = x.kept.lost;
             for (x.kept.used.items) |i| said.made += @intFromBool(i.from == .made);
-            try @TypeOf(shelf).close(x, mem, true);
+            try std.meta.Child(@TypeOf(shelf)).close(x, mem, true);
         }
     }
 };
