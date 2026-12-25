@@ -4,11 +4,13 @@ pub fn timing() bool {
     return !@import("builtin").is_test and @import("../fast/os_fast.zig").envVar("BLAZE_TIMES") != null;
 }
 
+/// Wall time, and the processor time of all threads, which says more on a machine that others use too.
 pub const Timer = struct {
     started: u64,
+    used: u64 = 0,
 
     pub fn start() Timer {
-        return .{ .started = if (timing()) now() else 0 };
+        return if (timing()) .{ .started = now(), .used = processor(.own) orelse 0 } else .{ .started = 0 };
     }
 
     pub fn lap(t: *Timer, comptime phase: []const u8) void {
@@ -17,7 +19,7 @@ pub const Timer = struct {
     }
 
     pub fn report(t: Timer, comptime phase: []const u8) void {
-        if (t.started != 0) std.debug.print("us " ++ phase ++ " {d}\n", .{(now() - t.started) / 1000});
+        if (t.started != 0) std.debug.print("us " ++ phase ++ " {d} cpu {d}\n", .{ (now() - t.started) / 1000, ((processor(.own) orelse 0) - t.used) / 1000 });
     }
 };
 
