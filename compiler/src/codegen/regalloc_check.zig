@@ -236,20 +236,46 @@ pub const Error = error{ WrongAllocation, OutOfMemory };
 pub fn signatures(m: *const ssa.Module) Error!void {
     const timer = @import("../accel/platform.zig").Timer.start();
     defer timer.report("call signatures");
-    for (m.functions.items, 0..) |*f, caller| {
-        const types = f.insts.items(.ty);
-        for (f.insts.items(.op), f.insts.items(.aux), types, 0..) |op, aux, ty, i| {
-            if (op != .call or aux >= m.functions.items.len) continue;
-            const callee = &m.functions.items[aux];
-            if (callee.machine != null and callee.param_count == 0 and callee.ret_type == .void) continue;
-            const args = f.callArgsOf(@intCast(i))[@intFromBool(ty.isPair())..];
-            const wrong: usize = for (args, 0..) |v, k| {
-                if (k >= callee.param_count or !types[v].sameRegister(callee.param_types[k])) break k;
-            } else if (args.len != callee.param_count or (ty != .void and !ty.sameRegister(callee.ret_type))) args.len else continue;
-            std.debug.print("function {d} calls {d} at %{d}: argument {d} of {d} (the last is the result) is not in the register that the callee reads: {t} {t}\n", .{ caller, aux, i, wrong, args.len, if (wrong < args.len) types[args[wrong]] else ty, if (wrong < callee.param_count) callee.param_types[wrong] else callee.ret_type });
-            return error.WrongAllocation;
+    const All = struct {
+        m: *const ssa.Module,
+        first: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+
+        fn look(x: *@This(), _: usize, caller: usize) void {
+            if (wrongCall(x.m, caller) != null) _ = x.first.fetchMin(caller, .monotonic);
         }
+    };
+    var all: All = .{ .m = m };
+    // Whoever asks from a worker looks alone.
+    const lease = ssa.jobs.lease(m.functions.items.len, 0) catch null;
+    defer if (lease) |l| l.release();
+    const team: @import("../fast/team.zig").Team = .{ .pool = if (lease) |l| l.pool else null };
+    team.each(m.functions.items.len, &all, All.look);
+    const caller = all.first.load(.monotonic);
+    if (caller == std.math.maxInt(usize)) return;
+    const f = &m.functions.items[caller];
+    const site, const wrong = wrongCall(m, caller).?;
+    const callee = &m.functions.items[f.insts.items(.aux)[site]];
+    const types = f.insts.items(.ty);
+    const args = f.physicalArgs(site);
+    std.debug.print("function {d} calls {d} at %{d}: argument {d} of {d} (the last is the result) is not in the register that the callee reads: {t} {t}\n", .{ caller, f.insts.items(.aux)[site], site, wrong, args.len, if (wrong < args.len) types[args[wrong]] else types[site], if (wrong < callee.param_count) callee.param_types[wrong] else callee.ret_type });
+    return error.WrongAllocation;
+}
+
+/// The first call in a function that is not as its callee has it, and which of its arguments. The last is the result.
+fn wrongCall(m: *const ssa.Module, caller: usize) ?[2]usize {
+    const f = &m.functions.items[caller];
+    const types = f.insts.items(.ty);
+    for (f.insts.items(.op), f.insts.items(.aux), types, 0..) |op, aux, ty, i| {
+        if (op != .call or aux >= m.functions.items.len) continue;
+        const callee = &m.functions.items[aux];
+        if (callee.machine != null and callee.param_count == 0 and callee.ret_type == .void) continue;
+        const args = f.physicalArgs(i);
+        for (args, 0..) |v, k| {
+            if (k >= callee.param_count or !types[v].sameRegister(callee.param_types[k])) return .{ i, k };
+        }
+        if (args.len != callee.param_count or (ty != .void and !ty.sameRegister(callee.ret_type))) return .{ i, args.len };
     }
+    return null;
 }
 
 const Tag = enum(u4) { junk, in, id, temp, res, constant, addr, mem, entry, arg, object, undef, joined, low };

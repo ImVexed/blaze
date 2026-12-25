@@ -263,10 +263,12 @@ test "a call that leaves an argument or takes a result in another register than 
         .{ .args = &.{ .u64, .u64 } },
         .{ .args = &.{.u64}, .result = .f64 },
         .{ .args = &.{.u64}, .result = .u32 },
-    }) |row| {
+    }) |row| for ([_]usize{ 2, 100 }) |functions| {
+        // Enough of them are shared between workers.
         var m = ssa.Module{};
         defer m.deinit(a);
-        for ([_]bool{ true, false }) |callee| {
+        for (1..functions + 1) |n| {
+            const callee = n != functions;
             const params: []const ssa.IrType = if (callee) &.{.u64} else row.args;
             var b = try ssa.SsaBuilder.init(a, if (callee) "callee" else "caller", params, .u64);
             defer b.deinit();
@@ -279,7 +281,7 @@ test "a call that leaves an argument or takes a result in another register than 
             _ = try m.addFunction(a, try b.finish());
         }
         try if (row.right) check.signatures(&m) else testing.expectError(error.WrongAllocation, check.signatures(&m));
-    }
+    };
 }
 
 test "planted allocation faults are all refused" {
