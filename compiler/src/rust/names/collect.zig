@@ -24,6 +24,7 @@ const Context = struct {
 const Snapshot = Crate.Snapshot;
 const Gate = @import("builtin/attributes.zig").Gate;
 const Verdict = @import("builtin/attributes.zig").Verdict;
+const no = @import("splice.zig").no;
 /// An item whose attributes do not say yet what it becomes.
 const Guarded = struct { snapshot: Snapshot, ctx: Context, place: Place, gate: Gate };
 const Pending = struct {
@@ -71,7 +72,7 @@ fn settle(w: *Walk) anyerror!void {
             const items = w.replaced.items;
             w.replaced = .empty;
             // The crate has a list of these.
-            if (items.len != 0 and c.splice != null) return error.NotSpliced;
+            if (items.len != 0 and c.splice != null) return no("an edited body has an attribute that replaces an item");
             for (items) |x| try replaced.run(c, w, x);
         }
         if (w.calls.items.len == 0) {
@@ -267,7 +268,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
 pub fn late(c: *Crate, parent: Def, at: Place) !void {
     var w: Walk = .{ .c = c };
     try w.item(.{ .parent = parent, .scope = if (c.row(parent).kind == .impl) c.row(parent).parent else parent, .dir = Dir.root(c.options.file) }, at);
-    if (w.guarded.items.len != 0 or w.pending.items.len != 0 or w.calls.items.len != 0) return error.NotSpliced;
+    if (w.guarded.items.len != 0 or w.pending.items.len != 0 or w.calls.items.len != 0) return no("a new function depends on a feature or a macro");
 }
 
 const Walk = struct {
@@ -524,7 +525,7 @@ const Walk = struct {
                 module_items = x.items;
             } else {
                 // The file is no part of what was edited.
-                if (c.splice != null) return error.NotSpliced;
+                if (c.splice != null) return no("an edited body names a module in another file");
                 const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return if (reach.why(err)) |why| c.fault(p, .refused_file, why) else c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
                 sub.dir = loaded.child.dir;
                 const file = try c.source(loaded.parsed catch |err| return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });

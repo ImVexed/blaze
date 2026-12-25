@@ -12,6 +12,7 @@ const reuse = @import("../rust/reuse.zig");
 const facts = @import("../rust/facts.zig");
 const verdicts = @import("verdicts.zig");
 const splice = @import("../rust/names/splice.zig");
+const no = splice.no;
 const library_names = @import("library_names.zig");
 const library_image = @import("library_image.zig");
 const files = @import("files.zig");
@@ -95,6 +96,7 @@ pub const Program = struct {
             symbols.* = before;
             image.close();
             if (err != error.NotSpliced) return err;
+            if (@import("../fast/os_fast.zig").why()) std.debug.print("not spliced: {s}\n", .{splice.refusal});
             return false;
         };
         p.image = image;
@@ -106,18 +108,18 @@ pub const Program = struct {
         const db = root.db;
         const lower = front.base.?;
         const own = db.crates.unkept[lower.crates.unkept.len..];
-        if (root.files.len != compared.files.count()) return no(108);
+        if (root.files.len != compared.files.count()) return no("the last build read other files than the one that left the image");
         var texts: std.StringHashMapUnmanaged(S) = .empty;
         var witness: files.Witness = .{ .a = a, .io = reader.io };
         var again = reader;
         again.witness = &witness;
         for (root.files) |file| {
-            const row = compared.files.get(file.path) orelse return no(114);
+            const row = compared.files.get(file.path) orelse return no("the last build read other files than the one that left the image");
             const is: ?files.Witness.Identity = if (row.kind == .missing) null else row.is;
             if (!compared.edited.contains(file.path) and std.meta.eql(is, file.is)) continue;
-            if (!row.kind.editable()) return no(117);
+            if (!row.kind.editable()) return no("a file changed that is no source");
             // Whoever checks it reads it again and says why it cannot be read.
-            const text = again.ofAny(a, file.path) catch |err| return if (err == error.OutOfMemory) err else no(119);
+            const text = again.ofAny(a, file.path) catch |err| return if (err == error.OutOfMemory) err else no("an edited file cannot be read");
             try texts.put(a, file.path, text);
         }
         var scratch: Scratch = .init(backing);
@@ -152,10 +154,10 @@ pub const Program = struct {
                 const out = try splice.into(a, &scratch, crate, own, root.written, try plan.answering(a, built, unit), all.items);
                 found += all.items.len;
                 try edited.appendSlice(a, out.functions);
-                if (edited.items.len > most(root.base.bodies)) return no(154);
+                if (edited.items.len > most(root.base.bodies)) return no("too many functions changed since the image was written");
                 for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
                 for (out.added) |d| {
-                    if (d.index >= db.room(d.crate)) return no(157);
+                    if (d.index >= db.room(d.crate)) return no("too many definitions are new since the image was written");
                     db.definitions[db.offsets[d.crate] + d.index] = d;
                 }
                 try added.appendSlice(a, out.added);
@@ -166,7 +168,7 @@ pub const Program = struct {
                 };
             }
         };
-        if (texts.count() != 0 and found == 0) return no(168);
+        if (texts.count() != 0 and found == 0) return no("no crate has the edited files as a source");
         var methods: std.ArrayList(@import("../rust/items/index.zig").New) = .empty;
         var new: std.AutoHashMapUnmanaged(session.Def, void) = .empty;
         for (added.items) |d| try new.put(a, d, {});
@@ -174,7 +176,7 @@ pub const Program = struct {
             const row = db.crates.unkept[d.crate].row(d);
             if (row.kind == .assoc_fn and !new.contains(row.parent)) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
         }
-        const named = try db.index.extend(a, methods.items) orelse return no(176);
+        const named = try db.index.extend(a, methods.items) orelse return no("there is no room for more methods");
         const sought = try std.mem.concat(a, std.meta.Elem(@TypeOf(named)), &.{ named, try renewed(a, backing, db, gone.items, added.items) });
         // Nothing fails from here on but for memory.
         for (root.files) |file| if (!texts.contains(file.path)) {
@@ -193,12 +195,12 @@ pub const Program = struct {
     /// What the index says else now, for impls and traits in bodies. An impl whose header has a fault says so in a new crate.
     fn renewed(a: A, backing: A, db: *session.Database, gone: []const session.Def, added: []const session.Def) ![]const @import("../rust/items/index.zig").Key {
         // The key of the index for these is of all of them at once.
-        for ([_][]const session.Def{ gone, added }) |list| for (list) |d| if (facts.provides(db.crates.unkept[d.crate], d)) return no(191);
+        for ([_][]const session.Def{ gone, added }) |list| for (list) |d| if (facts.provides(db.crates.unkept[d.crate], d)) return no("a function that defines a symbol came or went");
         var q = db.worker(a, 0);
         q.query_scratch = backing;
         defer @import("../rust/body/mod.zig").stored.release(&q);
-        const keys = db.index.renew(&q, gone, added) catch |err| return if (err == error.OutOfMemory) err else no(195);
-        return if (q.faults.items.len != 0) error.NotSpliced else keys orelse no(196);
+        const keys = db.index.renew(&q, gone, added) catch |err| return if (err == error.OutOfMemory) err else no("an impl in an edited body has a fault");
+        return if (q.faults.items.len != 0) no("an impl in an edited body has a fault") else keys orelse no("an impl in an edited body changes how impls are found");
     }
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
@@ -913,10 +915,4 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
     // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes ten to
     // twenty times the instructions of a release, where it is 40,000, and the most beside other work.
     try t.expect(spent[2][0] -| spent[0][0] <= 180 * 1_000_000);
-}
-
-/// Says with `BLAZE_WHY` which rule refused an edit.
-fn no(line: u32) error{NotSpliced} {
-    if (@import("../fast/os_fast.zig").why()) std.debug.print("not spliced: program_image.zig:{d}\n", .{line});
-    return error.NotSpliced;
 }
