@@ -941,3 +941,29 @@ test "x86 a leaf keeps eleven values in registers, beside a division and a shift
         }
     }
 }
+
+test "x86 a result takes the place of an operand that ends there" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try Builder.init(a, "over", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    const q = try b.param(1);
+    const r = try b.param(2);
+    // The second operand of the first ends there, and the first of the others.
+    const mixed = try b.bitXor(p, q);
+    const less = try b.sub(try b.bitAnd(mixed, r), p);
+    try b.ret(try b.mul(less, r));
+    _ = try m.addFunction(a, try b.finish());
+    var code = try x.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = code.functionBytes(0) };
+    var moves: usize = 0;
+    var pos: u32 = 0;
+    while (pos < decoder.code.len) : (pos = decoder.decode(pos).?.next) {
+        moves += @intFromBool(decoder.decode(pos).?.kind == .move);
+    }
+    // The one into the register of the result.
+    try testing.expectEqual(1, moves);
+}

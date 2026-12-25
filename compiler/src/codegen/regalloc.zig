@@ -779,6 +779,20 @@ pub fn For(comptime Config: type) type {
                 const v: u32 = @intCast(i);
                 const home = alive.home[i];
                 const here = often[home];
+                if (@hasDecl(Config, "writesOver") and alive.of(i).len != 0 and Config.writesOver(func, i)) {
+                    const inputs = [_]ValueId{ func.insts.items(.lhs)[i], func.insts.items(.rhs)[i] };
+                    for (inputs[0..if (op.isCommutative()) 2 else 1]) |x| {
+                        // One that is read later keeps its register.
+                        if (alive.of(x).len == 0 or alive_.meet(alive.of(i), alive.of(x))) continue;
+                        try wishes.append(scratch, .{
+                            .value = v,
+                            .other = x,
+                            .often = here,
+                            .at = home,
+                            .other_at = home,
+                        });
+                    }
+                }
                 switch (op) {
                     .thread_addr => try wishes.append(scratch, .{
                         .value = v,
@@ -884,6 +898,9 @@ pub fn For(comptime Config: type) type {
                 }
             }
         }
+
+        /// A value that goes to many calls has no register of its own to lean to.
+        const most_leans = 16;
 
         const Call = struct { at: u32, often: u32, lost: u16, fp_lost: u16 = 0, pad: u32 };
 
@@ -1176,7 +1193,9 @@ pub fn For(comptime Config: type) type {
                 var cost = self.prices(web, w.spans);
                 for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
                     const r = if (x.other >= webs_.Wish.fixed) x.other - webs_.Wish.fixed else r: {
-                        const loc = self.where[self.webs.find(x.other)];
+                        const other = self.webs.find(x.other);
+                        const loc = self.where[other];
+                        if (loc.tag == .none) self.lean(&cost, web, other, x.often);
                         break :r if (loc.tag == .reg) loc.val else continue;
                     };
                     if (r >= Config.MAX_REGS) continue;
@@ -1192,6 +1211,17 @@ pub fn For(comptime Config: type) type {
                     }
                 }
                 if (best) |r| self.take(web, r) else self.where[web] = try self.memory(web);
+            }
+
+            /// `web` wants the register of `other`, which has none yet but may want one of the machine's. Half as good
+            /// as if it had it.
+            fn lean(self: *const Placing, cost: *[Config.MAX_REGS]i64, web: u32, other: u32, often: u32) void {
+                const wishes = self.wishes[self.first_wish[other]..self.first_wish[other + 1]];
+                if (wishes.len > most_leans or alive_.meet(self.webs.web[web].spans, self.webs.web[other].spans)) return;
+                for (wishes) |x| {
+                    if (x.other < webs_.Wish.fixed or x.other - webs_.Wish.fixed >= Config.MAX_REGS) continue;
+                    cost[x.other - webs_.Wish.fixed] -= @min(often, x.often) / 2;
+                }
             }
 
             fn take(self: *Placing, web: u32, r: u5) void {
