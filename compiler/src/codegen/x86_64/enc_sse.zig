@@ -910,11 +910,11 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
                     try xmmRR(c, 0x66, 0x6c, out, out);
                 },
                 .vsplat32 => {
-                    try xmmFromGpr(c, false, out, .rax);
+                    try xmmFromGpr(c, true, out, .rax);
                     try xmmRRI(c, 0x66, 0x70, out, out, 0x00);
                 },
                 .splat => {
-                    try xmmFromGpr(c, false, out, .rax);
+                    try xmmFromGpr(c, true, out, .rax);
                     try xmmRR(c, 0x66, 0x60, out, out);
                     try xmmRR(c, 0x66, 0x61, out, out);
                     try xmmRRI(c, 0x66, 0x70, out, out, 0x00);
