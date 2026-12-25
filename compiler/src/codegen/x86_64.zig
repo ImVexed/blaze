@@ -1,5 +1,5 @@
 /// Vectors of 16 bytes are values here: `v128`, `load128` and `store128`.
-pub const VECTOR_VALUES = false;
+pub const VECTOR_VALUES = true;
 pub const enc = @import("x86_64/enc.zig");
 pub const Reg = enc.Reg;
 pub const Cond = enc.Cond;
@@ -460,7 +460,22 @@ fn compileFunction(
     }
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    var homes = try @import("vector_homes.zig").lower(scratch.allocator(), f);
+    const vector_homes = @import("vector_homes.zig");
+    const x86_vecs = @import("x86_64/vector_registers.zig");
+    const opt = @import("../ir/opt.zig");
+    const fn_target = f.convention.target(if (mode == .native_windows) .win64 else .sysv);
+    const vec_bank = if (fn_target == .win64) x86_vecs.win64 else x86_vecs.sysv;
+    var homes = try vector_homes.lower(scratch.allocator(), f);
+    if (homes) |*h| {
+        if (!mode.isSfi() and opt.passes.runs(.late_constants)) {
+            if (try vector_homes.constants(scratch.allocator(), scratch.allocator(), h, &.{})) |moved| h.* = moved;
+        }
+        if (!mode.isSfi() and opt.passes.runs(.vector_splits)) {
+            if (try vector_homes.splitFor(vec_bank, scratch.allocator(), scratch.allocator(), h, &.{})) |parted| {
+                h.* = parted;
+            }
+        }
+    }
     var c = Lower{
         .a = a,
         .tmp = scratch.allocator(),
@@ -511,7 +526,11 @@ fn ArchConfig(comptime win: bool) type {
         pub const LINK_REGISTER = false;
         pub const THREAD_LOST: ?u16 = null;
 
-        pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+        pub fn vectorKeepsWords(op: ?ssa.VectorOp) bool {
+            return if (op) |x| x != .cas128 else false;
+        }
+
+        pub fn savedVector(_: u5) bool {
             return false;
         }
 
@@ -613,9 +632,17 @@ const Lower = struct {
     frame: i32 = 0,
     alignment: u32 = 16,
     saves: []const u5 = &.{},
-    /// Vector registers that the caller keeps and that some call here may change.
+    /// Vector registers that the caller keeps and that some call here or allocated home may change.
     vector_saves: u16 = 0,
+    /// Promoted 128-bit stack slots kept in XMM registers (`xmm4..xmm15`), indexed by SSA value ID.
+    vec_regs: []const u5 = &.{},
     fuel: bool = false,
+
+    pub fn vecReg(c: *const Lower, v: u32) ?u4 {
+        if (v >= c.vec_regs.len) return null;
+        const r = c.vec_regs[v];
+        return if (r == 0) null else @intCast(r);
+    }
 
     fn system(c: *const Lower) ssa.convention.Target {
         return if (c.mode == .native_windows) .win64 else .sysv;
@@ -680,6 +707,20 @@ const Lower = struct {
         const split = try @import("splits.zig").For(ra).run(c.tmp, c.f, kind, &.{});
         if (split.map.len != 0) try c.follow(split.plan.func, split.map);
         allocation.* = try ra.settle(c.tmp, split.plan, kind);
+        if (!c.strict) {
+            const vector_homes = @import("vector_homes.zig");
+            const x86_vecs = @import("x86_64/vector_registers.zig");
+            const vec_bank = if (c.target() == .win64) x86_vecs.win64 else x86_vecs.sysv;
+            const given = try vector_homes.registersFor(
+                vec_bank,
+                c.tmp,
+                c.f,
+                allocation.use_count,
+                split.plan.often,
+            );
+            c.vec_regs = given.registers;
+            if (given.registers.len != 0) try allocation.leaveOut(c.f, given.registers, 0);
+        }
         // Home space precedes outgoing stack arguments. A SysV call or a syscall may change
         // registers that a Win64 function keeps for its caller.
         var home: u32 = 0;
@@ -687,6 +728,9 @@ const Lower = struct {
             .{ .gp = ssa.convention.of(.sysv).clobbers.gp, .fp = 0 }
         else
             .{ .gp = 0, .fp = 0 };
+        for (c.vec_regs) |r| {
+            if (r != 0) lost.fp |= @as(u32, 1) << r;
+        }
         for (c.f.insts.items(.op), 0..) |op, i| {
             if (op == .call or op == .call_indirect) {
                 const callee = c.callRow(i);
@@ -1424,6 +1468,7 @@ const Lower = struct {
                     .frame = @intCast(lowering.frame),
                     .alignment = lowering.alignment,
                     .landings = lowering.landings.items,
+                    .vectors = lowering.vec_regs,
                 },
                 trace,
             );
@@ -2043,5 +2088,116 @@ test "x86 handles FP pressure, Win64 callee-saved XMMs, f32/u16 reinterpret mask
         try t.expectEqual(@as(u32, 2), corrupt.refused_half);
         try t.expectEqual(@as(u32, 1), corrupt.checked_rt);
         try t.expectEqual(@as(u32, 1), corrupt.refused_rt);
+    }
+}
+
+test "Win64 promoted vectors save and restore xmm6..xmm15 with over-aligned locals and saved GPRs" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    // 8 simultaneously live promoted vector accumulators in a loop + 64-byte aligned local + 3 live scalar values
+    // (forces saved GPRs alongside Win64 xmm6..xmm11 saves).
+    var b = try ssa.SsaBuilder.init(a, "win_vec", &.{ .ptr, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const n = try b.param(1);
+    const k1 = try b.param(2);
+    const k2 = try b.param(3);
+    const aligned = try b.stackAlloc(64, 64);
+    try b.store64(aligned, try b.add(k1, k2), 0);
+    for (0..8) |i| try b.writeVar(@intCast(i), entry, try b.load128(.u32x4, p, @intCast(i * 16)));
+    try b.writeVar(8, entry, n);
+    try b.writeVar(9, entry, k1);
+    try b.jump(head);
+    b.switchToBlock(head);
+    var vs: [8]u32 = undefined;
+    for (0..8) |i| vs[i] = try b.readVar(@intCast(i), head);
+    for (0..8) |i| try b.writeVar(@intCast(i), head, try b.v128(.vadd_u32x4, vs[i], vs[(i + 1) % 8]));
+    const acc = try b.add(try b.readVar(9, head), k2);
+    try b.writeVar(9, head, acc);
+    const left = try b.sub(try b.readVar(8, head), try b.constU64(1));
+    try b.writeVar(8, head, left);
+    try b.branch(left, head, exit);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    for (0..8) |i| try b.store128(p, try b.readVar(@intCast(i), exit), @intCast(i * 16));
+    try b.ret(try b.add(try b.readVar(9, exit), try b.load64(aligned, 0)));
+    const id = try m.addFunction(a, try b.finish());
+
+    var code = try compileModule(a, &m, .native_windows);
+    defer code.deinit(a);
+    const bytes = code.functionBytes(id);
+    // Win64 prologue/epilogue must emit MOVUPS saves (`0f 11`) and restores (`0f 10`) for callee-saved xmm6..xmm11.
+    try t.expect(mem.count(u8, bytes, "\x0f\x11") >= 6);
+    try t.expect(mem.count(u8, bytes, "\x0f\x10") >= 6);
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        var arena = try @import("jit.zig").JitArena.load(a, &code);
+        defer arena.deinit();
+        const run = try arena.getFn(
+            *const fn (usize, u64, u64, u64) callconv(.{ .x86_64_win = .{} }) u64,
+            id,
+        );
+        var buf: [8][2]u64 align(16) = undefined;
+        for (0..8) |i| buf[i] = .{ i + 1, (i + 1) * 3 };
+        var ref = buf;
+        for (0..5) |_| {
+            const prev = ref;
+            for (0..8) |i| ref[i] = ssa.meaning.packet(ssa.VectorOp.vadd_u32x4.encode(), prev[i], prev[(i + 1) % 8]).?;
+        }
+        const res = run(@intFromPtr(&buf), 5, 11, 7);
+        try t.expectEqual(@as(u64, 11 + 5 * 7 + (11 + 7)), res);
+        try t.expectEqualSlices([2]u64, &ref, &buf);
+    }
+}
+
+test "x86 a float and a vector that live in one loop have registers of their own" {
+    const t = testing;
+    const a = t.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "both", &.{ .ptr, .u64, .f64 }, .f64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .f64);
+    try b.writeVar(0, entry, try b.param(1));
+    try b.writeVar(1, entry, try b.param(2));
+    try b.writeVar(2, entry, try b.load128(.u32x4, p, 0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const float = try b.readVar(1, head);
+    const vector = try b.readVar(2, head);
+    try b.writeVar(1, head, try b.fadd(float, float));
+    try b.writeVar(2, head, try b.v128(.vadd_u32x4, vector, vector));
+    const left = try b.sub(try b.readVar(0, head), try b.constU64(1));
+    try b.writeVar(0, head, left);
+    try b.branch(left, head, exit);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.store128(p, try b.readVar(2, exit), 0);
+    try b.ret(try b.readVar(1, exit));
+    _ = try m.addFunction(a, try b.finish());
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const abi: std.lang.CallingConvention = if (mode == .native) .{ .x86_64_sysv = .{} } else .{ .x86_64_win = .{} };
+            const run = try arena.getFn(*const fn (*[4]u32, u64, f64) callconv(abi) f64, 0);
+            var cell: [4]u32 align(16) = .{ 1, 2, 3, 4 };
+            try t.expectEqual(12.0, run(&cell, 3, 1.5));
+            try t.expectEqualSlices(u32, &.{ 8, 16, 24, 32 }, &cell);
+        }
     }
 }
