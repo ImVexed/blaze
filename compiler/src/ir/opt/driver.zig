@@ -52,6 +52,8 @@ const Round = struct {
     vectors: bool = true,
     /// An earlier round left these functions as they are, and only their loops have to be looked at.
     settled: ?[]const bool = null,
+    /// What callees do, if an earlier round found it.
+    callees: ?ssa.CalleeFacts = null,
 };
 
 const Goal = enum { dev, release, compact };
@@ -124,6 +126,8 @@ fn each(
     // Before any worker replaces a function.
     const callees: ssa.CalleeFacts = if (goal == .compact)
         &.{}
+    else if (round.callees) |known|
+        known
     else
         try @import("effects.zig").infer(arena.allocator(), module);
     if (round.kept) |kept| try kept.calls.open(kept.context, round.round, module, callees, round.layout);
@@ -190,8 +194,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     defer arena.deinit();
     const scratch = arena.allocator();
     const team = if (lease) |owned| owned.pool else null;
-    const Work = @import("call_graph.zig").Work;
-    var work: ?Work = null;
+    const call_graph = @import("call_graph.zig");
+    var work: ?call_graph.Work = null;
+    var callees: ssa.CalleeFacts = &.{};
+    defer heap.smp_allocator.free(callees);
     var round: usize = 0;
     while (true) : (round += 1) {
         const funcs = module.functions.items;
@@ -205,8 +211,16 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
                 }
             } else break;
         }
+        const few = callees.len == funcs.len and call_graph.Work.few(modified);
+        if (!few) {
+            const known = try @import("effects.zig").infer(heap.smp_allocator, module);
+            heap.smp_allocator.free(callees);
+            callees = known;
+        }
         total.merge(try each(.release, allocator, module, modified, team, .{
-            .kept = opts.kept,
+            // It takes longer to look for the results of so few.
+            .kept = if (few) null else opts.kept,
+            .callees = callees,
             .round = round,
             .layout = opts.hot_cold_layout,
             .borrowed = round == 0 and opts.borrowed,
@@ -223,9 +237,9 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             for (modified, peval_mod) |*m, p| m.* = m.* or p;
         }
         if (work) |*w| {
-            try w.refresh(scratch, funcs, modified, round == 1);
+            try w.refresh(funcs, modified, round == 1);
         } else {
-            work = try Work.init(scratch, changes.len);
+            work = try call_graph.Work.init(scratch, changes.len);
         }
         const before = funcs.len;
         const inlined = if (runs(.inlining))

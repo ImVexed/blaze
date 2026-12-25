@@ -497,68 +497,6 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
     return inlineActive(allocator, module, max_insts, null, false, null, null);
 }
 
-// Last use is a traversal position, independent of the caller's ID.
-const CallOrder = struct {
-    ids: []const u32,
-    uses: []const u32,
-    size: usize,
-
-    fn hotter(funcs: []const ssa.Function, lhs: u32, rhs: u32) bool {
-        const l = funcs[lhs].profile_count;
-        const r = funcs[rhs].profile_count;
-        return if (l == r) lhs < rhs else l > r;
-    }
-
-    fn init(a: Allocator, funcs: []const ssa.Function, measured: usize) !CallOrder {
-        const roots = try a.alloc(u32, funcs.len);
-        const ids = try a.alloc(u32, funcs.len);
-        const uses = try a.alloc(u32, funcs.len);
-        @memset(uses, 0);
-        var size: usize = 0;
-        for (roots, funcs, 0..) |*root, *f, i| {
-            root.* = @intCast(i);
-            size += f.insts.len;
-        }
-        if (measured != 0) mem.sortUnstable(u32, roots, funcs, hotter);
-
-        // Postorder without recursion. An address use also rules out sole use.
-        const Edges = ssa.remap.Edges;
-        const Frame = struct { id: u32, edges: Edges };
-        const stack = try a.alloc(Frame, funcs.len);
-        const seen = try Bitset.init(a, funcs.len);
-        var n: usize = 0;
-        for (roots) |root| {
-            if (seen.get(root)) continue;
-            seen.set(root);
-            stack[0] = .{ .id = root, .edges = .{ .ops = funcs[root].insts.items(.op) } };
-            var depth: usize = 1;
-            while (depth != 0) {
-                const top = &stack[depth - 1];
-                if (top.edges.next(true)) |site| {
-                    const f = &funcs[top.id];
-                    const id = f.insts.items(.aux)[site];
-                    if (id >= funcs.len) continue;
-                    uses[id] +|= 1;
-                    if (seen.get(id) or f.insts.items(.op)[site] != .call) continue;
-                    seen.set(id);
-                    stack[depth] = .{ .id = id, .edges = .{ .ops = funcs[id].insts.items(.op) } };
-                    depth += 1;
-                } else {
-                    ids[n] = top.id;
-                    n += 1;
-                    depth -= 1;
-                }
-            }
-        }
-        assert(n == funcs.len);
-        return .{ .ids = ids, .uses = uses, .size = size };
-    }
-
-    fn at(order: CallOrder, rank: usize) usize {
-        return order.ids[rank];
-    }
-};
-
 pub fn inlineActive(
     allocator: Allocator,
     module: *Module,
@@ -584,6 +522,7 @@ pub fn inlineActive(
         if (specialize) measured += @intFromBool(f.profile_count != 0);
         if (work) |w| if (!w.active[fi]) continue;
         eligible.clear(fi);
+        if (work) |w| if (w.silent) |set| if (silentBody(module, f)) set.set(fi);
         const limit = switch (f.attrs.inlining) {
             .always => math.maxInt(usize),
             .hint => @max(choices.limits.graph, max_insts *| 2),
@@ -596,7 +535,8 @@ pub fn inlineActive(
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
     const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(Graph, n_fns);
-    var silent: ?Bitset = null;
+    var found: ?Bitset = null;
+    const silent = if (work) |w| &w.silent else &found;
     for (0..n_fns) |i| {
         const f = &module.functions.items[i];
         if (work) |w| if (!w.active[i]) continue;
@@ -606,7 +546,7 @@ pub fn inlineActive(
         // Promote before classifying the remaining graphs, since a guard
         // changes both the block count and the caller instruction IDs.
         // What it takes away, `transfers` reads: a call with a pad is none of a known length.
-        const quieter = try dropPads(allocator, scratch, module, i, &silent);
+        const quieter = try dropPads(allocator, if (work) |w| w.arena else scratch, scratch, module, i, silent);
         const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize) +
             if (@import("../passes.zig").runs(.transfers))
                 try @import("transfers.zig").run(allocator, module, i)
@@ -618,9 +558,14 @@ pub fn inlineActive(
             total += promoted;
         }
         total += @intFromBool(quieter);
+        if (work) |w| if (promoted != 0 or quieter) try w.name(i, f, n_fns);
         if (f.attrs.inlining != .never) graphs[i] = classify(f, i, module.functions.items);
     }
-    const order = try CallOrder.init(scratch, module.functions.items, measured);
+    const order = if (work) |w|
+        w.order orelse try call_graph.Order.init(w.arena, scratch, module.functions.items, measured)
+    else
+        try call_graph.Order.init(scratch, scratch, module.functions.items, measured);
+    if (work) |w| w.order = order;
     var budget = @max(4 * 4096, order.size * choices.limits.program / 100);
     if (work) |w| budget = w.program_remaining orelse budget;
     if (last_use.len != 0) {
@@ -1437,13 +1382,21 @@ fn silentBody(module: *const Module, f: *const ssa.Function) bool {
 }
 
 /// Removes the landing pad of each call that cannot unwind: of the library, or of a function whose body cannot.
-/// `silent`: those functions, found once for the module and only when a pad exists.
-fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent: *?Bitset) !bool {
+/// `silent`: those functions, in `kept`. They are found once for the module and only when a pad exists, and one that
+/// cannot unwind never learns to.
+fn dropPads(
+    a: Allocator,
+    kept: Allocator,
+    scratch: Allocator,
+    module: *Module,
+    id: usize,
+    silent: *?Bitset,
+) !bool {
     const f = &module.functions.items[id];
     const ops = f.insts.items(.op);
     if (mem.findScalar(ssa.Op, ops, .unwind) == null) return false;
     if (silent.* == null) {
-        const set = try Bitset.init(scratch, module.functions.items.len);
+        const set = try Bitset.init(kept, module.functions.items.len);
         for (module.functions.items, 0..) |*g, k| {
             if (silentBody(module, g)) set.set(k);
         }
@@ -1671,7 +1624,7 @@ test "a call of the library has no landing pad, and one that may call the progra
             try b.trap();
             const id = try m.addFunction(a, try b.finish());
             var found: ?Bitset = null;
-            try t.expectEqual(silent, try dropPads(a, a, &m, id, &found));
+            try t.expectEqual(silent, try dropPads(a, a, a, &m, id, &found));
             try ssa.validateModule(a, &m);
             try t.expectEqual(!silent, mem.findScalar(ssa.Op, m.functions.items[id].insts.items(.op), .unwind) != null);
         }
