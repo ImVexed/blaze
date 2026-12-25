@@ -286,7 +286,7 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         try leaf.ret(try leaf.constU64(case.value));
         var f = try leaf.finish();
         f.attrs.cold = case.cold;
-        if (case.hint) f.attrs.inlining = .hint;
+        f.attrs.inlining = if (case.hint) .hint else .never;
         const id: ssa.FnId = @intFromBool(!case.first);
         var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
         defer caller.deinit();
@@ -351,6 +351,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
         b.switchToBlock(try b.createBlock());
         try b.ret(if (i == 0) try b.call(1, .u64, &.{}) else try b.constU64(i));
         _ = try m.addFunction(a, try b.finish());
+        m.functions.items[i].attrs.inlining = .never;
     }
     var hits: usize = 0;
     var rows: Rows = .{};
@@ -423,7 +424,8 @@ test "rust.mono native functions stay in the store when a backend numbers their 
                 defer leaf.deinit();
                 leaf.switchToBlock(try leaf.createBlock());
                 try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(i)));
-                _ = try m.addFunction(a, try leaf.finish());
+                const id = try m.addFunction(a, try leaf.finish());
+                m.functions.items[id].attrs.inlining = .never;
             }
             const caller = &m.functions.items[0];
             const first = mem.findScalar(ssa.Op, caller.insts.items(.op), .call).?;
@@ -549,13 +551,13 @@ test "rust.mono optimization goals keep the stored program intact" {
         try ssa.validateModule(a, &view);
         const funcs = view.functions.items;
         const ret = funcs[1].terminator(0).lhs;
-        if (goal == .speed) {
+        if (goal == .size) {
+            try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
+        } else {
             try t.expectEqual(ssa.Op.const_u64, funcs[1].insts.items(.op)[ret]);
             try t.expectEqual(42, funcs[1].constValueAt(ret));
-        } else {
-            try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
-            try t.expect(funcs[0].insts.len < m.functions.items[0].insts.len);
         }
+        try t.expect(funcs[0].insts.len < m.functions.items[0].insts.len);
         try t.expect(mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
         try t.expect(mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
     }
