@@ -32,6 +32,7 @@ pub const max_clones = driver.max_clones;
 pub const inlineSingle = @import("opt/inliner.zig").inlineSingle;
 pub const reach = @import("opt/reach.zig").run;
 pub const settle = @import("opt/settled.zig").run;
+pub const finishAll = @import("opt/finished.zig").run;
 pub const deduplicateModule = @import("opt/poly_dedup.zig").deduplicateModule;
 
 /// For measurements.

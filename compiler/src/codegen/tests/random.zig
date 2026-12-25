@@ -93,3 +93,18 @@ test "machine code of an optimized module does what random programs do" {
     try fixture.requireArmJit();
     try random.each(testing.allocator, 400, optimized);
 }
+
+/// As a build without a goal prepares it.
+fn finished(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    var view = m.*;
+    view.functions = try m.functions.clone(arena.allocator());
+    try @import("../../ir/opt.zig").finishAll(arena.allocator(), null, &view, true);
+    return asWritten(a, &view, run);
+}
+
+test "machine code of a default build does what random programs do" {
+    try fixture.requireArmJit();
+    try random.each(testing.allocator, 400, finished);
+}

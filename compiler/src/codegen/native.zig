@@ -214,7 +214,7 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         try leaf.ret(try leaf.constU64(case.value));
         var f = try leaf.finish();
         f.attrs.cold = case.cold;
-        if (case.hint) f.attrs.inlining = .hint;
+        f.attrs.inlining = if (case.hint) .hint else .never;
         const id: ssa.FnId = @intFromBool(!case.first);
         var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
         defer caller.deinit();
@@ -279,6 +279,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
         b.switchToBlock(try b.createBlock());
         try b.ret(if (i == 0) try b.call(1, .u64, &.{}) else try b.constU64(i));
         _ = try m.addFunction(a, try b.finish());
+        m.functions.items[i].attrs.inlining = .never;
     }
     var hits: usize = 0;
     var rows: Rows = .{};
@@ -363,15 +364,21 @@ const Session = @import("optimized.zig").Session;
 
 /// `a` is an arena.
 fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: bool, reuse: ?*Session) !ssa.Module {
-    var view = switch (goal) {
-        .build, .speed => try prepareFor(a, temp, input, vectors),
-        // Substituting tiny marked leaves often removes a whole call sequence.
-        .size => try opt.inlineSingle(a, input),
-    };
     if (goal == .build) {
+        const lease = try ssa.jobs.lease(input.functions.items.len, 0);
+        defer if (lease) |l| l.release();
+        var view = input.*;
+        view.functions = try input.functions.clone(a);
+        try opt.finishAll(a, if (lease) |l| l.pool else null, &view, vectors);
         try opt.reach(a, &view, .all);
         return view;
     }
+    var view = switch (goal) {
+        .build => unreachable,
+        .speed => try prepareFor(a, temp, input, vectors),
+        // Substituting tiny marked leaves often removes a whole call sequence.
+        .size => try opt.inlineSingle(a, input),
+    };
     try opt.reach(a, &view, .functions);
     _ = try opt.settle(&view);
     try explain.Trace.capture(&view, "inline");
@@ -419,13 +426,13 @@ test "rust.mono optimization goals keep the stored program intact" {
         try ssa.validateModule(a, &view);
         const funcs = view.functions.items;
         const ret = funcs[1].terminator(0).lhs;
-        if (goal == .speed) {
+        if (goal == .size) {
+            try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
+        } else {
             try t.expectEqual(ssa.Op.const_u64, funcs[1].insts.items(.op)[ret]);
             try t.expectEqual(42, funcs[1].constValueAt(ret));
-        } else {
-            try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
-            try t.expectEqual(goal == .size, funcs[0].insts.len < m.functions.items[0].insts.len);
         }
+        try t.expect(funcs[0].insts.len < m.functions.items[0].insts.len);
         try t.expect(mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
         try t.expect(mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
     }

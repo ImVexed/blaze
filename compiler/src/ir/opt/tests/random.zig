@@ -89,6 +89,34 @@ test "an optimized module keeps what random programs do" {
     }.change);
 }
 
+test "small functions in place of their calls keep what random programs do" {
+    const Finished = struct {
+        var gone: usize = 0;
+
+        fn calls(m: *const ssa.Module) usize {
+            var n: usize = 0;
+            for (m.functions.items) |f| n += std.mem.countScalar(ssa.Op, f.insts.items(.op), .call);
+            return n;
+        }
+
+        fn change(a: Allocator, m: *ssa.Module) !void {
+            var arena = heap.ArenaAllocator.init(heap.smp_allocator);
+            defer arena.deinit();
+            const before = calls(m);
+            var view = m.*;
+            view.functions = try m.functions.clone(arena.allocator());
+            try @import("../finished.zig").run(arena.allocator(), null, &view, true);
+            for (m.functions.items, view.functions.items) |*f, *own| {
+                f.deinit(a);
+                f.* = try own.clone(a);
+            }
+            gone += before -| calls(m);
+        }
+    };
+    try check(testing.allocator, 400, Finished.change);
+    try testing.expect(Finished.gone > 20);
+}
+
 test "phis that are always equal are one and keep what random programs do" {
     const Twins = struct {
         var joined: usize = 0;
