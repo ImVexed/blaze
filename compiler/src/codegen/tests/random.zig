@@ -101,3 +101,16 @@ test "machine code of an optimized module does what random programs do" {
     try requireJit();
     try random.each(testing.allocator, 400, optimized);
 }
+
+/// As a build without a goal prepares it.
+fn finished(a: Allocator, m: *ssa.Module, run: *const random.Run) !usize {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    var view = try @import("../native.zig").prepareBuild(arena.allocator(), .{}, m, true);
+    return asWritten(a, &view, run);
+}
+
+test "machine code of a default build does what random programs do" {
+    try requireJit();
+    try random.each(testing.allocator, 400, finished);
+}
