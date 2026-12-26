@@ -1804,6 +1804,37 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
     try t.expect(grown >= steps / 4);
 }
 
+test "rust.reuse removing a used static from a body drops its data" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 {app::one(x)}",
+    });
+    const file = "app/src/lib.rs";
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = file,
+        .data = "pub fn one(x:i32)->i32 { #[used] static HELD:i32=5; x }",
+    });
+    const before = try rig.run(a, true, true);
+    try t.expect(!before.faults);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "pub fn one(x:i32)->i32 { x }" });
+    const whole = try rig.run(a, false, true);
+    const again = try rig.run(a, true, true);
+    try t.expect(!whole.faults and !again.faults);
+    try t.expectEqual(1, again.edited.?);
+    try t.expect(!std.mem.eql(u8, before.data, whole.data));
+    try t.expectEqualSlices(u8, whole.code, again.code);
+    try t.expectEqualStrings(whole.data, again.data);
+}
+
 test "rust.reuse exported functions come in the order of the text, whichever of them an edit added" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
