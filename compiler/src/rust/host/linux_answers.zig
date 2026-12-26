@@ -772,9 +772,9 @@ pub fn enter(grants: []const rules.Grant, program: []const rules.Filter, ends: E
     if (linux.errno(listener) != .SUCCESS) return .filter;
     // Who holds it could answer its own questions, so it is gone before anything of the guest runs.
     const number: u32 = @intCast(listener);
-    if (linux.write(ends.tell, @ptrCast(&number), 4) != 4) return .filter;
+    if (linux.write(ends.tell, @ptrCast(&number), 4) != 4) return .start;
     var go: [1]u8 = undefined;
-    if (linux.read(ends.hear, &go, 1) != 1) return .filter;
+    if (linux.read(ends.hear, &go, 1) != 1) return .start;
     _ = linux.close(@intCast(listener));
     return null;
 }
@@ -783,15 +783,20 @@ pub fn enter(grants: []const rules.Grant, program: []const rules.Filter, ends: E
 pub const failed: u32 = 1 << 31;
 
 /// In the supervisor: takes the listener of the child that `enter`s, or why there is none.
-pub fn take(child: Pid, hear: Fd, tell: Fd) error{NoListener}!union(enum) { listener: Fd, failed: u32 } {
+pub fn take(
+    child: Pid,
+    hear: Fd,
+    tell: Fd,
+) error{NoListener}!union(enum) { listener: Fd, failed: u32, denied: enum { pidfd_open, pidfd_getfd } } {
     var number: u32 = undefined;
     if (linux.read(hear, @ptrCast(&number), 4) != 4) return error.NoListener;
     if (number & failed != 0) return .{ .failed = number & ~failed };
     const process = linux.pidfd_open(child, 0);
-    if (linux.errno(process) != .SUCCESS) return error.NoListener;
+    if (linux.errno(process) != .SUCCESS) return .{ .denied = .pidfd_open };
     defer _ = linux.close(@intCast(process));
     const listener = linux.syscall3(.pidfd_getfd, process, number, 0);
-    if (linux.errno(listener) != .SUCCESS) return error.NoListener;
+    if (linux.errno(listener) != .SUCCESS) return .{ .denied = .pidfd_getfd };
+    errdefer _ = linux.close(@intCast(listener));
     if (linux.write(tell, "g", 1) != 1) return error.NoListener;
     return .{ .listener = @intCast(listener) };
 }

@@ -601,6 +601,59 @@ fn pause() noreturn {
     while (true) _ = linux.nanosleep(&.{ .sec = 1000, .nsec = 0 }, null);
 }
 
+/// Try the kernel interface with a single return instruction, independently of
+/// the guest filter and the worker protocol. The child runs no guest code.
+fn unavailable() !?worker.Status {
+    const up = try worker.pipe();
+    defer _ = linux.close(up[0]);
+    const wait = try worker.pipe();
+    const child = linux.fork();
+    if (child == 0) {
+        _ = linux.close(up[0]);
+        _ = linux.close(wait[1]);
+        if (!ok(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0))) linux.exit_group(1);
+        const instruction = rules.Filter.allow;
+        const program: extern struct { len: u16, filter: *const rules.Filter } = .{ .len = 1, .filter = &instruction };
+        const result = linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 8, &program);
+        if (linux.write(up[1], @ptrCast(&result), @sizeOf(usize)) != @sizeOf(usize)) linux.exit_group(2);
+        var go: [1]u8 = undefined;
+        _ = linux.read(wait[0], &go, 1);
+        linux.exit_group(0);
+    }
+    _ = linux.close(up[1]);
+    _ = linux.close(wait[0]);
+    if (!ok(child)) {
+        _ = linux.close(wait[1]);
+        return error.Fork;
+    }
+    defer {
+        _ = linux.close(wait[1]);
+        var status: i32 = 0;
+        _ = linux.waitpid(@intCast(child), &status, 0);
+    }
+    var fd: usize = undefined;
+    if (linux.read(up[0], @ptrCast(&fd), @sizeOf(usize)) != @sizeOf(usize)) return error.ListenerProbe;
+    switch (linux.errno(fd)) {
+        .SUCCESS => {},
+        .PERM, .ACCES, .NOSYS, .INVAL, .BUSY => return .seccomp,
+        else => return error.ListenerProbe,
+    }
+    const process = linux.pidfd_open(@intCast(child), 0);
+    switch (linux.errno(process)) {
+        .SUCCESS => {},
+        .PERM, .ACCES, .NOSYS => return .pidfd_open,
+        else => return error.ListenerProbe,
+    }
+    defer _ = linux.close(@intCast(process));
+    const listener = linux.syscall3(.pidfd_getfd, process, fd, 0);
+    switch (linux.errno(listener)) {
+        .SUCCESS => _ = linux.close(@intCast(listener)),
+        .PERM, .ACCES, .NOSYS => return .pidfd_getfd,
+        else => return error.ListenerProbe,
+    }
+    return null;
+}
+
 test "rust.host a confined process on Linux does what a script may and nothing else" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const t = std.testing;
@@ -681,6 +734,16 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         .forks = true,
         .start = undefined,
     };
+    if (try unavailable()) |why| {
+        const free = try attempt(a, &p, acts[0].do, null);
+        try t.expectEqual(worker.Status.done, free.status);
+        try t.expect(ok(free.result orelse return error.NoResult));
+        const bound = try attempt(a, &p, acts[0].do, job);
+        try t.expectEqual(why, bound.status);
+        debug.print("{s}\n", .{bound.status.reason() orelse return error.MissingDiagnostic});
+        try t.expectEqual(@as(?usize, null), bound.result);
+        return;
+    }
     var failures: usize = 0;
     for (acts) |act| {
         const free = try attempt(a, &p, act.do, null);

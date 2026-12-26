@@ -199,10 +199,15 @@ it says as an output for checking only: `Output.without` names the libraries, al
 
 ## What refuses it on Linux
 
-No namespaces: Ubuntu since 23.10 keeps them from a program without an AppArmor profile, so they
-would work in CI and fail on a person's machine. Landlock (version 3, Linux 6.2) and seccomp need no
-right. A system without Landlock 3 runs no script: `GapLandlock`, from the worker. `linux_acts.zig` tries each row for
-real, once free and once confined, and `zig build test` runs it on both Linux machines of CI.
+Ubuntu since 23.10 restricts namespaces for programs without an AppArmor profile, so the worker uses
+Landlock and seccomp. Without Landlock 3 (Linux 6.2) the worker reports `GapLandlock`. The kernel
+must also let the child create a seccomp notification listener and let the supervisor receive it
+through `pidfd_open` and `pidfd_getfd`. If any step fails, the worker names the failed call and
+exits with status 67 before the script starts.
+
+`linux_acts.zig` probes those calls with a one-instruction filter in a separate child. If the kernel
+refuses a call, the test checks that the worker stops at that call and the guest produces no result.
+Where the calls work, the test tries each row below once free and once confined.
 
 | rule | by |
 |---|---|

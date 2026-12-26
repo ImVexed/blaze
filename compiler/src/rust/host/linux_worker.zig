@@ -14,6 +14,7 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
+const debug = std.debug;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
 
@@ -36,6 +37,19 @@ pub const Status = enum(u8) {
     tool_killed = 77,
     processor = 78,
     file_size = 79,
+    // The supervisor reports these as confinement failures to the driver.
+    seccomp = 80,
+    pidfd_open = 81,
+    pidfd_getfd = 82,
+
+    pub fn reason(status: Status) ?S {
+        return switch (status) {
+            .seccomp => "Linux refused to create the seccomp notification listener (NEW_LISTENER)",
+            .pidfd_open => "Linux refused pidfd_open for the confined child",
+            .pidfd_getfd => "Linux refused pidfd_getfd to receive the seccomp notification listener",
+            else => null,
+        };
+    }
 };
 
 pub const Limits = struct { cpu: u64, file: u64, wall: u64, all: u64, memory: u64 };
@@ -75,7 +89,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const a = arena.allocator();
     const args = init.args.toSlice(a) catch return @backingInt(Status.preparation);
     const job = parse(a, args) catch |err| {
-        std.debug.print("{t}\n", .{err});
+        debug.print("{t}\n", .{err});
         return @backingInt(switch (err) {
             error.HostArguments => Status.arguments,
             error.HostVariable => .variable,
@@ -84,14 +98,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             error.OutOfMemory => .preparation,
         });
     };
-    return @backingInt(run(a, job) catch |err| {
-        std.debug.print("{t}\n", .{err});
+    const status = run(a, job) catch |err| {
+        debug.print("{t}\n", .{err});
         return @backingInt(@as(Status, switch (err) {
             error.HostConfinement, error.NoListener => .confinement,
             error.HostBusy => .busy,
             else => .supervisor,
         }));
-    });
+    };
+    if (status.reason()) |why| {
+        debug.print("Cannot isolate the script. {s}. The script did not start.\n", .{why});
+        return @backingInt(Status.confinement);
+    }
+    return @backingInt(status);
 }
 
 const loader = if (builtin.cpu.arch == .x86_64) "/lib64/ld-linux-x86-64.so.2" else "/lib/ld-linux-aarch64.so.1";
@@ -305,6 +324,10 @@ pub fn run(a: A, job: Job) !Status {
         return err;
     }) {
         .listener => |fd| fd,
+        .denied => |why| {
+            try tree.clear();
+            return if (why == .pidfd_open) .pidfd_open else .pidfd_getfd;
+        },
         .failed => |why| {
             try tree.clear();
             return @fromBackingInt(@as(u8, @intCast(why)));
@@ -399,7 +422,11 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
         fail(ends.tell, .preparation);
     }
     if (!ok(linux.chdir(job.cwd))) fail(ends.tell, .directory);
-    if (job.confined and answers.enter(job.grants, program, ends) != null) fail(ends.tell, .confinement);
+    if (job.confined) {
+        if (answers.enter(job.grants, program, ends)) |step| {
+            fail(ends.tell, if (step == .filter) .seccomp else .confinement);
+        }
+    }
     switch (job.start) {
         .program => |p| {
             _ = linux.execve(p.image, p.args.ptr, p.env.ptr);
@@ -476,7 +503,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
     if (job.tool) return .tool_killed;
     // The system does this when memory runs out.
     if (signal == .KILL) return .busy;
-    std.debug.print("\nended by signal {d}\n", .{word & 0x7f});
+    debug.print("\nended by signal {d}\n", .{word & 0x7f});
     return .failed;
 }
 
