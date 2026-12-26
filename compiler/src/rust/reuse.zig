@@ -93,24 +93,30 @@ const Graph = struct {
         return out;
     }
 
-    fn header(g: *const Graph, key: Key, team: Team) Head {
+    fn header(g: *const Graph, key: Key) Head {
         var head: Head = .{ .key = key, .counts = undefined };
         inline for (columns, &head.counts) |name, *n| n.* = @intCast(@field(g, name).len);
-        head.sum = g.sum(&head, team);
         return head;
     }
 
     /// Of all that follows the sum in a file.
-    fn sum(g: *const Graph, head: *const Head, team: Team) u64 {
+    fn checksum(head: *const Head, parts_: [columns.len]u64) u64 {
         var sums: [columns.len + 1]u64 = undefined;
         sums[0] = blocks.sum(.{}, mem.asBytes(head)[@offsetOf(Head, "key")..]);
-        for (g.parts(), sums[1..]) |part, *to| to.* = blocks.sum(team, part);
+        @memcpy(sums[1..], &parts_);
         return blocks.sum(.{}, mem.sliceAsBytes(&sums));
+    }
+
+    fn sum(g: *const Graph, head: *const Head, team: Team) u64 {
+        var sums: [columns.len]u64 = undefined;
+        for (g.parts(), &sums) |part, *to| to.* = blocks.sum(team, part);
+        return checksum(head, sums);
     }
 
     fn bytes(g: *const Graph, a: A, key: Key, team: Team) A.Error![]align(16) u8 {
         const all = g.parts();
-        const head = g.header(key, team);
+        var head = g.header(key);
+        head.sum = g.sum(&head, team);
         var size: usize = @sizeOf(Head);
         for (all) |part| size += part.len;
         const out = try a.alignedAlloc(u8, .@"16", size);
@@ -125,16 +131,21 @@ const Graph = struct {
 
     /// Writes the same at `first` of `to`.
     fn put(g: *const Graph, key: Key, team: Team, to: Sink, first: u64) Saved {
-        const head = g.header(key, team);
+        var head = g.header(key);
+        var sums: [columns.len]u64 = undefined;
+        var digests: [columns.len][32]u8 = undefined;
+        var at = first + @sizeOf(Head);
+        for (g.parts(), &sums, &digests) |part, *weak, *id| {
+            const hashes = blocks.write(team, part, to, at);
+            weak.* = hashes.sum;
+            id.* = hashes.digest;
+            at += part.len;
+        }
+        head.sum = checksum(&head, sums);
         to.write(first, mem.asBytes(&head));
         var strong = std.crypto.hash.sha2.Sha256.init(.{});
         strong.update(mem.asBytes(&head));
-        var at = first + @sizeOf(Head);
-        for (g.parts()) |part| {
-            to.spread(team, at, part);
-            strong.update(&blocks.digest(team, part));
-            at += part.len;
-        }
+        strong.update(mem.asBytes(&digests));
         return .{ .len = at - first, .id = strong.finalResult() };
     }
 
@@ -1694,4 +1705,39 @@ test "rust.reuse the graph of some threads leads to all that was read and to not
         try t.expect(again.nodes.items.len <= k.nodes.items.len and again.edges.items.len <= k.edges.items.len);
     }
     try t.expect(nodes > 300);
+}
+
+test "rust.reuse a graph writer finishes each block before it gives it to the sink" {
+    const t = std.testing;
+    const a = t.allocator;
+    const pool = try @import("../fast/work_pool.zig").WorkPool.init(a, t.io, 3);
+    defer pool.deinit();
+    const data = try a.alloc(u8, (2 << 20) + 5);
+    defer a.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 17);
+    const g: Graph = .{ .text = data };
+    const key: Key = @splat(9);
+    const expected = try g.bytes(a, key, .{});
+    defer a.free(expected);
+    var strong = std.crypto.hash.sha2.Sha256.init(.{});
+    strong.update(expected[0..@sizeOf(Head)]);
+    for (g.parts()) |part| strong.update(&blocks.digest(.{}, part));
+    const Output = struct {
+        bytes: []u8,
+        source: []u8,
+
+        fn write(ctx: *anyopaque, at: u64, bytes: S) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const offset: usize = @intCast(at - 7);
+            @memcpy(self.bytes[offset..][0..bytes.len], bytes);
+            // Reuse the memory as soon as the block has been written.
+            if (offset >= @sizeOf(Head)) @memset(self.source[offset - @sizeOf(Head) ..][0..bytes.len], 0);
+        }
+    };
+    var out: Output = .{ .bytes = try a.alloc(u8, expected.len), .source = data };
+    defer a.free(out.bytes);
+    const saved = g.put(key, .{ .pool = pool }, .{ .of = &out, .put = Output.write }, 7);
+    try t.expectEqual(expected.len, saved.len);
+    try t.expectEqualSlices(u8, expected, out.bytes);
+    try t.expectEqual(strong.finalResult(), saved.id);
 }
