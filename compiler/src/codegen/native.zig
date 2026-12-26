@@ -1094,3 +1094,43 @@ fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []co
     const image = try emit(a, target, &m, .build);
     try t.expectEqualSlices(u8, file, try image.link(a, entry.?, "start"));
 }
+
+test "rust.mono speed keeps only live columns of a borrowed body" {
+    const t = std.testing;
+    var input = heap.ArenaAllocator.init(t.allocator);
+    defer input.deinit();
+    const a = input.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "unused", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const n = 4096;
+    try b.ret(try b.constU64(42));
+    // The builder itself would drop these on finish.
+    var original = try b.finish();
+    const last = original.insts.len - 1;
+    const ret = original.insts.get(last);
+    try original.insts.resize(a, original.insts.len + n);
+    for (0..n) |x| original.insts.set(last + x, ssa.Inst.makeConst(.u64, x));
+    original.insts.set(last + n, ret);
+    original.blocks.items[0].inst_end += n;
+    _ = try m.addFunction(a, original);
+    try ssa.validateModule(a, &m);
+    var result = heap.ArenaAllocator.init(t.allocator);
+    defer result.deinit();
+    var view = m;
+    view.functions = .fromOwnedSlice(try result.allocator().dupe(ssa.Function, m.functions.items));
+    _ = try opt.optimizeModuleWithOptions(result.allocator(), &view, .{ .borrowed = true });
+    const f = &view.functions.items[0];
+    errdefer std.debug.print("retained {d} bytes, {d} -> {d} instructions\n", .{
+        result.queryCapacity(),
+        m.functions.items[0].insts.len,
+        f.insts.len,
+    });
+    try t.expectEqual(42, f.constValueAt(f.terminator(0).lhs));
+    try t.expect(f.insts.len < n);
+    try t.expect(m.functions.items[0].insts.len >= n);
+    // Retaining even the initial clone would take this many bytes.
+    try t.expect(result.queryCapacity() < n * @sizeOf(ssa.Inst));
+    try ssa.validateModule(a, &view);
+}

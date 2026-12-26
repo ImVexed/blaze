@@ -176,14 +176,63 @@ pub fn optimizeModuleWithOptions(allocator: Allocator, module: *Module, opts: Op
     });
 }
 
+/// The speed optimizer rewrites function bodies and adds constant tables.
+/// Keep those two parts in a temporary arena. Crossing a round boundary
+/// copies the live columns and discards the bodies that were replaced.
+/// Function names and machine code still belong to the input.
+const Bodies = struct {
+    arena: heap.ArenaAllocator = .init(heap.smp_allocator),
+
+    fn copy(a: Allocator, m: *const Module, comptime borrow: bool) !Module {
+        var out = m.*;
+        out.rodata = .fromOwnedSlice(try a.dupe(u8, m.rodata.items));
+        out.functions = .fromOwnedSlice(try a.dupe(Function, m.functions.items));
+        if (!borrow) {
+            for (out.functions.items) |*f| f.* = try f.clone(a);
+        }
+        return out;
+    }
+
+    fn compact(b: *Bodies, m: *Module) !void {
+        var next: heap.ArenaAllocator = .init(heap.smp_allocator);
+        errdefer next.deinit();
+        m.* = try copy(next.allocator(), m, false);
+        b.arena.deinit();
+        b.arena = next;
+    }
+};
+
 /// `pending` gets a mark for each function that still wants `finish`, and is the caller's to free.
 pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pending: ?*[]bool) !OptStats {
+    if (!opts.borrowed) return runRounds(allocator, module, opts, pending, null);
+    var bodies: Bodies = .{};
+    defer bodies.arena.deinit();
+    const a = bodies.arena.allocator();
+    var working = try Bodies.copy(a, module, true);
+    var changed: []bool = undefined;
+    const result = try runRounds(a, &working, opts, if (pending != null) &changed else null, &bodies);
+    defer if (pending != null) heap.smp_allocator.free(changed);
+    const out = try Bodies.copy(allocator, &working, false);
+    if (pending) |p| p.* = try allocator.dupe(bool, changed);
+    module.* = out;
+    return result;
+}
+
+fn runRounds(
+    allocator: Allocator,
+    module: *Module,
+    opts: OptimizeOptions,
+    pending: ?*[]bool,
+    bodies: ?*Bodies,
+) !OptStats {
     const lease = try ssa.jobs.lease(module.functions.items.len, opts.jobs);
     defer if (lease) |owned| owned.release();
     var total: OptStats = .{};
-    const changes = try allocator.alloc(bool, module.functions.items.len + max_clones);
-    errdefer if (pending != null) allocator.free(changes);
-    defer if (pending == null) allocator.free(changes);
+    // The call graph and change mask survive the temporary bodies.
+    const masks = if (bodies != null) heap.smp_allocator else allocator;
+    const changes = try masks.alloc(bool, module.functions.items.len + max_clones);
+    errdefer if (pending != null) masks.free(changes);
+    defer if (pending == null) masks.free(changes);
     if (pending) |p| p.* = changes;
     @memset(changes, true);
     var arena = heap.ArenaAllocator.init(heap.smp_allocator);
@@ -240,6 +289,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         // rewrites consume caller fuel, remove pads or resolve indirect edges.
         if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
+        if (bodies) |b| try b.compact(module);
     }
     if (runs(.tail_cycles)) try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
     try Trace.capture(module, "tail-cycle");
