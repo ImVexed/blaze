@@ -880,9 +880,28 @@ pub const Pool = struct {
         }
     }
 
-    /// The last program's template ends at `template_end`. Only zeroed thread-locals
-    /// without pointers can be added after it. Renumbering packs the live
-    /// ones again, without having to move any globals added in the meantime.
+    /// An initializer can read a changed type and still produce the same bytes.
+    /// Only borrow a retired slot with no relocations. Renumbering copies its
+    /// bytes into a separate live slot for each new number.
+    fn retiredOffset(pool: *const Pool, template_end: u32, it: *const Image) ?u32 {
+        const block = pool.module.threads;
+        for (pool.past.?.names.retired) |event| {
+            if (event.kind != .thread) continue;
+            const offset = block.offsets[event.at];
+            const shape = block.shapes[event.at];
+            if (shape.len != it.bytes.len or shape.alignment != it.alignment) continue;
+            const at = block.at + offset;
+            if (at + shape.len > template_end) continue;
+            if (!mem.eql(u8, it.bytes, pool.module.globals.items[at..][0..shape.len])) continue;
+            for (pool.module.data_pointers.items) |ptr| {
+                if (ptr.at >= at and ptr.at < at + shape.len) break;
+            } else return offset;
+        }
+        return null;
+    }
+
+    /// Only zeros can extend the template. Renumbering packs the live
+    /// thread-locals again without moving globals added in the meantime.
     pub fn extendThreads(pool: *Pool, template_end: u32) !void {
         const new = pool.thread_images.items;
         if (new.len == 0) return;
@@ -905,13 +924,17 @@ pub const Pool = struct {
         var size: u64 = block.size;
         for (new, offsets[n..][0..new.len], shapes[n..][0..new.len]) |id, *offset, *shape| {
             const it = &pool.images.items[@backingInt(id)];
-            std.debug.assert(it.pointers.len == 0 and mem.allEqual(u8, it.bytes, 0));
-            const at = mem.alignForward(u64, size, it.alignment);
-            size = at + it.bytes.len;
-            if (block.at + size > ssa.NONE - 8 or block.at + at < template_end) {
-                return past.refuse("a thread-local does not fit after the last template");
+            std.debug.assert(it.pointers.len == 0);
+            if (mem.allEqual(u8, it.bytes, 0)) {
+                const at = mem.alignForward(u64, size, it.alignment);
+                size = at + it.bytes.len;
+                if (block.at + size > ssa.NONE - 8 or block.at + at < template_end) {
+                    return past.refuse("a thread-local does not fit after the last template");
+                }
+                offset.* = @intCast(at);
+            } else {
+                offset.* = pool.retiredOffset(template_end, it) orelse return past.refuse("a thread-local is new");
             }
-            offset.* = @intCast(at);
             shape.* = .{ .len = @intCast(it.bytes.len), .alignment = it.alignment };
             block.alignment = @max(block.alignment, it.alignment);
             it.state = .{ .placed = .{ .global = true, .offset = block.at + offset.* } };

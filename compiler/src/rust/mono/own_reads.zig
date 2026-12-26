@@ -54,6 +54,11 @@ pub const OwnReads = struct {
         for (list) |piece| try own.add(data, .piece, piece, ref);
     }
 
+    /// A thread-local has a number in the template instead of a piece in the globals.
+    pub fn thread(own: *OwnReads, data: *Map(Event, reads.Ref), number: u32) A.Error!void {
+        try own.add(data, .thread, number, own.r.close());
+    }
+
     /// The program asks for a function address after it has placed the data that names it.
     pub fn wanted(own: *OwnReads, data: *Map(Event, reads.Ref), number: u32) A.Error!void {
         try own.add(data, .wanted, number, own.r.close());

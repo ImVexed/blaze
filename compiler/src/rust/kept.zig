@@ -445,7 +445,7 @@ pub const Kept = struct {
                 return;
             };
             const event: Event = @bitCast(number);
-            if (event.kind != .piece and event.kind != .wanted) {
+            if (event.kind != .piece and event.kind != .wanted and event.kind != .thread) {
                 k.parts_hold = false;
                 return;
             }

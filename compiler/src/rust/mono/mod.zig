@@ -1239,9 +1239,7 @@ pub const Queue = struct {
             const id = try self.initial(body, t, depth, mutable);
             if (self.past) |p| {
                 const image = self.pool.image(id);
-                if (image.pointers.len != 0 or !mem.allEqual(u8, image.bytes, 0)) {
-                    return p.refuse("a thread-local is new");
-                }
+                if (image.pointers.len != 0) return p.refuse("a thread-local is new");
             }
             try self.pool.threadLocal(d, t, id, writes);
             return log.close(mark, .thread, self.pool.threads.get(d).?.number);
@@ -2384,6 +2382,10 @@ pub const Queue = struct {
                 if (need == .table and number != null and added.len == 0) {
                     const piece = self.pool.pieces.get(.{ .offset = number.?.number, .global = 0 }).?;
                     try o.pieces(separate, &.{piece});
+                } else if (need == .static and number != null and need.static.form == .thread and
+                    added.len == 0 and log.on() and tables == self.dispatch.vtables.tables.count())
+                {
+                    try o.thread(separate, number.?.number);
                 } else if (need == .static and
                     number != null and
                     (need.static.form == .own or need.static.form == .global) and

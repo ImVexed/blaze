@@ -267,7 +267,12 @@ const Grown = struct {
         const l = g.l;
         // An unchanged function or another part can still reach data by its old number.
         for (g.past.names.retired) |event| {
-            const numbers = if (event.kind == .wanted) map.wanted else map.pieces;
+            const numbers = switch (event.kind) {
+                .wanted => map.wanted,
+                .thread => map.numbers.threads,
+                .piece => map.pieces,
+                else => unreachable, // Only these three kinds have separate reads.
+            };
             if (numbers[event.at] != gone) return g.refuse("the program still needs changed data");
         }
         const module = &g.q.out.module;

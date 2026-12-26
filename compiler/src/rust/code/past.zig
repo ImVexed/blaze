@@ -229,6 +229,14 @@ pub const Names = struct {
             try retired.append(a, key);
         }
         out.statics = statics;
+        const threads = try a.dupe(u128, x.threads);
+        for (threads, 0..) |*name, i| {
+            const key: requests.Event = .{ .kind = .thread, .at = math.cast(u29, i) orelse continue };
+            if (!stale.contains(key)) continue;
+            name.* = 0;
+            try retired.append(a, key);
+        }
+        out.threads = threads;
         const wanted = try a.dupe(Wanted, x.wanted);
         for (wanted, 0..) |*item, i| {
             const key: requests.Event = .{ .kind = .wanted, .at = math.cast(u29, i) orelse continue };

@@ -668,7 +668,7 @@ pub const Follow = struct {
         const range = notes.bodies[i];
         for (notes.events[range.start..][0..range.len]) |e| {
             const key: @TypeOf(e) = switch (e.kind) {
-                .piece, .wanted => e,
+                .piece, .wanted, .thread => e,
                 .static => .{ .kind = .piece, .at = math.cast(u29, notes.homes[e.at]) orelse continue },
                 else => continue,
             };

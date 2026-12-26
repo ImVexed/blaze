@@ -3497,3 +3497,35 @@ test "rust.reuse adjacent inactive declarations in a module file keep the crate"
         },
     });
 }
+
+test "rust.reuse a thread local whose initializer still gives the same bytes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = try .init(a, tmp.dir, 2);
+    rig.test_child = true;
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 {app::run(x)}",
+    });
+    const prefix = "#![feature(thread_local)] #[thread_local] static mut VALUE:i32=";
+    const tail = "; pub fn run(x:i32)->i32 { unsafe { x ^ VALUE } }";
+    for ([_]S{ "7", "6+1", "8", "0", "0+0", "7" }, 0..) |init, i| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try std.mem.concat(a, u8, &.{ prefix, init, tail }),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("step {d} {s}\n{s}{s}", .{ i, again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        if (i == 1 or i == 3 or i == 4) try t.expectEqual(null, again.walked);
+    }
+}
