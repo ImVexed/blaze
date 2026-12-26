@@ -1236,8 +1236,14 @@ pub const Queue = struct {
         const t = try self.represent(body.head.locals[0].ty, T.no_args);
         const writes: code.constants.Image.Writes = if (mutable) .all else if (try self.frozen(t)) .none else .own;
         if (thread) {
-            if (self.past) |p| return p.refuse("a thread-local is new");
-            try self.pool.threadLocal(d, t, try self.initial(body, t, depth, mutable), writes);
+            const id = try self.initial(body, t, depth, mutable);
+            if (self.past) |p| {
+                const image = self.pool.image(id);
+                if (image.pointers.len != 0 or !mem.allEqual(u8, image.bytes, 0)) {
+                    return p.refuse("a thread-local is new");
+                }
+            }
+            try self.pool.threadLocal(d, t, id, writes);
             return log.close(mark, .thread, self.pool.threads.get(d).?.number);
         }
         const shape = try self.layout.get(t);

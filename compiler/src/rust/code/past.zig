@@ -79,13 +79,11 @@ pub const Parts = struct {
                 }
             }
         }
-        // One that is new is refused.
+        const prior_threads = already[@backingInt(Kind.thread)];
         const threads = try a.alloc(Def, pool.thread_images.items.len);
         var locals = pool.threads.iterator();
         while (locals.next()) |e| {
-            if (e.value_ptr.number < threads.len) {
-                threads[e.value_ptr.number] = e.key_ptr.*;
-            }
+            if (e.value_ptr.number >= prior_threads) threads[e.value_ptr.number - prior_threads] = e.key_ptr.*;
         }
         const first = already[@backingInt(Kind.wanted)];
         const wanted = try a.alloc(Wanted, pool.log.wanted - first);

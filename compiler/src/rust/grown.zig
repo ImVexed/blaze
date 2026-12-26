@@ -124,6 +124,7 @@ const Grown = struct {
         try g.bring();
         const notes, const map = try g.walk(ahead);
         try g.check(&map);
+        try g.q.pool.extendThreads(l.threads_end);
         try g.q.pool.link(&g.q.ids);
         return g.program(notes, map);
     }
@@ -490,9 +491,12 @@ const Grown = struct {
         p.sites = sites.items;
         p.files_of_sites = out;
         if (g.q.locations.offsets) |o| p.at = o[1..3].*;
-        if (g.l.spans.len != 0) {
-            const spans, _ = try g.q.pool.spans(a, &g.q.dispatch.vtables, false);
+        if (g.l.spans.len != 0 or g.l.threads.len != 0 or g.q.out.test_child or
+            (g.q.root != null and g.q.root.?.harness != Def.none))
+        {
+            const spans, const threads = try g.q.pool.spans(a, &g.q.dispatch.vtables, false);
             p.spans = try mem.concat(a, @TypeOf(spans[0]), &.{ g.l.spans, spans });
+            p.threads = try mem.concat(a, @TypeOf(threads[0]), &.{ g.l.threads, threads });
         }
         try g.closures(p);
     }

@@ -880,11 +880,47 @@ pub const Pool = struct {
         }
     }
 
+    /// The last program's template ends at `template_end`. Only zeroed thread-locals
+    /// without pointers can be added after it. Renumbering packs the live
+    /// ones again, without having to move any globals added in the meantime.
+    pub fn extendThreads(pool: *Pool, template_end: u32) !void {
+        const new = pool.thread_images.items;
+        if (new.len == 0) return;
+        const block = &pool.module.threads;
+        const n = block.offsets.len;
+        const past = pool.past.?;
+        if (n != past.names.threads.len or n + new.len != pool.log.threads) {
+            return past.refuse("the archive has thread-locals");
+        }
+        const offsets = try pool.allocator.alloc(u32, n + new.len);
+        const shapes = try pool.allocator.alloc(ssa.Threads.Shape, offsets.len);
+        @memcpy(offsets[0..n], block.offsets);
+        @memcpy(shapes[0..n], block.shapes);
+        if (n == 0) block.at = template_end;
+        var size: u64 = block.size;
+        for (new, offsets[n..], shapes[n..]) |id, *offset, *shape| {
+            const it = &pool.images.items[@backingInt(id)];
+            std.debug.assert(it.pointers.len == 0 and mem.allEqual(u8, it.bytes, 0));
+            const at = mem.alignForward(u64, size, it.alignment);
+            size = at + it.bytes.len;
+            if (block.at + size > ssa.NONE - 8 or block.at + at < template_end) {
+                return past.refuse("a thread-local does not fit after the last template");
+            }
+            offset.* = @intCast(at);
+            shape.* = .{ .len = @intCast(it.bytes.len), .alignment = it.alignment };
+            block.alignment = @max(block.alignment, it.alignment);
+            it.state = .{ .placed = .{ .global = true, .offset = block.at + offset.* } };
+        }
+        block.size = @intCast(mem.alignForward(u64, size, 8));
+        block.offsets = offsets;
+        block.shapes = shapes;
+    }
+
     pub fn threadLocal(pool: *Pool, def: ids.Def, t: ty.Ty, id: ImageId, writes: Image.Writes) !void {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
         if (!ssa.Module.validGlobalAlignment(pool.image(id).alignment)) return error.GapStaticAlignment;
-        const number = math.cast(u32, pool.thread_images.items.len) orelse return error.TooManyConstantImages;
-        pool.log.threads = number + 1;
+        const number = pool.log.threads;
+        pool.log.threads = math.add(u32, number, 1) catch return error.TooManyConstantImages;
         try pool.thread_images.append(pool.allocator, id);
         try pool.threads.put(pool.allocator, def, .{ .t = t, .initial = id, .number = number });
         pool.images.items[@backingInt(id)].writable = writes != .none;

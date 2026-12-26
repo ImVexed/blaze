@@ -580,6 +580,7 @@ const Rig = struct {
     /// Links what the root exports, and not `start`.
     library: bool = false,
     watch: bool = false,
+    test_child: bool = false,
     /// By file and row, the body that `mono.Product.standing` said to be there, in lasting numbers.
     stood: *std.AutoHashMapUnmanaged(struct { [32]u8, u32 }, u64),
 
@@ -777,6 +778,7 @@ const Rig = struct {
         var product: mono.Product = .{
             .archives = rig.archives,
             .library = rig.library,
+            .test_child = rig.test_child,
             .roots = if (rig.library)
                 &.{}
             else
@@ -3331,6 +3333,55 @@ test "rust.reuse imports outside an archive can trade places" {
         try t.expectEqualStrings(switch (i) {
             0 => "nobody kept the last program",
             4, 5 => "the archives are asked for other imports",
+            else => "followed",
+        }, again.walked orelse "followed");
+    }
+}
+
+test "rust.reuse new zeroed thread locals follow the old block" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = try .init(a, tmp.dir, 2);
+    rig.test_child = true;
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 {app::run(x)}",
+    });
+    const items =
+        \\#![feature(thread_local)]
+        \\#[thread_local] pub static ONE:i32=7;
+        \\#[thread_local] pub static mut TWO:i32=0;
+        \\#[thread_local] pub static THREE:(u64,u64,u64)=(0,0,0);
+        \\pub fn run(x:i32)->i32 {
+    ;
+    for ([_]S{
+        "x",
+        "unsafe {x ^ TWO}",
+        "unsafe {x ^ TWO ^ ONE}",
+        "ONE ^ x ^ THREE.1 as i32",
+        "unsafe {TWO ^ ONE ^ x ^ THREE.1 as i32}",
+        "x",
+        "unsafe {THREE.0 as i32 ^ TWO ^ ONE}",
+    }, 0..) |body, i| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "{s}{s}}}", .{ items, body }),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("step {d} {s}\n{s}{s}", .{ i, again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqualStrings(switch (i) {
+            0 => "nobody kept the last program",
+            2 => "a thread-local is new",
             else => "followed",
         }, again.walked orelse "followed");
     }
