@@ -3245,6 +3245,8 @@ test "rust.reuse test executable positions come from files with caller locations
         .{ .lib = lib ++ hidden, .part = "\n" ++ part, .stands = false },
         .{ .lib = lib, .part = "\n" ++ part, .stands = true },
         .{ .lib = lib, .part = part, .stands = false },
+        .{ .lib = lib, .part = part ++ hidden, .stands = true },
+        .{ .lib = lib, .part = "\n" ++ part ++ hidden, .stands = false },
     }, 0..) |row, i| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = row.lib });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/part.rs", .data = row.part });

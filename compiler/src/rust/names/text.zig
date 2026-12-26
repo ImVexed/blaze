@@ -6,7 +6,7 @@ const Str = []const u8;
 const mem = std.mem;
 
 pub const Text = struct {
-    pub const unsaved = .{ "bytes", "placed" };
+    pub const unsaved = .{ "bytes", "placed", "caller_prefix" };
 
     file: Str,
     len: u32,
@@ -26,6 +26,9 @@ pub const Text = struct {
     /// A refreshed image can keep a buffer with tokens appended out of order.
     /// The next edit of this buffer must read the crate again.
     spliced: bool = false,
+    /// Layout before appending inactive items after the last possible call.
+    /// Only used to compare caller positions with the previous executable.
+    caller_prefix: ?u128 = null,
     docs: u64 = 0,
     /// `tokensOf`, once the crate comes out of an image. Null for a file that an edit gave another text.
     tokens: ?u128 = null,

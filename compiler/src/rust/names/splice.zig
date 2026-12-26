@@ -439,6 +439,8 @@ pub fn look(
             }
         }
         w.* = .{ .new = new, .edits = edits, .text = now_text };
+        if (text.tokens != null and inactiveSuffix(old, new, text, &now_text, edits))
+            w.text.caller_prefix = text.tokens;
     }
     return .{ .all = works, .names = names };
 }
@@ -894,6 +896,24 @@ fn same(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
     const starts = .{ old.tokens.starts.?, new.tokens.starts.? };
     return starts[0].at(i + 1) - starts[0].at(i) == starts[1].at(j + 1) - starts[1].at(j) or
         old.adjacent(i) == new.adjacent(j);
+}
+
+/// An insertion before the end marker cannot move a call if every preceding
+/// token still has the same byte offset, line and column.
+fn inactiveSuffix(old: tt.View, new: tt.View, before: *const Text, after: *const Text, edits: []const Edit) bool {
+    if (edits.len == 0 or before.part or after.len < before.len) return false;
+    const end = old.tokens.tags.len - 1;
+    for (edits) |x| {
+        if (!x.inserted() or x.new != null or x.of.open != end) return false;
+    }
+    for (0..end) |i| {
+        if (old.tokens.starts.?.at(@intCast(i)) != new.tokens.starts.?.at(@intCast(i))) return false;
+    }
+    inline for (.{ .{ before.lines, after.lines }, .{ before.rest, after.rest } }) |pair| {
+        if (!mem.startsWith(u32, pair[1], pair[0])) return false;
+        if (pair[1].len > pair[0].len and pair[1][pair[0].len] < before.len) return false;
+    }
+    return true;
 }
 
 /// Puts the new tokens behind the file's, and says where each old one now stands. Gives the first new one.

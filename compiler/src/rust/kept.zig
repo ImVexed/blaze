@@ -932,7 +932,8 @@ pub const Kept = struct {
                 }
                 add(&h, src.tokens.starts != null);
                 if (src.tokens.starts) |starts| {
-                    add(&h, text.tokens orelse text.tokensOf(starts));
+                    const prefix = if (scoped) text.caller_prefix else null;
+                    add(&h, prefix orelse text.tokens orelse text.tokensOf(starts));
                 } else add(&h, .{ text.lines, text.rest, text.len });
             }
         }
