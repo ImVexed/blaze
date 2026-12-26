@@ -715,11 +715,13 @@ pub const Plan = struct {
         s.crates.items.len += total;
         errdefer s.crates.items.len = base;
         pool.parallelFor(pool.threadCount(), &x, Shared.work);
-        for (x.errors) |e| if (e) |failure| {
-            if (!editing) return failure;
-            if (failure.err == error.NotSpliced) return splice.no(failure.reason);
-            return failure.err;
-        };
+        for (x.errors) |e| {
+            if (e) |failure| {
+                if (!editing) return failure;
+                if (failure.err == error.NotSpliced) return splice.no(failure.reason);
+                return failure.err;
+            }
+        }
     }
 
     /// Gives `u`, which is unit `index`, what its build script left.
