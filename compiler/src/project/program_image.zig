@@ -1269,6 +1269,9 @@ test "rust.reuse a build follows the last program" {
         "mine\"] #[used] pub static M:i32=3; extern \"C\" { #[link_name=\"" ++
         (if (mac) "\\x01section$start$__DATA$" else "__start_") ++
         "mine\"] static START:i32; }";
+    const default = "trait Extra { fn value(&self)->i32 {1} } fn read(x:&dyn Extra)->i32 {x.value()} ";
+    const by_trait = default ++ "impl Extra for One {}";
+    const by_type = default ++ "impl Extra for One { fn value(&self)->i32 {2} }";
     const made_for = "what the program made for itself can be another one now";
     const older = "the instances are of another program";
     const closed = "the program has a table or a shim of a closure that is another one now";
@@ -1306,6 +1309,11 @@ test "rust.reuse a build follows the last program" {
         .{ .lib = .{ .a = "both(1, spare(x))" } },
         .{ .lib = .{ .a = "both(1, spare(x))", .b = "both(2, here())" } },
         .{ .lib = .{ .a = "both(2, spare(x))", .b = "both(0, here())" } },
+        // The new table asks for the override. Only the old table needed the default method.
+        .{ .lib = .{ .a = "read(&One(x))", .rest = by_trait }, .grown = true },
+        .{ .lib = .{ .a = "read(&One(x))", .rest = by_type }, .grown = true },
+        .{ .lib = .{ .a = "read(&One(x))", .rest = by_trait }, .grown = true },
+        .{ .grown = true },
         // A static in a body, and the other static that its initializer asks for.
         .{ .lib = .{ .a = "static DATA:i32=3; static SITE:&i32=&DATA; both(x, *SITE)" }, .grown = true },
         .{ .lib = .{ .a = "static DATA:i32=7; static SITE:&i32=&DATA; both(x, *SITE)" }, .grown = true },
@@ -1771,6 +1779,10 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
             .{
                 .items = "pub struct S(pub u8, pub i32); impl Of for S { fn of(&self)->i32 {self.1} }",
                 .asks = "dynamic(&S(1, x))",
+            },
+            .{
+                .items = "pub struct S(pub i32); impl Of for S { fn of(&self)->i32 {self.0} fn twice(&self)->i32 {4} }",
+                .asks = "dynamic(&S(x))",
             },
             .{
                 .items = "struct Extra(i32); impl Of for Extra { fn of(&self)->i32 {self.0} }",

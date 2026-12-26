@@ -561,7 +561,7 @@ pub const Follow = struct {
         made: ?record.Ahead.Made = null,
         key: T = undefined,
         numbers: []const u32 = &.{},
-        /// It is of something that is gone, so nobody can ask for it.
+        /// It cannot be made from the old record. The replay must prove that nobody asks for it.
         lost: bool = false,
     };
     pub const Patch = struct { offset: u32, line: u32, column: u32 };
@@ -745,8 +745,15 @@ pub const Follow = struct {
                 continue;
             }
             const made = x.made.?;
-            const now = asked.items[next].asks orelse return .{ .refused = "nobody can keep an edited function" };
+            const ask = asked.items[next];
             next += 1;
+            const now = ask.asks orelse {
+                // A changed table can drop a method whose old instantiation no longer makes sense.
+                // As for a missing key, Grown.back refuses the program if the function is still reachable.
+                x.lost = true;
+                same = false;
+                continue;
+            };
             same = same and mem.eql(u8, &now, &x.asks);
             if (!same) continue;
             // It can name now what it only mentioned.
