@@ -323,9 +323,17 @@ test "store gc: a recent update keeps the base of its program" {
     // A build touched only the update. Its base is the largest file in the store.
     const before = try dir.statFile(io, "01-since", .{});
     const used = @max(before.mtime.nanoseconds, before.ctime.nanoseconds) + std.time.ns_per_s;
-    try dir.setTimestamps(io, "01-since", .{ .access_timestamp = .{ .new = .{ .nanoseconds = used } } });
-    const after = try dir.statFile(io, "01-since", .{});
-    try t.expect(after.atime.?.toSeconds() > @max(after.mtime.toSeconds(), after.ctime.toSeconds()));
+    const touch: Io.Timestamp = .{ .nanoseconds = used };
+    if (before.atime != null) {
+        try dir.setTimestamps(io, "01-since", .{ .access_timestamp = .{ .new = touch } });
+        const after = try dir.statFile(io, "01-since", .{});
+        try t.expect(after.atime.?.toSeconds() > @max(after.mtime.toSeconds(), after.ctime.toSeconds()));
+    } else {
+        // Without access times the collector can observe only a write.
+        try dir.setTimestamps(io, "01-since", .{ .modify_timestamp = .{ .new = touch } });
+        const after = try dir.statFile(io, "01-since", .{});
+        try t.expect(after.mtime.toSeconds() > @max(before.mtime.toSeconds(), after.ctime.toSeconds()));
+    }
     const cfg: gc.Config = .{ .max_bytes = 20 * unit, .reserve_free = 0, .min_age_secs = 0 };
     const preview = try gc.run(a, io, root, cfg, .dry_run);
     const sweep = try gc.run(a, io, root, cfg, .live);
