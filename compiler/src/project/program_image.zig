@@ -3568,6 +3568,16 @@ test "rust.reuse only the crate that read a changed source searches its buffers"
 }
 
 test "rust.reuse a crate read alongside a body edit stays read on the next landing" {
+    try mixedEdits("fn main() {} fn start(x:i32)->i32 {app::f() | x}", 1);
+}
+
+test "rust.reuse an inactive insertion does not repeat a different crate's type edits" {
+    try mixedEdits(mixed_main ++ "\n#[cfg(any())] mod absent;\n", 0);
+}
+
+const mixed_main = "fn main() {} fn start(x:i32)->i32 {app::f() ^ x}";
+
+fn mixedEdits(edit: S, changed: usize) !void {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -3579,8 +3589,7 @@ test "rust.reuse a crate read alongside a body edit stays read on the next landi
     defer rig.pool.deinit();
     const lib = "mod part; pub fn f()->i32 {part::n()}";
     const new = "pub struct Wrap(pub i32); mod part; pub fn f()->i32 {Wrap(part::n()).0}";
-    const first = "fn main() {} fn start(x:i32)->i32 {app::f() ^ x}";
-    const edit = "fn main() {} fn start(x:i32)->i32 {app::f() | x}";
+    const first = mixed_main;
     const Row = struct { lib: S, main: S, n: u8 };
     for ([_]Row{
         .{ .lib = lib, .main = first, .n = 1 },
@@ -3604,7 +3613,7 @@ test "rust.reuse a crate read alongside a body edit stays read on the next landi
         try t.expectEqualSlices(u8, whole.code, kept_.code);
         try t.expectEqualStrings(whole.data, kept_.data);
         if (i == 1 or i == 2) {
-            try t.expectEqual(@as(?usize, 1), kept_.edited);
+            try t.expectEqual(@as(?usize, if (i == 1) changed else 1), kept_.edited);
             try t.expectEqual(@as(usize, if (i == 1) 1 else 0), kept_.again);
         }
     }
