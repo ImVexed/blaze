@@ -1201,7 +1201,12 @@ test "rust.reuse an image stays when a build finds out more about the library, a
     for ([_]Row{
         .{ .lib = "pub fn f(x:i32)->i32 {x}", .edited = null, .grew = true },
         // Nobody read the names of the dependency before.
-        .{ .lib = "pub fn f(x:i32)->i32 {let one_more=dep::one(); one_more}", .edited = null, .grew = true },
+        .{
+            .lib = "pub fn f(x:i32)->i32 {let one_more=dep::one(); one_more}",
+            .edited = null,
+            .whole = "an edited body names a crate that nothing named before",
+            .grew = true,
+        },
         // The next image has all names of this program, also those that this one does not.
         .{ .lib = "pub fn f(x:i32)->i32 {let another=dep::two(); another}", .edited = 1, .grew = true },
         .{ .lib = "pub fn f(x:i32)->i32 {let the_last=x; the_last}", .edited = 1, .grew = false },

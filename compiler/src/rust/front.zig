@@ -4,6 +4,7 @@ const std = @import("std");
 const dense = @import("../store/dense.zig");
 const names = @import("names/crate.zig");
 const files = @import("names/files.zig");
+const splice = @import("names/splice.zig");
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const now = @import("../accel/platform.zig").now;
 const cfg = @import("names/cfg.zig");
@@ -616,6 +617,9 @@ pub const Plan = struct {
         const a = s.a;
         const base = s.crates.items.len;
         const n = p.units.len;
+        // The refusal belongs to the worker that tried the edit. Return it with that unit's error.
+        const editing = @TypeOf(last) != void;
+        const Failure = if (editing) struct { err: anyerror, reason: Str } else anyerror;
         const Shared = struct {
             plan: *Plan,
             session: @TypeOf(s),
@@ -629,7 +633,7 @@ pub const Plan = struct {
             waits: []std.atomic.Value(u32),
             /// By unit: the units that depend on it.
             users: []ArrayList(u32),
-            errors: []?anyerror,
+            errors: []?Failure,
 
             fn work(x: *@This(), _: usize, _: *@import("../fast/work_pool.zig").WorkerCtx) void {
                 defer x.source.leave();
@@ -641,7 +645,7 @@ pub const Plan = struct {
                         f.run(&lane.scratch);
                     },
                     .crate => |unit| x.build(unit, &lane) catch |err| {
-                        x.errors[unit] = err;
+                        x.errors[unit] = if (editing) .{ .err = err, .reason = splice.refusal } else err;
                         x.queue.finish(null) catch unreachable;
                     },
                 };
@@ -651,16 +655,15 @@ pub const Plan = struct {
                 const start = now();
                 const id = x.base + x.rank[unit];
                 x.source.enter(unit);
-                const again = @TypeOf(last) != void;
-                const c = (if (again) try x.last.stays(x.plan, unit, &lane.scratch) else null) orelse made: {
+                const c = (if (editing) try x.last.stays(x.plan, unit, &lane.scratch) else null) orelse made: {
                     var o = try x.plan.options(x.session, unit, id, x.read);
                     o.lane = lane;
                     o.queue = &x.queue;
                     o.unit = unit;
-                    if (again) o.like = x.last.like(unit);
+                    if (editing) o.like = x.last.like(unit);
                     const c = try x.session.a.create(Crate);
                     c.* = try checked(x.session.a, o, x.plan.units[unit].triple);
-                    break :made if (again) try x.last.put(unit, c) else c;
+                    break :made if (editing) try x.last.put(unit, c) else c;
                 };
                 x.plan.built[unit] = c;
                 x.plan.ns[unit] = now() - start;
@@ -685,7 +688,7 @@ pub const Plan = struct {
             .rank = try a.alloc(usize, n),
             .waits = try a.alloc(std.atomic.Value(u32), n),
             .users = try a.alloc(ArrayList(u32), n),
-            .errors = try a.alloc(?anyerror, n),
+            .errors = try a.alloc(?Failure, n),
         };
         @memset(x.errors, null);
         @memset(x.users, .empty);
@@ -712,7 +715,11 @@ pub const Plan = struct {
         s.crates.items.len += total;
         errdefer s.crates.items.len = base;
         pool.parallelFor(pool.threadCount(), &x, Shared.work);
-        for (x.errors) |e| if (e) |err| return err;
+        for (x.errors) |e| if (e) |failure| {
+            if (!editing) return failure;
+            if (failure.err == error.NotSpliced) return splice.no(failure.reason);
+            return failure.err;
+        };
     }
 
     /// Gives `u`, which is unit `index`, what its build script left.
