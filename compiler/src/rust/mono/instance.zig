@@ -356,7 +356,7 @@ fn value(queue: *Queue, generic: *const Stored, k: *const cfg.Constant, args: T,
             std.debug.assert(key.args == args);
             try queue.promote(generic, key, depth);
         } else try queue.evaluate(key),
-        .static => |d| try queue.bind(d, depth),
+        .static => |d| try staticAddress(queue, d, depth),
         .bytes => |lit| try queue.hold(lit),
         // Whoever wrote the name of the instance has the memory of a constant in it.
         .term => |term| if (queue.asks != null and
@@ -368,6 +368,25 @@ fn value(queue: *Queue, generic: *const Stored, k: *const cfg.Constant, args: T,
         .zero_sized, .assembly => {},
     }
     return names(queue, k, depth);
+}
+
+/// Runtime code asks for the address alone. Keep the declaration and initializer of the static it names.
+/// The program binds it again, including any other statics its initializer points at. A constant evaluator
+/// can read their contents, so it keeps all of those reads.
+fn staticAddress(queue: *Queue, d: @import("../ids.zig").Def, depth: u32) !void {
+    const r = queue.q.reads orelse return queue.bind(d, depth);
+    if (queue.asks == null or queue.program != null) return queue.bind(d, depth);
+    r.open();
+    queue.bind(d, depth) catch |err| {
+        r.touch(r.close());
+        return err;
+    };
+    const read = r.close();
+    const found = queue.pool.standing(d) orelse return r.touch(read);
+    if (found != .own or found.own != .placed or !found.own.placed.global) return r.touch(read);
+    if (queue.q.node(d).item_static.value == .none) return r.touch(read);
+    queue.q.read(d, .shell);
+    queue.q.read(d, .body);
 }
 
 /// Demands the function that a constant is, and what code needs to name it.

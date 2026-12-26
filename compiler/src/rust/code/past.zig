@@ -201,20 +201,34 @@ pub const Names = struct {
     threads: []const u128,
     wanted: []const Wanted,
     tables: []const Table,
+    /// No old reference to one of these pieces may survive.
+    retired: []const u32 = &.{},
 
     pub const Function = struct { name: u128, number: u32 };
     pub const Wanted = struct { name: u128, to: Target };
-    pub const Table = struct { name: u128, piece: u32, retired: bool = false };
+    pub const Table = struct { name: u128, piece: u32 };
 
-    /// A new request must build a new table. Old references still name the previous piece.
-    pub fn retire(x: *const Names, a: A, stale: *const Map(u32, void)) A.Error!Names {
+    /// Keep the old numbers for the replay, but give new requests new places.
+    pub fn retire(x: *const Names, a: A, stale: *const Map(u32, void), homes: []const u32) A.Error!Names {
         if (stale.count() == 0) return x.*;
         var out = x.*;
+        var retired: std.ArrayList(u32) = .empty;
+        try retired.appendSlice(a, x.retired);
         const tables = try a.dupe(Table, x.tables);
         for (tables) |*t| {
-            if (stale.contains(t.piece)) t.* = .{ .name = 0, .piece = t.piece, .retired = true };
+            if (!stale.contains(t.piece)) continue;
+            t.name = 0;
+            try retired.append(a, t.piece);
         }
         out.tables = tables;
+        const statics = try a.dupe(u128, x.statics);
+        for (statics, homes) |*name, piece| {
+            if (!stale.contains(piece)) continue;
+            name.* = 0;
+            try retired.append(a, piece);
+        }
+        out.statics = statics;
+        out.retired = retired.items;
         return out;
     }
 

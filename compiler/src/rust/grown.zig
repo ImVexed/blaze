@@ -98,7 +98,7 @@ const Grown = struct {
             mem.writeInt(u32, out.module.globals.items[x.offset + l.at[1] ..][0..4], x.column, .little);
         }
         g.notes.pieces = try g.withoutStale(&out.module);
-        const available = try l.parts.retire(g.a, &f.k.stale_tables);
+        const available = try l.parts.retire(g.a, &f.k.stale_pieces, g.notes.homes);
         g.past = .{
             .a = g.scratch,
             .namer = last.namer(f.k),
@@ -265,8 +265,8 @@ const Grown = struct {
     fn check(g: *Grown, map: *const Map) !void {
         const l = g.l;
         // An unchanged function or another part can still reach a table by its old number.
-        for (g.past.names.tables) |t| {
-            if (t.retired and map.pieces[t.piece] != gone) return g.refuse("the program still needs a changed table");
+        for (g.past.names.retired) |piece| {
+            if (map.pieces[piece] != gone) return g.refuse("the program still needs changed data");
         }
         const module = &g.q.out.module;
         const old = l.module.extern_syms.items.len;
@@ -332,7 +332,11 @@ const Grown = struct {
         try g.functions(p, n);
         try g.places(p);
         p.positions = l.positions or q.locations.own.items.len != 0;
+        // Finding which name owns an address looks at each static again. Its binding already recorded that read.
+        const reads = q.own.?.r;
+        reads.open();
         var beside: past.Parts = try .beside(q, l.notes.notes.counts);
+        reads.drop();
         beside.functions = try g.named(p);
         const names: past.Names = try .of(a, g.past.namer, &beside);
         p.parts = try g.past.names.with(a, &names);

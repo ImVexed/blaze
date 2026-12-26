@@ -88,7 +88,8 @@ pub const Need = union(enum) {
     site: Place,
 
     pub const Callee = struct { key: T, signature: ty.FnShape, location: bool };
-    pub const Form = union(enum) { own, thread, external, function: T };
+    /// A global address has a different instruction from a pointer into read-only data.
+    pub const Form = union(enum) { own, global, thread, external, function: T };
 };
 
 /// The memory of a constant.
@@ -304,8 +305,8 @@ pub const Keeper = struct {
     main: *Reads,
     /// What the parts read that the program made for itself, if it made any.
     parts: *?Ref,
-    /// Reads for each table requested by an instance, by the number of its data piece.
-    tables: *IdMap(u32, Ref),
+    /// Reads for each table or static requested by an instance, by the number of its data piece.
+    piece_reads: *IdMap(u32, Ref),
     /// One that holds. Threads ask at once.
     take: *const fn (*anyopaque, lane: usize, key: T) A.Error!?Found,
     /// The thread makes `key`, in the open frame.
@@ -910,7 +911,7 @@ const Writer = struct {
                 return;
             },
             .external => .external,
-            .own => .own,
+            .own => |state| if (state == .placed and state.placed.global) .global else .own,
             .function => |key| form: {
                 try w.function(key);
                 try w.address(key);

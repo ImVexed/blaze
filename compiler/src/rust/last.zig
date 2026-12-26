@@ -575,6 +575,8 @@ pub const Follow = struct {
     fn run(f: *Follow) !?S {
         var timer = @import("../accel/platform.zig").Timer.start();
         if (!f.starts()) return "the program starts with another function";
+        // The first file can still have the reads of a piece that the second file dropped.
+        for (f.l.parts.retired) |piece| _ = f.k.stale_pieces.remove(piece);
         if (try f.choose()) |why| return why;
         timer.lap("last choose");
         if (try f.remember()) |why| return why;
@@ -584,10 +586,7 @@ pub const Follow = struct {
         if (others == .refused) return others.refused;
         timer.lap("last remake");
         // A declaration can limit what a function does, and only a function that is made again is asked for that.
-        const changed_table = f.k.stale_tables.count() != 0 and for (f.l.parts.tables) |t| {
-            if (!t.retired and f.k.stale_tables.contains(t.piece)) break true;
-        } else false;
-        if (others == .same and !f.declared and !changed_table and try f.locate(true) == null) {
+        if (others == .same and !f.declared and f.k.stale_pieces.count() == 0 and try f.locate(true) == null) {
             timer.lap("last locate");
             for (f.others.items) |*x| try f.link(x);
             const why = try f.finish(f.l) orelse {
@@ -639,6 +638,23 @@ pub const Follow = struct {
         } else false;
     }
 
+    /// The instructions still hold, but they must ask for the new addresses when linked.
+    fn needsData(f: *const Follow, i: usize) bool {
+        const stale = &f.k.stale_pieces;
+        if (stale.count() == 0 or f.l.notes == .none) return false;
+        const notes = &f.l.notes.notes;
+        const range = notes.bodies[i];
+        for (notes.events[range.start..][0..range.len]) |e| {
+            const piece = switch (e.kind) {
+                .piece => e.at,
+                .static => notes.homes[e.at],
+                else => continue,
+            };
+            if (stale.contains(piece)) return true;
+        }
+        return false;
+    }
+
     /// Says where each function comes from.
     fn choose(f: *Follow) !?S {
         const k = f.k;
@@ -658,7 +674,7 @@ pub const Follow = struct {
                 to.* = .{ .at = 0, .kind = .gone };
                 continue;
             }
-            if (row != no_row and k.reuse.holdsBeside(row)) {
+            if (row != no_row and k.reuse.holdsBeside(row) and !f.needsData(i)) {
                 to.* = .{ .at = @intCast(row), .kind = .first };
                 continue;
             }

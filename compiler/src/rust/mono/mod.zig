@@ -61,6 +61,7 @@ const fmt = std.fmt;
 const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
+const requests = @import("../code/requests.zig");
 /// How many constants, or types with constants in them, may wait for each other: rustc has no limit of its own here.
 /// One takes the stack of eight steps of another stage at most.
 const constants_deep = @import("../nesting.zig").limit / 8;
@@ -2335,6 +2336,23 @@ pub const Queue = struct {
         return true;
     }
 
+    /// Where a static has no piece of its own, only a walk can replace it.
+    fn staticReads(self: *Queue, own: *OwnReads, d: Def, added: []const u32) !void {
+        const Notes = requests.Notes;
+        const pieces = self.out.kept.?.piece_reads;
+        if (added.len != 0) {
+            if (mem.findScalar(u32, added, Notes.none) != null) return own.part();
+            return own.pieces(pieces, added);
+        }
+        const id = self.pool.statics.get(d) orelse return own.part();
+        const n = self.pool.numbered.get(id) orelse return own.part();
+        const log = &self.pool.log;
+        const first = log.old[@backingInt(requests.Kind.static)];
+        const piece = if (n < first) self.past.?.notes.homes[n] else log.homes.items[n - first];
+        if (piece == Notes.none) return own.part();
+        return own.pieces(pieces, &.{piece});
+    }
+
     /// Gives this program all that `known` needs. Null where the program makes the instance.
     fn resolved(self: *Queue, job: Job, known: *const record.Record) !?*Linked {
         if (known.result == .private) return null;
@@ -2352,11 +2370,23 @@ pub const Queue = struct {
         for (known.needs, numbers) |need, *to| {
             const own = if (OwnReads.makes(need)) self.own else null;
             if (own) |o| o.r.open();
+            const log = &self.pool.log;
+            const homes = log.homes.items.len;
+            const tables = self.dispatch.vtables.tables.count();
             const number = try self.provide(need, job.depth);
             if (own) |o| {
-                if (need == .table and number != null) {
+                const added = log.homes.items[homes..];
+                const separate = self.out.kept.?.piece_reads;
+                if (need == .table and number != null and added.len == 0) {
                     const piece = self.pool.pieces.get(.{ .offset = number.?.number, .global = 0 }).?;
-                    try o.table(self.out.kept.?.tables, piece);
+                    try o.pieces(separate, &.{piece});
+                } else if (need == .static and
+                    number != null and
+                    (need.static.form == .own or need.static.form == .global) and
+                    log.on() and
+                    tables == self.dispatch.vtables.tables.count())
+                {
+                    try self.staticReads(o, need.static.def, added);
                 } else try o.part();
             }
             to.* = number orelse return null;
@@ -2443,7 +2473,13 @@ pub const Queue = struct {
                     // The need for its address has the number.
                     .function => |key| if (s.form == .function and s.form.function == key) .{} else null,
                     .own => |state| switch (state) {
-                        .placed => |home| if (s.form == .own) .{ .number = home.offset } else null,
+                        .placed => |home| blk: {
+                            if (if (home.global) s.form == .global else s.form == .own) {
+                                break :blk .{ .number = home.offset };
+                            }
+                            if (self.past) |p| return p.refuse("a static changed segments");
+                            break :blk null;
+                        },
                         // The program finds out by itself what its value lacks.
                         .missing, .loose => null,
                     },
@@ -3025,7 +3061,7 @@ pub const Queue = struct {
         self: *Queue,
         out: *Product,
         last: *past.Past,
-        notes: *const @import("../code/requests.zig").Notes,
+        notes: *const requests.Notes,
     ) !Queue {
         const a = self.a;
         var made: Queue = .{

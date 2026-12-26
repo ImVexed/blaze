@@ -1306,6 +1306,12 @@ test "rust.reuse a build follows the last program" {
         .{ .lib = .{ .a = "both(1, spare(x))" } },
         .{ .lib = .{ .a = "both(1, spare(x))", .b = "both(2, here())" } },
         .{ .lib = .{ .a = "both(2, spare(x))", .b = "both(0, here())" } },
+        // A static in a body, and the other static that its initializer asks for.
+        .{ .lib = .{ .a = "static DATA:i32=3; static SITE:&i32=&DATA; both(x, *SITE)" }, .grown = true },
+        .{ .lib = .{ .a = "static DATA:i32=7; static SITE:&i32=&DATA; both(x, *SITE)" }, .grown = true },
+        .{ .lib = .{ .a = "x" }, .grown = true },
+        .{ .lib = .{ .a = "static DATA:[i32;2]=[1,8]; let [_, n]=DATA; both(x, n)" }, .grown = true },
+        .{ .lib = .{ .a = "x" }, .grown = true },
         // Only the edited function asked for this table. Its type goes with it.
         .{ .lib = .{
             .a = "dynamic(&Extra(x))",
@@ -1571,6 +1577,60 @@ test "rust.reuse a build follows the last program" {
     }
 }
 
+test "rust.reuse a build follows new data through an unchanged function in the first file" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::both(x, app::value()) }",
+    });
+    var previous: ?S = null;
+    for ([_]S{ "3", "7", "2", "3" }) |value| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(
+                a,
+                "pub fn both(x:i32,y:i32)->i32 {{x^y}} pub fn value()->i32 {{*SITE}} static SITE:&i32=&DATA; static DATA:i32={s};",
+                .{value},
+            ),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        if (previous) |was| {
+            try t.expect(!std.mem.eql(u8, was, whole.data));
+            try t.expectEqualStrings("followed", again.walked orelse "followed");
+            try t.expectEqual(0, again.made);
+        }
+        previous = whole.data;
+    }
+    // Removing the pointer moves SITE into read-only data. That changes the address instruction.
+    for ([_]S{ "true", "false" }, 0..) |use, i| {
+        const text = "pub fn both(x:i32,y:i32)->i32 {x^y} enum Pick { Data(&'static i32), None } " ++
+            "pub fn value()->i32 {match SITE { Pick::Data(v) => *v, Pick::None => 0 }} " ++
+            "static DATA:i32=3; static SITE:Pick=if USE {Pick::Data(&DATA)} else {Pick::None}; const USE:bool=";
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try std.mem.concat(a, u8, &.{ text, use, ";" }),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        if (i == 1) try t.expectEqualStrings("a static changed segments", again.walked orelse "followed");
+    }
+}
+
 test "rust.reuse a build that follows the last program can write all instances again, each in the row that it had" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
@@ -1724,6 +1784,8 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
             .{ .items = "pub static TWO:i32=6; pub static ONE:i32=5;", .asks = "both(ONE, TWO)" },
             .{ .items = "pub static ONE:i32=7; pub static TWO:&i32=&ONE;", .asks = "both(ONE, *TWO)" },
             .{ .items = "pub static ONE:i32=7;", .asks = "ONE" },
+            .{ .asks = "{ static DATA:i32=3; static SITE:&i32=&DATA; both(x, *SITE) }" },
+            .{ .asks = "{ static DATA:i32=7; static SITE:&i32=&DATA; both(x, *SITE) }" },
             .{ .items = "#[thread_local] pub static ONE:i32=7;", .asks = "ONE" },
             .{
                 .items = "pub static ONE:i32=7; pub static TWO:[&i32;4]=[&ONE;4];",
