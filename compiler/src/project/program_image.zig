@@ -99,6 +99,8 @@ pub const Program = struct {
     /// Why there is an image, and it was not used, though nothing is wrong with the program.
     refused: ?anyerror = null,
     own: verdicts.Own = .{},
+    /// Crates whose source lists were searched for edits.
+    scanned: usize = 0,
     /// See `instances.Shelf`.
     maps: ArrayList(publication.Mapping) = .empty,
 
@@ -222,12 +224,13 @@ pub const Program = struct {
         again.witness = &witness;
         var texts: StringHashMapUnmanaged(S) = .empty;
         var r: Renewal = try .init(a, reader.io, db, plan, own, root.written, &texts);
-        const unknown = try changed(compared, a, root, again, &texts, &r.must);
+        const unknown = try changed(compared, a, root, again, &texts, &r);
         const before = try a.dupe(?*const names.Crate, plan.built);
         errdefer @memcpy(plan.built, before);
         const crates = front.crates.items.len;
         errdefer front.crates.items.len = crates;
         try files.renew(plan, front, again, pool, &r);
+        p.scanned = r.scanned;
         for (unknown) |file| {
             if (!witness.files.contains(file)) {
                 return no("the last build read other files than the one that left the image");
@@ -289,7 +292,7 @@ pub const Program = struct {
         root: *const Root,
         again: files.Reader,
         texts: *StringHashMapUnmanaged(S),
-        must: *std.DynamicBitSetUnmanaged,
+        r: *Renewal,
     ) ![]const S {
         var known: StringHashMapUnmanaged(void) = .empty;
         for (root.files) |file| {
@@ -312,8 +315,8 @@ pub const Program = struct {
             if (text) |src| try texts.put(a, file.path, src);
             for (file.in) |at| {
                 if (text == null or !source(root.db.crates.unkept[root.db.base.?.crates.unkept.len + at], file.path)) {
-                    must.set(at);
-                }
+                    r.must.set(at);
+                } else r.touched.set(at);
             }
         }
         var out: ArrayList(S) = .empty;
@@ -621,6 +624,7 @@ const Rig = struct {
         refused: ?anyerror = null,
         bodies: usize = 0,
         instructions: u64 = 0,
+        scanned: usize = 0,
         whole: S = "",
         code: S = "",
         linked: S = "",
@@ -726,6 +730,7 @@ const Rig = struct {
             .refused = program.refused,
             .bodies = bodies,
             .instructions = meter.spent(),
+            .scanned = program.scanned,
         };
         said.whole = try a.dupe(u8, program.whole);
         if (building and report.status() == 0) {
@@ -3527,5 +3532,35 @@ test "rust.reuse a thread local whose initializer still gives the same bytes" {
         try t.expectEqualSlices(u8, whole.code, again.code);
         try t.expectEqualStrings(whole.data, again.data);
         if (i == 1 or i == 3 or i == 4) try t.expectEqual(null, again.walked);
+    }
+}
+
+test "rust.reuse only the crate that read a changed source searches its buffers" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "mod part; pub fn f()->i32 {part::n()}" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 {app::f() ^ x}",
+    });
+    for ([_]S{ "pub fn n()->i32 {1}", "pub fn n()->i32 {2}" }, 0..) |part, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/part.rs", .data = part });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        if (i == 1) {
+            try t.expectEqual(@as(?usize, 1), again.edited);
+            try t.expectEqual(0, again.again);
+            try t.expectEqual(1, again.scanned);
+        }
     }
 }

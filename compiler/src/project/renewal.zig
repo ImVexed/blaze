@@ -33,6 +33,8 @@ pub const Renewal = struct {
     texts: *const std.StringHashMapUnmanaged(S),
     /// Crates that asked for a file that changed and is no source that a crate can take in.
     must: std.DynamicBitSetUnmanaged,
+    /// Readers of edited sources, by place in own.
+    touched: std.DynamicBitSetUnmanaged,
     changes: stays_mod.Changes,
     /// Functions with other bodies, and new ones.
     edited: ArrayList(Def) = .empty,
@@ -47,6 +49,7 @@ pub const Renewal = struct {
     room: usize,
     /// A spliced buffer has new tokens appended out of order. It cannot be spliced again.
     spliced: bool = false,
+    scanned: usize = 0,
 
     pub fn init(
         a: A,
@@ -78,6 +81,7 @@ pub const Renewal = struct {
             .above = try users(a, plan, units),
             .texts = texts,
             .must = try .initEmpty(a, own.len),
+            .touched = try .initEmpty(a, own.len),
             .changes = .{ .a = a },
             .room = @max(1024, all / 2),
         };
@@ -122,10 +126,12 @@ pub const Renewal = struct {
         const at = r.placeOf(unit);
         const c = r.own[at];
         if (r.must.isSet(at) or !r.changes.stays(c, r.written[at])) return r.again(c);
+        if (!r.touched.isSet(at)) return c;
         const top = scratch.mark();
         defer scratch.rewind(top);
         const a = scratch.allocator();
         var changed: ArrayList(splice.File) = .empty;
+        r.scanned += 1;
         var it = c.texts.iterator();
         while (it.next()) |e| {
             if (r.texts.get(e.value_ptr.file)) |src| try changed.append(a, .{ .buffer = e.key_ptr.*, .src = src });
