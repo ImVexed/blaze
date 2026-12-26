@@ -339,8 +339,18 @@ pub const Out = struct {
     gone: []const Def,
     around: []const Def,
 };
-/// Tokens `from` to `to` of the new file, for the body `of` or for a new function at the empty place that `of` is then.
-const Edit = struct { of: Body, from: u32, to: u32, new: ?struct { slot: Slot, name: ids.Symbol } = null };
+/// Tokens `from` to `to` replace a body or declaration, or stand at an empty slot.
+const Edit = struct {
+    of: Body,
+    from: u32,
+    to: u32,
+    new: ?struct { slot: Slot, name: ids.Symbol } = null,
+
+    /// An insertion takes no token from the old file.
+    fn inserted(e: Edit) bool {
+        return e.of.node == .none;
+    }
+};
 /// What a buffer of the crate comes from now.
 pub const File = struct { buffer: ids.Buffer, src: Str };
 
@@ -405,7 +415,7 @@ pub fn look(
         }
         // Where a macro remembers calls, those behind an edited one can get another answer.
         for (edits) |x| {
-            if (x.new == null) {
+            if (!x.inserted()) {
                 for (c.remembers.items) |call| {
                     if (call.buffer == file.buffer and x.of.open <= call.token and call.token <= x.of.close) {
                         return no("a macro remembers a call in an edited body");
@@ -630,49 +640,45 @@ fn terminator(v: tt.View, from: u32) ?u32 {
     return null;
 }
 
-/// Only replace a complete item. Parsing the file also proves the new
-/// semicolon belongs to it, even if brackets or attributes changed.
-fn disabled(
-    a: A,
-    c: *const Crate,
-    file_tree: *FileTree,
-    old: tt.View,
-    new: tt.View,
-    src: Str,
-    at: Slot,
-    from: u32,
-) !?Edit {
-    if (at.after == .none or at.parent != c.table.root) return null;
-    if (!c.inactive.contains(.{ .buffer = old.buffer, .node = at.after })) return null;
-    const first = condition(c.ast(old.buffer), at.after) orelse return null;
-    if (first != at.at or old.tokens.tags[first] != .pound or old.tokens.text.at(first + 2) != known("cfg")) {
-        return null;
-    }
-    const end = old.mate(first + 1);
-    if (old.tokens.tags[first + 3] != .l_paren or old.mate(first + 3) + 1 != end) return null;
+/// A new declaration needs no definition if its first attribute rules it out.
+/// Parse the file to prove the condition belongs to a whole item at file scope.
+/// A predicate that needs a feature still has to go through the crate's gates.
+fn inactiveEnd(a: A, c: *const Crate, file_tree: *FileTree, new: tt.View, from: u32) !?u32 {
+    const tags = new.tokens.tags;
+    if (tags.len - from < 6 or tags[from] != .pound or tags[from + 1] != .l_bracket or
+        new.tokens.text.at(from + 2) != known("cfg") or tags[from + 3] != .l_paren) return null;
+    const end = new.mate(from + 3);
+    if (end + 1 != new.mate(from + 1)) return null;
     const cfg = @import("cfg.zig");
     var needs: cfg.Needs = .{};
-    if (cfg.eval(old, first + 4, end - 1, c.unkeyed.cfg, &needs) catch return null) return null;
-    if (new.tokens.tags.len - from <= end - first) return null;
-    for (first..end + 1, from..) |i, j| {
-        if (!try alike(old, new, src, @intCast(i), @intCast(j))) return null;
-    }
+    if (cfg.eval(new, from + 4, end, c.unkeyed.cfg, &needs) catch return null) return null;
+    if (needs.count() != 0) return null;
     const parsed = try file_tree.checked(a, new);
     const t = &parsed.tree;
     for (t.list(t.as(.root, parsed.node).items)) |n| {
-        if ((condition(t, n) orelse continue) != from) continue;
-        return .{
-            .of = .{
-                .def = .none,
-                .node = at.after,
-                .open = first,
-                .close = terminator(old, first) orelse return null,
-            },
-            .from = from,
-            .to = terminator(new, from) orelse return null,
-        };
+        if ((condition(t, n) orelse continue) == from) return terminator(new, from);
     }
     return null;
+}
+
+/// Replace the old item only when it too was left out under the same condition.
+/// Otherwise resume comparing at its first token, including for the end of a file.
+fn inactiveStart(c: *const Crate, old: tt.View, new: tt.View, src: Str, at: Slot, from: u32) !Body {
+    const empty: Body = .{ .def = .none, .node = .none, .open = at.at, .close = at.at };
+    if (at.after == .none or !c.inactive.contains(.{ .buffer = old.buffer, .node = at.after })) return empty;
+    const first = condition(c.ast(old.buffer), at.after) orelse return empty;
+    if (first != at.at or old.tokens.tags[first] != .pound or old.tokens.tags[first + 1] != .l_bracket) return empty;
+    const end = old.mate(first + 1);
+    if (end - first != new.mate(from + 1) - from) return empty;
+    for (first..end + 1, from..) |i, j| {
+        if (!try alike(old, new, src, @intCast(i), @intCast(j))) return empty;
+    }
+    return .{
+        .def = .none,
+        .node = at.after,
+        .open = first,
+        .close = terminator(old, first) orelse return empty,
+    };
 }
 
 /// Walks both files at once, over the bodies too. `now` gets those of the new file, and the new functions.
@@ -710,17 +716,20 @@ fn compare(
             if (slot == 0) return no("something outside of the bodies of functions changed");
             const at = places[slot - 1];
             const f = function(new, last.j) orelse {
-                const edit = try disabled(a, c, file_tree, old, new, src, at, last.j) orelse
+                const to = try inactiveEnd(a, c, file_tree, new, last.j) orelse
                     return no("something outside of the bodies of functions changed");
-                if (i > edit.of.close or j > edit.to) return no("the edit extends past an inactive declaration");
+                const of = try inactiveStart(c, old, new, src, at, last.j);
+                if (of.node != .none and (i > of.close or j > to))
+                    return no("the edit extends past an inactive declaration");
                 out.shrinkRetainingCapacity(last.out);
                 now.shrinkRetainingCapacity(last.now);
-                try out.append(a, edit);
-                i = edit.of.close + 1;
-                j = edit.to + 1;
+                try out.append(a, .{ .of = of, .from = last.j, .to = to });
+                i = if (of.node == .none) at.at else of.close + 1;
+                j = to + 1;
                 next = last.next;
                 while (next < list.len and list[next].open < i) next += 1;
                 while (slot < places.len and places[slot].at < i) slot += 1;
+                last = .{ .j = j, .next = next, .out = out.items.len, .now = now.items.len };
                 continue;
             };
             out.shrinkRetainingCapacity(last.out);
@@ -825,9 +834,9 @@ fn renumbered(
         var j: u32 = 0;
         for (edits) |e| {
             if (e.of.open > x.token) break;
-            if (x.token <= e.of.close and e.new == null) continue :each;
+            if (x.token <= e.of.close and !e.inserted()) continue :each;
             i = e.of.close;
-            j = if (e.new == null) e.to else e.to + 1;
+            j = if (e.inserted()) e.to + 1 else e.to;
         }
         const at = text.noted(new.tokens.starts.?.at(j + x.token - i));
         if (x.is == switch (x.what) {
@@ -913,7 +922,7 @@ fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: [
         }) starts[i] = at.at(j);
         // Nothing asks for these any more.
         while (i < x.of.close) : (i += 1) starts[i] = at.at(x.from);
-        j = if (x.new == null) x.to else x.to + 1;
+        j = if (x.inserted()) x.to + 1 else x.to;
     }
     while (i < n) : (i += 1) {
         starts[i] = at.at(j);

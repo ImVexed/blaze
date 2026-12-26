@@ -3477,3 +3477,23 @@ test "rust.reuse replacing a declaration behind a false cfg keeps the crate" {
         .{ .lib = off ++ "static X:i32=;\n" ++ tail, .part = "", .edited = null, .faults = true },
     });
 }
+
+test "rust.reuse adjacent inactive declarations in a module file keep the crate" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const lib = "mod part; pub fn f()->i32 {part::n()}";
+    const first = "#[cfg(never)] #[path=\"first.rs\"] mod first;\n";
+    const other = "#[cfg(never)] #[path=\"other.rs\"] mod other;\n";
+    const tail = "pub fn n()->i32 {1}";
+    try compareSteps(0, &.{
+        .{ .lib = lib, .part = first ++ tail, .edited = null, .faults = false },
+        .{ .lib = lib, .part = other ++ first ++ tail, .edited = 0, .faults = false },
+        .{ .lib = lib, .part = first ++ other ++ "pub fn n()->i32 {true}", .edited = 1, .faults = true },
+        .{
+            .lib = lib,
+            .part = other ++ "#[cfg(all())] const FIRST:i32=true;\n" ++ tail,
+            .edited = 0,
+            .again = 1,
+            .faults = true,
+        },
+    });
+}
