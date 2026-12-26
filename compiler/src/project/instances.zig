@@ -134,7 +134,10 @@ pub const Shelf = struct {
             break :blk null;
         };
         timer.lap("last program");
-        if (p.last) |x| kept.last = x.root;
+        if (p.last) |x| {
+            errdefer x.close();
+            try kept.attach(x.root);
+        }
         return p;
     }
 
@@ -180,6 +183,7 @@ pub const Shelf = struct {
         else
             p.kept.next;
         if (program) |*x| {
+            if (p.kept.followed == null) p.kept.callers = x.files_of_sites;
             p.kept.numbers = x.id;
             p.kept.root = x.root;
             for (&x.files, p.kept.heads, rewritten) |*to, head, new| to.* = if (new) @splat(0) else head[0];

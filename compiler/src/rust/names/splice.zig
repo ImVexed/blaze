@@ -789,7 +789,8 @@ fn same(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
 /// Puts the new tokens behind the file's, and says where each old one now stands. Gives the first new one.
 fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: []const Edit) !u32 {
     const n: u32 = @intCast(old.tokens.tags.len);
-    var more: usize = 1;
+    // When only positions changed, the old end marker is still the last token.
+    var more: usize = @intFromBool(edits.len != 0);
     for (edits) |x| more += x.to + 1 - x.from;
     const total = std.math.cast(u32, n + more) orelse return error.OutOfMemory;
     const tags = try keep.alloc(syntax.Tag, total);
@@ -829,10 +830,13 @@ fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: [
             i += 1;
         }
     }
-    tags[i] = .eof;
-    words[i] = .empty;
-    starts[i] = @intCast(src.len);
-    std.debug.assert(i + 1 == total);
+    if (edits.len != 0) {
+        tags[i] = .eof;
+        words[i] = .empty;
+        starts[i] = @intCast(src.len);
+        i += 1;
+    }
+    std.debug.assert(i == total);
     const to = &c.buffers.items[@backingInt(old.buffer)];
     to.tokens.tags = tags;
     to.tokens.text = .{ .all = words };

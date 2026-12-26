@@ -156,6 +156,9 @@ pub const Kept = struct {
     stale_data: IdMap(Event, void) = .empty,
     positions: bool = false,
     proof: ?reuse.Key = null,
+    /// A layout that needs the last program to say which files its callers are in.
+    pending: ?struct { id: reuse.Key, layout: u128 } = null,
+    callers: []const last.Program.File = &.{},
     shared: ?*Shared = null,
 
     /// Global terms belong to this database. Only the completed program
@@ -381,7 +384,7 @@ pub const Kept = struct {
         timer.lap("kept since");
         k.heads = .{ .{ first.head.id, first.head.numbers }, .{ second.head.id, second.head.numbers } };
         k.parts_of = .{ first.head.parts, second.head.parts };
-        k.proof = k.stands(first, second);
+        k.proof = try k.stands(first, second);
         k.parts_hold = k.partsHold(first, second);
         if (k.parts_hold) {
             if (k.since == null or second.head.parts != Parts.all) try k.readData(0, first);
@@ -398,7 +401,7 @@ pub const Kept = struct {
     const few = 64;
 
     /// The name of the program that left the files, if this one is the same.
-    fn stands(k: *const Kept, first: Part, second: Part) ?reuse.Key {
+    fn stands(k: *Kept, first: Part, second: Part) !?reuse.Key {
         const part, const r = if (k.since) |*s| .{ second, s } else .{ first, &k.reuse };
         if (part.head.program != 1 or part.head.lost != 0 or k.files[0] == null) return null;
         const n = part.places.len;
@@ -413,7 +416,18 @@ pub const Kept = struct {
             }
         }
         const layout = r.heldBeside(n) orelse return null;
-        return if (layout == k.layoutKey(layout & 1 != 0)) part.head.id else null;
+        if (layout & 2 != 0) {
+            k.pending = .{ .id = part.head.id, .layout = layout };
+            return null;
+        }
+        return if (layout == try k.layoutKey(layout & 1 != 0, &.{})) part.head.id else null;
+    }
+
+    pub fn attach(k: *Kept, p: *const last.Program) !void {
+        k.last = p;
+        const check = k.pending orelse return;
+        if (p.valued or !p.about(k)) return;
+        if (check.layout == try k.layoutKey(true, p.files_of_sites)) k.proof = check.id;
     }
 
     fn readData(k: *Kept, file: u1, part: Part) !void {
@@ -891,17 +905,31 @@ pub const Kept = struct {
 
     // Facts deliberately ignore numbering and places. A linked program cannot:
     // new definitions may add roots and caller locations carry line and column.
-    fn layoutKey(k: *const Kept, positions: bool) u128 {
+    fn layoutKey(k: *const Kept, positions: bool, files: []const last.Program.File) !u128 {
+        // A follow can move a caller without replacing the program file. Take only the
+        // file names from it. The positions to compare are those of the current build.
+        var used: IdMap(u128, void) = .empty;
+        defer used.deinit(k.backing);
+        if (positions) for (files) |file| try used.put(k.backing, file.name, {});
+        const scoped = used.count() != 0;
         const add = ssa.digest.add;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
-        add(&h, .{ f.names, positions });
-        for (k.db.crates.unkept[f.crates..]) |c| {
+        add(&h, .{ f.names, positions, scoped });
+        for (k.db.crates.unkept[f.crates..], f.crates..) |c, id| {
             add(&h, .{ c.options.printed, c.sources().len });
             for (c.sources(), 0..) |src, i| {
-                const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
+                const buffer: ids.Buffer = @fromBackingInt(@intCast(i));
+                const text = c.texts.getPtr(buffer) orelse continue;
                 add(&h, .{ i, text.file });
                 if (!positions) continue;
+                if (scoped) {
+                    const observed = text.part or text.fixed or c.lines.contains(buffer) or
+                        (if (text.placed) |flag| flag.load(.monotonic) else false) or
+                        used.contains(last.nameOf(@intCast(id), text.file));
+                    add(&h, observed);
+                    if (!observed) continue;
+                }
                 add(&h, .{ text.lines, text.rest, text.len });
                 if (src.tokens.starts) |starts| {
                     add(&h, starts.len());
@@ -909,7 +937,8 @@ pub const Kept = struct {
                 }
             }
         }
-        return mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 1) | @intFromBool(positions);
+        const flags: u128 = if (scoped) 3 else @intFromBool(positions);
+        return mem.readInt(u128, h.finalResult()[0..16], .little) & ~@as(u128, 3) | flags;
     }
 
     /// Of all that definitions say to others.
@@ -1125,7 +1154,7 @@ pub const Kept = struct {
         }
         if (program) {
             list[count] = .{
-                .name = k.layoutKey(k.positions),
+                .name = try k.layoutKey(k.positions, k.callers),
                 .from = .{ .made = .{ .lane = lanes.len - 1, .ref = k.program.? } },
             };
         }

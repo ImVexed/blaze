@@ -579,6 +579,7 @@ const Rig = struct {
     archives: []const mono.Archive = &.{},
     /// Links what the root exports, and not `start`.
     library: bool = false,
+    watch: bool = false,
     /// By file and row, the body that `mono.Product.standing` said to be there, in lasting numbers.
     stood: *std.AutoHashMapUnmanaged(struct { [32]u8, u32 }, u64),
 
@@ -821,6 +822,7 @@ const Rig = struct {
             for (called.names, db.definitions[called.below..]) |name, d| {
                 try t.expect(d != @TypeOf(d).none or name == 0);
             }
+            if (rig.watch) x.kept.watch(product.owners);
             said.lost = x.kept.lost;
             said.walked = if (x.kept.followed == null) x.kept.walked else null;
             said.grown = x.kept.next != null;
@@ -3193,5 +3195,52 @@ test "rust.reuse an unrelated edit does not read a changed crate a second time" 
             try t.expect(kept_.edited != null);
             try t.expectEqual(n, kept_.again);
         }
+    }
+}
+
+test "rust.reuse test executable positions come from files with caller locations" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    rig.watch = true;
+    const lib =
+        \\#![feature(lang_items,intrinsics)] mod part;
+        \\#[lang="panic_location"] pub struct Location<'a> {filename:&'a str,pub line:u32,pub col:u32}
+        \\#[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;
+        \\pub fn f()->i32 {part::n()}
+    ;
+    const part = "pub fn n()->i32 {super::caller_location().line as i32}";
+    const main = "fn main() {} fn start(x:i32)->i32 {app::f() ^ x}";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = main });
+    const hidden = "\n#[cfg(any())] mod absent;\n";
+    const Row = struct { lib: S, part: S, stands: bool };
+    var previous: ?Rig.Said = null;
+    for ([_]Row{
+        .{ .lib = lib, .part = part, .stands = false },
+        .{ .lib = lib ++ hidden, .part = part, .stands = true },
+        .{ .lib = lib ++ hidden, .part = "\n" ++ part, .stands = false },
+        .{ .lib = lib, .part = "\n" ++ part, .stands = true },
+        .{ .lib = lib, .part = part, .stands = false },
+    }, 0..) |row, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = row.lib });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/part.rs", .data = row.part });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("step {d} {s}\n{s}{s}", .{ i, again.whole, whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        if (previous) |was| {
+            try t.expectEqual(row.stands, std.mem.eql(u8, whole.data, was.data));
+            if (row.stands) try t.expectEqualSlices(u8, was.code, whole.code);
+        }
+        try t.expectEqual(row.stands, again.stands);
+        previous = whole;
     }
 }

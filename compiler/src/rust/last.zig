@@ -89,7 +89,7 @@ pub const Program = struct {
     valued: bool = false,
 
     /// Whether the files have the instances that this program knows.
-    fn about(l: *const Program, k: *const Kept) bool {
+    pub fn about(l: *const Program, k: *const Kept) bool {
         for (k.heads, l.files, [_]bool{ true, k.since != null }) |head, file, has| {
             if (has and !mem.eql(u8, &head[0], &file) and !mem.eql(u8, &head[1], &l.id)) return false;
         }
@@ -359,7 +359,7 @@ pub fn filesOf(k: *const Kept, a: A) !IdMap(u128, u128) {
     return out;
 }
 
-fn nameOf(crate: u32, file: S) u128 {
+pub fn nameOf(crate: u32, file: S) u128 {
     return @import("names/text.zig").digestOf(&.{ mem.asBytes(&crate), file });
 }
 
@@ -1053,6 +1053,7 @@ pub const Follow = struct {
         k.numbers = p.id;
         k.root = p.root;
         k.positions = p.positions;
+        if (!p.valued) k.callers = p.files_of_sites;
         out.owners = try ownersOf(a, p, count);
         out.entry = p.there(p.entry) orelse return nameless;
         out.spans = try spansOf(a, map, p.spans);
