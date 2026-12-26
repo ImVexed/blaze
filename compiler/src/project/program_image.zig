@@ -1306,6 +1306,22 @@ test "rust.reuse a build follows the last program" {
         .{ .lib = .{ .a = "both(1, spare(x))" } },
         .{ .lib = .{ .a = "both(1, spare(x))", .b = "both(2, here())" } },
         .{ .lib = .{ .a = "both(2, spare(x))", .b = "both(0, here())" } },
+        // Only the edited function asked for this table. Its type goes with it.
+        .{ .lib = .{
+            .a = "dynamic(&Extra(x))",
+            .rest = "struct Extra(i32); impl Of for Extra { fn of(&self)->i32 {self.0} }",
+        }, .grown = true },
+        .{ .lib = .{ .a = "x" }, .grown = true },
+        // The old table has the same name but the wrong size. The next edit changes the size again.
+        .{ .lib = .{
+            .a = "dynamic(&Extra(x, 3))",
+            .rest = "struct Extra(i32, i32); impl Of for Extra { fn of(&self)->i32 {self.0} }",
+        }, .grown = true },
+        .{ .lib = .{
+            .a = "dynamic(&Extra(x))",
+            .rest = "struct Extra(i32); impl Of for Extra { fn of(&self)->i32 {self.0} }",
+        }, .grown = true },
+        .{ .lib = .{ .a = "x" }, .grown = true },
         // A static, another one, a table and a constant.
         // The file still has all that the builds before did not walk to.
         .{ .lib = .{ .a = "both(x, STEP)" }, .grown = true, .made = 1 },
@@ -1695,6 +1711,10 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
             .{
                 .items = "pub struct S(pub u8, pub i32); impl Of for S { fn of(&self)->i32 {self.1} }",
                 .asks = "dynamic(&S(1, x))",
+            },
+            .{
+                .items = "struct Extra(i32); impl Of for Extra { fn of(&self)->i32 {self.0} }",
+                .asks = "dynamic(&Extra(x))",
             },
             .{ .items = "impl Of for i32 { fn of(&self)->i32 {*self} }", .asks = "any(x)" },
         },

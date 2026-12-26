@@ -584,7 +584,10 @@ pub const Follow = struct {
         if (others == .refused) return others.refused;
         timer.lap("last remake");
         // A declaration can limit what a function does, and only a function that is made again is asked for that.
-        if (others == .same and !f.declared and try f.locate(true) == null) {
+        const changed_table = f.k.stale_tables.count() != 0 and for (f.l.parts.tables) |t| {
+            if (!t.retired and f.k.stale_tables.contains(t.piece)) break true;
+        } else false;
+        if (others == .same and !f.declared and !changed_table and try f.locate(true) == null) {
             timer.lap("last locate");
             for (f.others.items) |*x| try f.link(x);
             const why = try f.finish(f.l) orelse {

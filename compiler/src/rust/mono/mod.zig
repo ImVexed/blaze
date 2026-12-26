@@ -2353,7 +2353,12 @@ pub const Queue = struct {
             const own = if (OwnReads.makes(need)) self.own else null;
             if (own) |o| o.r.open();
             const number = try self.provide(need, job.depth);
-            if (own) |o| try o.part();
+            if (own) |o| {
+                if (need == .table and number != null) {
+                    const piece = self.pool.pieces.get(.{ .offset = number.?.number, .global = 0 }).?;
+                    try o.table(self.out.kept.?.tables, piece);
+                } else try o.part();
+            }
             to.* = number orelse return null;
         }
         const linked = try self.a.create(Linked);

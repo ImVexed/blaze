@@ -204,7 +204,19 @@ pub const Names = struct {
 
     pub const Function = struct { name: u128, number: u32 };
     pub const Wanted = struct { name: u128, to: Target };
-    pub const Table = struct { name: u128, piece: u32 };
+    pub const Table = struct { name: u128, piece: u32, retired: bool = false };
+
+    /// A new request must build a new table. Old references still name the previous piece.
+    pub fn retire(x: *const Names, a: A, stale: *const Map(u32, void)) A.Error!Names {
+        if (stale.count() == 0) return x.*;
+        var out = x.*;
+        const tables = try a.dupe(Table, x.tables);
+        for (tables) |*t| {
+            if (stale.contains(t.piece)) t.* = .{ .name = 0, .piece = t.piece, .retired = true };
+        }
+        out.tables = tables;
+        return out;
+    }
 
     pub fn of(a: A, n: Namer, parts: *const Parts) A.Error!Names {
         const functions = try a.alloc(Function, parts.functions.len);

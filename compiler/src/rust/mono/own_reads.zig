@@ -47,6 +47,19 @@ pub const OwnReads = struct {
         if (ref != reads.Ref.none) try own.asked.put(own.a, ref, {});
     }
 
+    /// A table can disappear with the last instance that needs it. Keep its reads separate.
+    pub fn table(own: *OwnReads, tables: *Map(u32, reads.Ref), piece: u32) A.Error!void {
+        const r = own.r;
+        const ref = r.close();
+        if (ref == reads.Ref.none) return;
+        const entry = try tables.getOrPutValue(own.a, piece, ref);
+        if (entry.value_ptr.* == ref) return;
+        r.open();
+        r.touch(entry.value_ptr.*);
+        r.touch(ref);
+        entry.value_ptr.* = r.close();
+    }
+
     /// After the last part. Until then no thread but this one may ask anything of the queue's worker.
     pub fn close(own: *OwnReads) reads.Ref {
         var it = own.asked.keyIterator();

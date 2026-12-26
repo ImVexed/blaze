@@ -98,10 +98,11 @@ const Grown = struct {
             mem.writeInt(u32, out.module.globals.items[x.offset + l.at[1] ..][0..4], x.column, .little);
         }
         g.notes.pieces = try g.withoutStale(&out.module);
+        const available = try l.parts.retire(g.a, &f.k.stale_tables);
         g.past = .{
             .a = g.scratch,
             .namer = last.namer(f.k),
-            .names = &l.parts,
+            .names = &available,
             .kept = l.called,
             .notes = &g.notes,
             .module = &out.module,
@@ -263,6 +264,10 @@ const Grown = struct {
     /// What only a walk of the whole program can give a place to.
     fn check(g: *Grown, map: *const Map) !void {
         const l = g.l;
+        // An unchanged function or another part can still reach a table by its old number.
+        for (g.past.names.tables) |t| {
+            if (t.retired and map.pieces[t.piece] != gone) return g.refuse("the program still needs a changed table");
+        }
         const module = &g.q.out.module;
         const old = l.module.extern_syms.items.len;
         for (module.extern_syms.items[old..]) |name| {
@@ -330,7 +335,7 @@ const Grown = struct {
         var beside: past.Parts = try .beside(q, l.notes.notes.counts);
         beside.functions = try g.named(p);
         const names: past.Names = try .of(a, g.past.namer, &beside);
-        p.parts = try l.parts.with(a, &names);
+        p.parts = try g.past.names.with(a, &names);
         p.valued = q.locations.valued;
         p.id = g.identity(p);
         return p;

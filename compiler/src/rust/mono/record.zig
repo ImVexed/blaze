@@ -304,6 +304,8 @@ pub const Keeper = struct {
     main: *Reads,
     /// What the parts read that the program made for itself, if it made any.
     parts: *?Ref,
+    /// Reads for each table requested by an instance, by the number of its data piece.
+    tables: *IdMap(u32, Ref),
     /// One that holds. Threads ask at once.
     take: *const fn (*anyopaque, lane: usize, key: T) A.Error!?Found,
     /// The thread makes `key`, in the open frame.

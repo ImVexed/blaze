@@ -142,13 +142,17 @@ pub const Kept = struct {
     /// Instances that could not be kept when the last file was written, and the sum of their names.
     lost: u32 = 0,
     losing: u128 = 0,
-    /// The final unit covers the program outside individual instance records.
+    /// The unit after the instances covers the rest of the program.
     /// Its receipt also depends on every instance unit in the same graph.
     program: ?reads.Ref = null,
     /// What the parts read that this build made and that are no instances. Null for none.
     parts: ?reads.Ref = null,
-    /// Whether the last program would make the parts again that it made for itself, as they are.
+    /// Whether the parts other than the separately recorded tables still hold.
     parts_hold: bool = false,
+    tables: IdMap(u32, reads.Ref) = .empty,
+    /// The units between the program and its other parts name table pieces.
+    table_start: [2]usize = @splat(0),
+    stale_tables: IdMap(u32, void) = .empty,
     positions: bool = false,
     proof: ?reuse.Key = null,
     shared: ?*Shared = null,
@@ -183,11 +187,11 @@ pub const Kept = struct {
     pub const Files = [2][]align(16) u8;
     /// `used`: the bytes of a set of those rows of the first file that the program has, in the second.
     const Head = extern struct {
-        magic: u64 = 0x37736e69_6f625a42,
+        magic: u64 = 0x38736e69_6f625a42,
         code: u64 = 0,
         graph: u64,
         used: u64 = 0,
-        /// Rows with code.
+        /// One extent per instance, empty for a row without code.
         places: u64 = 0,
         lost: u32,
         program: u16 = 0,
@@ -220,13 +224,6 @@ pub const Kept = struct {
         used: S = &.{},
         places: []const codes.Extent = &.{},
         rows: []align(8) const u8 = &.{},
-
-        /// How many instances it has. The unit of the program and that of its own parts follow them.
-        fn count(p: *const Part, r: *const reuse.Reuse) usize {
-            const others = @as(usize, @intFromBool(p.head.program != 0)) +
-                @intFromBool(p.head.parts != Parts.nothing);
-            return r.old.units.len -| others;
-        }
 
         fn partsHold(p: *const Part, r: *const reuse.Reuse) bool {
             const n = r.old.units.len;
@@ -367,7 +364,7 @@ pub const Kept = struct {
                 .names = .{ .facts = &k.reuse.facts },
             };
         }
-        k.counts[0] = first.count(&k.reuse);
+        k.counts[0] = first.places.len;
         k.id = first.head.id;
         k.rows_id = first.head.rows;
         timer.lap("kept what holds");
@@ -375,7 +372,7 @@ pub const Kept = struct {
         timer.lap("kept rows");
         if (k.files[0] != null and second.graph.len != 0) {
             const r = try k.reuse.with(second.graph, workers, team);
-            k.counts[1] = second.count(&r);
+            k.counts[1] = second.places.len;
             k.since = r;
             try k.read(1, second, &k.since.?);
             if (k.files[1] == null) k.since = null;
@@ -385,6 +382,10 @@ pub const Kept = struct {
         k.parts_of = .{ first.head.parts, second.head.parts };
         k.proof = k.stands(first, second);
         k.parts_hold = k.partsHold(first, second);
+        if (k.parts_hold) {
+            if (k.since == null or second.head.parts != Parts.all) try k.readTables(0, first);
+            if (k.since != null) try k.readTables(1, second);
+        }
         // Whoever makes one again hears of what went wrong here.
         db.told.clearRetainingCapacity();
         for (sides) |*s| s.worker.faults.clearRetainingCapacity();
@@ -399,7 +400,8 @@ pub const Kept = struct {
     fn stands(k: *const Kept, first: Part, second: Part) ?reuse.Key {
         const part, const r = if (k.since) |*s| .{ second, s } else .{ first, &k.reuse };
         if (part.head.program != 1 or part.head.lost != 0 or k.files[0] == null) return null;
-        const n = part.count(r);
+        const n = part.places.len;
+        if (n >= r.old.units.len) return null;
         for (0..n) |i| if (r.heldBeside(i) == null) return null;
         if (k.since != null) {
             if (!mem.eql(u8, &second.head.beside, &first.head.id) or second.used.len != setSize(k.counts[0])) {
@@ -411,6 +413,24 @@ pub const Kept = struct {
         }
         const layout = r.heldBeside(n) orelse return null;
         return if (layout == k.layoutKey(layout & 1 != 0)) part.head.id else null;
+    }
+
+    fn readTables(k: *Kept, file: u1, part: Part) !void {
+        const r = k.graphOf(file);
+        const from = part.places.len + @as(usize, @intFromBool(part.head.program != 0));
+        const end = r.old.units.len - 1;
+        if (from > end) {
+            k.parts_hold = false;
+            return;
+        }
+        k.table_start[file] = from;
+        for (from..end) |i| {
+            const piece = std.math.cast(u32, r.nameBeside(i)) orelse {
+                k.parts_hold = false;
+                return;
+            };
+            if (!r.holdsBeside(i)) try k.stale_tables.put(k.a, piece, {});
+        }
     }
 
     fn partsHold(k: *const Kept, first: Part, second: Part) bool {
@@ -460,6 +480,7 @@ pub const Kept = struct {
             .settle = settle,
             .follow = follow,
             .parts = &k.parts,
+            .tables = &k.tables,
             .summaries = &k.summaries,
             .allocator = k.a,
             .backing = k.backing,
@@ -477,7 +498,7 @@ pub const Kept = struct {
     }
 
     fn read(k: *Kept, n: u1, part: Part, r: *const reuse.Reuse) !void {
-        if (r.old.units.len == 0) return;
+        if (r.old.units.len == 0 or part.places.len > r.old.units.len) return;
         k.lost = part.head.lost;
         k.losing = part.head.losing;
         var numbers: std.AutoHashMapUnmanaged(portable.Key, u11) = .empty;
@@ -662,6 +683,7 @@ pub const Kept = struct {
         k.used.clearRetainingCapacity();
         k.nameless.clearRetainingCapacity();
         k.summaries.clearRetainingCapacity();
+        k.tables.clearRetainingCapacity();
         k.made, k.apart = .{ 0, 0 };
     }
 
@@ -951,7 +973,9 @@ pub const Kept = struct {
         if (n == 0 or made != k.lost or names != k.losing) return n;
         if (k.program != null and k.proof == null) return n;
         // Those that no file can have are made again by each build, and can ask for other parts.
-        if (k.parts != null and (k.followed != null or !k.parts_hold or k.lost != 0)) return n;
+        if (k.parts != null and (k.followed != null or !k.parts_hold or k.stale_tables.count() != 0 or k.lost != 0)) {
+            return n;
+        }
         return null;
     }
 
@@ -970,6 +994,30 @@ pub const Kept = struct {
             if (n == 0 or all) Parts.all else Parts.more,
             .{ .both = .{ .made = made, .held = held.items } },
         };
+    }
+
+    /// Carry tables from the same files as the other parts. A new walk replaces all of them.
+    fn ofTables(k: *const Kept, a: A, n: u1, parts: @FieldType(Beside, "from")) ![]const Beside {
+        var out: ArrayList(Beside) = .empty;
+        if (parts == .both) {
+            for (parts.both.held) |h| {
+                const file: u1 = if (n == 1) 1 else @intCast(h.of);
+                const r = k.graphOf(file);
+                for (k.table_start[file]..h.unit) |i| {
+                    if (!r.holdsBeside(i)) continue;
+                    try out.append(a, .{ .name = r.nameBeside(i), .from = .{
+                        .held = .{ .of = h.of, .unit = @intCast(i) },
+                    } });
+                }
+            }
+        }
+        var it = k.tables.iterator();
+        while (it.next()) |e| {
+            try out.append(a, .{ .name = e.key_ptr.*, .from = .{
+                .made = .{ .lane = k.lanes.?.len - 1, .ref = e.value_ptr.* },
+            } });
+        }
+        return out.items;
     }
 
     /// The `id` of `file`. If it is the first, the second has nothing that it lacks, and `rows` says by `used` where
@@ -1052,7 +1100,9 @@ pub const Kept = struct {
         const units, const count = try k.unitsOf(scratch, chosen.items);
         const program = k.program != null;
         const parts, const parts_from = try k.ofParts(scratch, n);
-        const keep = try scratch.alloc(bool, count + @intFromBool(program) + @intFromBool(parts != Parts.nothing));
+        const table_units = if (parts != Parts.nothing) try k.ofTables(scratch, n, parts_from) else &.{};
+        const table_at = count + @as(usize, @intFromBool(program));
+        const keep = try scratch.alloc(bool, table_at + table_units.len + @intFromBool(parts != Parts.nothing));
         const list = try scratch.alloc(Beside, keep.len);
         @memset(keep, true);
         @memset(list, .empty);
@@ -1073,6 +1123,7 @@ pub const Kept = struct {
                 .from = .{ .made = .{ .lane = lanes.len - 1, .ref = k.program.? } },
             };
         }
+        @memcpy(list[table_at..][0..table_units.len], table_units);
         if (parts != Parts.nothing) list[keep.len - 1] = .{ .name = 0, .from = parts_from };
         // The second file has the reads of its own instances only.
         var since = k.since orelse try k.reuse.with(&.{}, k.workers, k.team);
@@ -1125,7 +1176,10 @@ pub const Kept = struct {
             .places = there,
             .lost = 0,
             .program = @intFromBool(program and keep[count]),
-            .parts = if (parts != Parts.nothing and keep[keep.len - 1]) parts else Parts.nothing,
+            .parts = if (parts != Parts.nothing and mem.findScalar(bool, keep[table_at..], false) == null)
+                parts
+            else
+                Parts.nothing,
             .beside = if (n == 1) k.id else @splat(0),
             .numbers = k.numbers,
         };
