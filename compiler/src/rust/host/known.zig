@@ -10,7 +10,7 @@ const fs = std.fs;
 const mem = std.mem;
 const Digest = [32]u8;
 
-/// A file cannot change and keep its `ctime`.
+/// After the timestamp interval has passed, a write changes the ctime.
 pub const Identity = extern struct {
     size: u64,
     inode: u64,
@@ -28,7 +28,7 @@ pub const Identity = extern struct {
 };
 const Row = extern struct { is: Identity, digest: Digest };
 /// Some systems count the time of a file in steps of some milliseconds: a second write in one step looks like none.
-const step = 100 * std.time.ns_per_ms;
+pub const step = 100 * std.time.ns_per_ms;
 
 pub const Known = struct {
     a: A,

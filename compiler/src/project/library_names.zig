@@ -226,7 +226,8 @@ fn unpacked(io: Io, dir: S) !?u128 {
     return @bitCast(out);
 }
 
-/// Every name, size and time below `dir`. A file cannot change and keep its `ctime`.
+/// Every name, size and time below a mutable library directory. A write that
+/// restores the old mtime can leave the ctime unchanged within one clock tick.
 fn tree(a: A, io: Io, dir: S) !u128 {
     const root = try Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true });
     defer root.close(io);
@@ -234,6 +235,7 @@ fn tree(a: A, io: Io, dir: S) !u128 {
     defer walk.deinit();
     // The order of a directory is the system's.
     var sum: u128 = 0;
+    const start = Io.Clock.real.now(io).nanoseconds;
     while (try walk.next(io)) |entry| {
         if (entry.kind == .directory) continue;
         const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
@@ -242,6 +244,9 @@ fn tree(a: A, io: Io, dir: S) !u128 {
         h.update(entry.path);
         for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| {
             h.update(dense.one(&n));
+        }
+        if (stat.kind == .file and start - stat.ctime.nanoseconds < @import("../rust/host/known.zig").step) {
+            h.update(&try @import("../store/file_hash.zig").of(io, entry.dir, entry.basename));
         }
         var out: [16]u8 = undefined;
         h.final(&out);
