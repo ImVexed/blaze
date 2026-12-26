@@ -887,18 +887,23 @@ pub const Pool = struct {
         const new = pool.thread_images.items;
         if (new.len == 0) return;
         const block = &pool.module.threads;
-        const n = block.offsets.len;
         const past = pool.past.?;
-        if (n != past.names.threads.len or n + new.len != pool.log.threads) {
-            return past.refuse("the archive has thread-locals");
+        // Rust numbers precede the archive's. Insert the new slots between
+        // them without moving any of the bytes in the last template.
+        const n = past.names.threads.len;
+        const total = block.offsets.len + new.len;
+        if (n > block.offsets.len or n + new.len != pool.log.threads or total > ssa.NONE) {
+            return past.refuse("the thread-local numbers do not fit");
         }
-        const offsets = try pool.allocator.alloc(u32, n + new.len);
-        const shapes = try pool.allocator.alloc(ssa.Threads.Shape, offsets.len);
-        @memcpy(offsets[0..n], block.offsets);
-        @memcpy(shapes[0..n], block.shapes);
-        if (n == 0) block.at = template_end;
+        const offsets = try pool.allocator.alloc(u32, total);
+        const shapes = try pool.allocator.alloc(ssa.Threads.Shape, total);
+        @memcpy(offsets[0..n], block.offsets[0..n]);
+        @memcpy(shapes[0..n], block.shapes[0..n]);
+        @memcpy(offsets[n + new.len ..], block.offsets[n..]);
+        @memcpy(shapes[n + new.len ..], block.shapes[n..]);
+        if (block.offsets.len == 0) block.at = template_end;
         var size: u64 = block.size;
-        for (new, offsets[n..], shapes[n..]) |id, *offset, *shape| {
+        for (new, offsets[n..][0..new.len], shapes[n..][0..new.len]) |id, *offset, *shape| {
             const it = &pool.images.items[@backingInt(id)];
             std.debug.assert(it.pointers.len == 0 and mem.allEqual(u8, it.bytes, 0));
             const at = mem.alignForward(u64, size, it.alignment);

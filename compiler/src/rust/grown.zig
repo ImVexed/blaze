@@ -429,6 +429,29 @@ const Grown = struct {
         return out;
     }
 
+    /// Archive code names its thread-locals by number. The new Rust
+    /// thread-locals precede them, even when some will be dropped later.
+    fn oldBody(g: *Grown, at: u32) !ssa.Function {
+        var body = g.l.rest[at];
+        const x = body.machine orelse return body;
+        const first = g.l.parts.threads.len;
+        const added: u32 = @intCast(g.q.pool.thread_images.items.len);
+        if (added == 0 or first == g.l.module.threads.offsets.len) return body;
+        const m = try g.a.create(ssa.Machine);
+        m.* = x.*;
+        m.refs = try g.a.dupe(ssa.Machine.Ref, x.refs);
+        for (m.refs) |*r| {
+            if (r.kind == .thread and r.kind.thread.number >= first) r.kind.thread.number += added;
+        }
+        const fields = try g.a.dupe(ssa.Machine.Field, x.fields);
+        for (fields) |*f| {
+            if (f.target == .thread and f.target.thread.number >= first) f.target.thread.number += added;
+        }
+        m.fields = fields;
+        body.machine = m;
+        return body;
+    }
+
     /// Says where each function of `p` comes from, and gathers those that no instance is.
     fn chosen(g: *Grown, p: *Program) !void {
         const f = g.f;
@@ -442,7 +465,7 @@ const Grown = struct {
             if (name == 0) {
                 to.* = .{ .at = @intCast(rest.items.len), .kind = if (there) .rest else .gone };
                 // One that was an instance had no place in the list.
-                try rest.append(g.a, if (made) |x| x.function else g.l.rest[f.from[i].at]);
+                try rest.append(g.a, if (made) |x| x.function else try g.oldBody(f.from[i].at));
             } else if (!there) {
                 to.* = .{ .at = 0, .kind = .gone };
             } else if (made) |x| {

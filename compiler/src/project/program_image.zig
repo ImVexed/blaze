@@ -580,6 +580,7 @@ const Rig = struct {
     /// Links what the root exports, and not `start`.
     library: bool = false,
     watch: bool = false,
+    compare_link: bool = false,
     test_child: bool = false,
     /// By file and row, the body that `mono.Product.standing` said to be there, in lasting numbers.
     stood: *std.AutoHashMapUnmanaged(struct { [32]u8, u32 }, u64),
@@ -622,6 +623,7 @@ const Rig = struct {
         instructions: u64 = 0,
         whole: S = "",
         code: S = "",
+        linked: S = "",
         data: S = "",
         stands: bool = false,
         made: usize = 0,
@@ -815,6 +817,11 @@ const Rig = struct {
             }
         }
         said.data = try dataOf(a, &product);
+        if (rig.compare_link) {
+            const native_build = @import("../codegen/native.zig");
+            const image = try native_build.emit(mem, .x86_64_linux, &product.module, .build);
+            said.linked = try image.link(a, 0, "app");
+        }
         said.code = try a.dupe(
             u8,
             (try @import("../codegen/x86_64.zig").compileModule(mem, &product.module, .native)).bytes.items,
@@ -3384,5 +3391,56 @@ test "rust.reuse new zeroed thread locals follow the old block" {
             2 => "a thread-local is new",
             else => "followed",
         }, again.walked orelse "followed");
+    }
+}
+
+test "rust.reuse growing thread locals move the numbers of compiled C" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = try .init(a, tmp.dir, 2);
+    rig.test_child = true;
+    rig.compare_link = true;
+    rig.archives = &.{.{ .name = "given", .bytes = @embedFile("../rust/tests/x86_64-linux-gnu-threads.a") }};
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 {app::run(x)}",
+    });
+    const items =
+        \\#![feature(thread_local)]
+        \\#[link(name="given", kind="static")] unsafe extern "C" { fn threads_wide() -> i32; }
+        \\#[thread_local] pub static ONE:i32=7;
+        \\#[thread_local] pub static mut TWO:i32=0;
+        \\#[thread_local] pub static THREE:(u64,u64)=(0,0);
+        \\pub fn run(x:i32)->i32 {let start = unsafe { threads_wide() };
+    ;
+    for ([_]S{
+        "start ^ ONE",
+        "unsafe {start ^ TWO ^ ONE}",
+        "start ^ THREE.1 as i32 ^ ONE",
+        "start",
+        "unsafe {start ^ ONE ^ THREE.0 as i32 ^ TWO}",
+    }, 0..) |body, i| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "{s}{s}}}", .{ items, body }),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("step {d} {s}\n{s}{s}", .{ i, again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqualSlices(u8, whole.linked, again.linked);
+        try t.expectEqualStrings(
+            if (i == 0) "nobody kept the last program" else "followed",
+            again.walked orelse "followed",
+        );
     }
 }
