@@ -264,8 +264,8 @@ pub const LinkedProgram = struct {
     parts: past.Parts = .{},
     /// Somebody limits what functions do, which is a matter of the whole program.
     limited: bool = false,
-    /// How many external symbols it had when its archives were asked for theirs, or null where it has none.
-    symbols: ?u32 = null,
+    /// What it asked the archives for, or null where it has none.
+    symbols: ?@import("natives.zig").Natives.Requests = null,
 
     pub const Location = struct { site: code.constants.Site, called: bool, definition: bool, by: Def, offset: u32 };
 };
@@ -2882,11 +2882,11 @@ pub const Queue = struct {
         if (ahead) |*h| h.close();
         timer.lap("mono discover");
         var held: []const ssa.DataPointer = &.{};
-        var symbols: ?u32 = null;
+        var symbols: @FieldType(LinkedProgram, "symbols") = null;
         if (self.out.archives.len != 0) {
-            symbols = @intCast(self.out.module.extern_syms.items.len);
             const Natives = @import("natives.zig").Natives;
             var natives: Natives = try .init(self);
+            if (self.out.kept != null) symbols = try natives.requests(self);
             while (true) {
                 try natives.settle(self);
                 if (i == self.jobs.items.len) break;

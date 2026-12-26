@@ -3288,3 +3288,50 @@ test "rust.reuse native code knows the bodies of shims in the saved program" {
         if (i <= 1) try t.expectEqual(0, again.bodies_without_rows);
     }
 }
+
+test "rust.reuse imports outside an archive can trade places" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    rig.archives = &.{.{ .name = "slot", .bytes = @embedFile("../rust/tests/x86_64-linux-gnu-slot.a") }};
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::run(x) }",
+    });
+    const items =
+        \\#[link(name="slot",kind="static")] unsafe extern "C" { fn count()->i32; static counted:i64; }
+        \\unsafe extern "C" { fn getpid()->i32; fn getppid()->i32; }
+        \\pub fn run(x:i32)->i32 {unsafe {
+    ;
+    for ([_]S{
+        "getpid() ^ count() ^ getppid() ^ counted as i32 ^ x",
+        "getppid() ^ count() ^ getpid() ^ counted as i32 ^ x",
+        "count() ^ getppid() ^ getpid() ^ counted as i32 ^ x",
+        "getpid() ^ count() ^ getppid() ^ counted as i32 ^ x",
+        "getpid() ^ counted as i32 ^ count() ^ getppid() ^ x",
+        "getpid() ^ counted as i32 ^ getppid() ^ x",
+    }, 0..) |body, i| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "{s}{s}}}}}", .{ items, body }),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("step {d} {s}\n{s}{s}", .{ i, again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        try t.expectEqualStrings(switch (i) {
+            0 => "nobody kept the last program",
+            4, 5 => "the archives are asked for other imports",
+            else => "followed",
+        }, again.walked orelse "followed");
+    }
+}

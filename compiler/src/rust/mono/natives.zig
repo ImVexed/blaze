@@ -196,6 +196,35 @@ pub const Natives = struct {
         );
     }
 
+    /// The imports present before the archives add any of their own.
+    pub const Requests = struct {
+        count: u32,
+        indexed: []const u32,
+
+        /// The same imports must precede the archives' own. Only names in
+        /// the index can affect which members are loaded and in what order.
+        pub fn same(r: Requests, numbers: []const u32) bool {
+            for (numbers[0..r.count]) |to| if (to >= r.count) return false;
+            var next: u32 = 0;
+            for (r.indexed) |i| {
+                if (numbers[i] < next) return false;
+                next = numbers[i] + 1;
+            }
+            return true;
+        }
+    };
+
+    pub fn requests(n: *Natives, queue: anytype) !Requests {
+        var indexed: ArrayList(u32) = .empty;
+        const imports = queue.out.module.extern_syms.items;
+        for (imports, 0..) |text, i| {
+            const import = try ssa.Import.parse(text);
+            if (import.fromHost()) continue;
+            if (n.index.contains(try n.spelled(queue, import.name))) try indexed.append(n.a, @intCast(i));
+        }
+        return .{ .count = @intCast(imports.len), .indexed = indexed.items };
+    }
+
     /// Finds everything that is named and not yet found. The program can have more to compile after it, and
     /// that can name more.
     pub fn settle(n: *Natives, queue: anytype) anyerror!void {

@@ -275,9 +275,8 @@ const Grown = struct {
             if (l.symbols != null) return g.refuse("an archive can define a new import");
             if (try nonshared.has(name)) return g.refuse("the program needs its own copy of a new import");
         }
-        // The archives define what the program asks for in this order.
-        for (map.numbers.symbols[0 .. l.symbols orelse 0], 0..) |to, i| {
-            if (to != i) return g.refuse("the archives are asked for other imports");
+        if (l.symbols) |requests| {
+            if (!requests.same(map.numbers.symbols)) return g.refuse("the archives are asked for other imports");
         }
         var before: u32 = 0;
         var where: u32 = 0;

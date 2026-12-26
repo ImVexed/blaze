@@ -84,7 +84,7 @@ pub const Program = struct {
     notes: @FieldType(mono.LinkedProgram, "notes"),
     parts: past.Names,
     limited: bool,
-    symbols: ?u32,
+    symbols: @FieldType(mono.LinkedProgram, "symbols"),
     /// Where the thread-locals end in the globals.
     threads_end: u32,
     /// See `mono.LinkedProgram`. Nobody follows such a program.
