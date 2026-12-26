@@ -1,6 +1,7 @@
 //! Snapshot policy is pure. Run filesystem operations on a maintenance
 //! thread or explicit CLI invocation. Slices borrow the caller's arena.
 const std = @import("std");
+const instances = @import("instance_files.zig");
 const os_fast = @import("../fast/os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -14,6 +15,7 @@ const mem = std.mem;
 const os = std.os;
 const testing = std.testing;
 const GiB = 1 << 30;
+const block = 4096;
 pub const Tier = enum { toolchain_pin, active_lease, main_protected, probation_1hit };
 pub const Entry = struct {
     key: [32]u8,
@@ -34,8 +36,8 @@ pub const Entry = struct {
         const half: f64 = @floatFromInt(@max(1, c.half_life_secs));
         const weight: f64 = if (e.tier == .probation_1hit and e.hits <= 1) 0.25 else 1;
         const cost: f64 = @floatFromInt(@max(1, e.rebuild_cost_us));
-        const size: f64 = @floatFromInt(@max(4096, e.size_bytes));
-        return @exp2(-age / half) * weight * cost / size;
+        const size: f64 = @floatFromInt(@max(block, e.size_bytes));
+        return @exp2(-age / half) * weight * (cost / size);
     }
 };
 pub const Mode = enum { auto, off };
@@ -258,7 +260,7 @@ fn eligible(name: Path) bool {
     // readers, and host records and extents can refer to other files.
     inline for (.{
         "cache",    "items",            "registry",  "certs",       "jit",
-        "bodies-1", "checked-bodies-1", "settled-1", "instances-1", "instances-2",
+        "bodies-1", "checked-bodies-1", "settled-1", "instances-1", instances.directory,
         "native-1", "opt-1",
     }) |tree| {
         if (mem.eql(u8, name, tree)) return true;
@@ -280,6 +282,27 @@ fn seconds(ts: Io.Timestamp) u64 {
     return @intCast(@max(0, ts.toSeconds()));
 }
 
+/// Reading an update also uses the base. Rank them by their most recent use and take
+/// the optional files first if a sweep needs only part of the space.
+const InstanceSet = struct {
+    members: std.EnumArray(instances.Part, ?usize) = .initFill(null),
+
+    latest: u64 = 0,
+    reused: bool = false,
+
+    fn rank(set: InstanceSet, entries: []Entry) void {
+        for (set.members.values, 0..) |member, order| {
+            const entry = &entries[member orelse continue];
+            entry.last_access_sec = set.latest;
+            if (set.reused) {
+                entry.hits = 2;
+                entry.tier = .main_protected;
+            }
+            entry.key[entry.key.len - 1] = @intCast(order);
+        }
+    }
+};
+
 const Snapshot = struct {
     a: Alloc,
     io: Io,
@@ -295,6 +318,11 @@ const Snapshot = struct {
     fn scan(s: *Snapshot, dir: Io.Dir, prefix: Path, allowed: bool, depth: u8) !void {
         if (depth >= 64) return error.StoreTooDeep;
         const mutable = allowed and !try journaled(s.io, dir);
+        const sets: []InstanceSet = if (mutable and mem.eql(u8, prefix, instances.directory))
+            try s.a.alloc(InstanceSet, instances.slots)
+        else
+            &.{};
+        @memset(sets, .{});
         var it = dir.iterate();
         while (try it.next(s.io)) |e| {
             if (depth == 0 and mem.eql(u8, e.name, lease_dir)) continue;
@@ -324,6 +352,14 @@ const Snapshot = struct {
             const created = @max(seconds(stat.mtime), seconds(stat.ctime));
             s.used = try math.add(u64, s.used, stat.size);
             s.count += 1;
+            const access = seconds(stat.atime orelse stat.mtime);
+            const reused = access > created;
+            const instance = if (sets.len != 0) instances.identify(e.name) else null;
+            if (instance) |file| {
+                const set = &sets[file.slot];
+                set.latest = @max(set.latest, access, created);
+                set.reused = set.reused or reused;
+            }
             const removable = if (depth == 0) mem.eql(u8, e.name, "checked-crates-1") else mutable;
             if (!removable or stat.nlink != 1 or s.now -| created < s.config.min_age_secs) {
                 s.pinned += stat.size;
@@ -331,12 +367,17 @@ const Snapshot = struct {
             }
             if (s.status) continue;
             const path = try fs.path.join(s.a, &.{ prefix, e.name });
-            const access = seconds(stat.atime orelse stat.mtime);
-            const reused = access > created;
-            const key = @import("../cas.zig").hashRaw(path);
+            var base = path;
+            if (instance) |file| {
+                sets[file.slot].members.set(file.part, s.entries.items.len);
+                base = path[0 .. path.len - e.name.len + instances.width];
+            }
+            const key = @import("../cas.zig").hashRaw(base);
             try s.entries.append(s.a, .{
                 .key = key,
                 .size_bytes = stat.size,
+                // As in the body cache, estimate work from bytes when no timing was recorded.
+                .rebuild_cost_us = @max(block, stat.size),
                 .created_sec = created,
                 .last_access_sec = @max(access, created),
                 .hits = if (reused) 2 else 1,
@@ -344,6 +385,7 @@ const Snapshot = struct {
             });
             try s.objects.append(s.a, .{ .path = path, .inode = stat.inode, .mtime = stat.mtime, .ctime = stat.ctime });
         }
+        for (sets) |set| set.rank(s.entries.items);
     }
 };
 

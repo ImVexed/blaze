@@ -290,3 +290,69 @@ test "env.index project pin and shell delta" {
         try t.expectEqual(1, std.mem.count(u8, out.buffered(), "$(false)"));
     }
 }
+
+test "store gc: a recent update keeps the base of its program" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const dir = try tmp.dir.createDirPathOpen(io, "instances-2", .{});
+    defer dir.close(io);
+    const unit = 4096;
+    const cold = [_][]const u8{ "00", "00-program" };
+    const warm = [_][]const u8{ "01", "01-since", "01-program" };
+    const sizes = [_]usize{ 5, 1, 12, 1, 1 };
+    for (cold ++ warm, sizes) |name, count| {
+        const file = try dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.setLength(io, count * unit);
+    }
+    // A build touched only the update. Its base is the largest file in the store.
+    const used = std.Io.Clock.real.now(io).nanoseconds + std.time.ns_per_s;
+    try dir.setTimestamps(io, "01-since", .{ .access_timestamp = .{ .new = .{ .nanoseconds = used } } });
+    const cfg: gc.Config = .{ .max_bytes = 20 * unit, .reserve_free = 0, .min_age_secs = 0 };
+    const preview = try gc.run(a, io, root, cfg, .dry_run);
+    const sweep = try gc.run(a, io, root, cfg, .live);
+    for (warm) |name| try dir.access(io, name, .{});
+    for (cold) |name| try t.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    try t.expectEqual(6 * unit, sweep.reclaimed_bytes);
+    try t.expectEqual(preview.reclaimed_bytes, sweep.reclaimed_bytes);
+}
+
+test "store gc: a partial sweep drops a program before the base it came from" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const dir = try tmp.dir.createDirPathOpen(io, "instances-2", .{});
+    defer dir.close(io);
+    const unit = 4096;
+    for ([_][]const u8{ "fe", "fe-since", "fe-program" }, [_]usize{ 6, 3, 3 }) |name, count| {
+        const file = try dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.setLength(io, count * unit);
+    }
+    const cfg: gc.Config = .{ .max_bytes = 12 * unit, .reserve_free = 0, .min_age_secs = 0 };
+    const sweep = try gc.run(a, io, root, cfg, .live);
+    try dir.access(io, "fe", .{});
+    try dir.access(io, "fe-since", .{});
+    try t.expectError(error.FileNotFound, dir.access(io, "fe-program", .{}));
+    try t.expectEqual(3 * unit, sweep.reclaimed_bytes);
+}
+
+test "store gc: equal costs per byte keep the same rank as they age" {
+    var small = gcEntry(0);
+    small.rebuild_cost_us = small.size_bytes;
+    var large = gcEntry(1);
+    large.size_bytes *= 3;
+    large.rebuild_cost_us = large.size_bytes;
+    for (501..564) |now| try std.testing.expectEqual(small.value(now, .{}), large.value(now, .{}));
+}
