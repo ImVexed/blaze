@@ -28,6 +28,7 @@ pub fn planned(a: A, n: m.Node, opts: m.Options) ![]const m.Env {
     }
     var values: std.StringArrayHashMapUnmanaged(std.ArrayList(u8)) = .empty;
     for (try cfg.flags(target, if (n.host) .host else .target)) |flag| {
+        if (opts.cargo_profile.len != 0 and !n.host and !n.checks.has(flag)) continue;
         const end = mem.findScalar(u8, flag, '=') orelse flag.len;
         const key = flag[0..end];
         if (mem.eql(u8, key, "debug_assertions") or mem.eql(u8, key, "test")) continue;

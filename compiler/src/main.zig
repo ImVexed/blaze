@@ -101,7 +101,8 @@ const opt_usage = " [--opt build|speed|size]";
 const build_usage = "blaze build [--script-inputs] [DIR | FILE.rs] [--bin NAME | --module NAME]" ++
     opt_usage ++
     " [--explain FILE [--explain-only TEXT]] [--without PASS,...] [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
-const test_usage = "blaze test [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++
+const test_usage =
+    "blaze test [--cargo-profile NAME] [--workspace-features] [--inventory | --list] [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++
     opt_usage ++
     " [-- ARGS]\n  --inventory emits JSON lines before and during execution, --list stops after discovery. Use name filters or --exact. Require finished.complete=true.\nblaze test --weak [--limit N] [DIR]\n  Changes the code in up to N places (default 50), one at a time in a copy, and lists the changes that no test notices.";
 const run_usage =

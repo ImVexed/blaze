@@ -16,7 +16,7 @@ pub const Runtime = struct {
     rustdoc: S,
     jobs: u32,
     debug_info: bool,
-    opt_level: enum { @"0", @"1", @"2", @"3", s, z },
+    opt_level: @import("../package/profile.zig").Level,
     profile: enum { debug, release },
     rustflags: []const S,
     /// For a custom profile or flags, use the compiler's effective cfg values.
@@ -119,7 +119,23 @@ pub fn complete(
 
 pub fn ofScript(a: A, unit: units.Unit, r: Runtime, metadata_by_unit: []const ?[]const m.Env) ![]const m.Env {
     if (unit.target.kind != .build) return error.ExpectedBuildScript;
-    return complete(a, unit.run_env, r, unit.metadata_sources, metadata_by_unit);
+    var runtime = r;
+    if (unit.script_profile) |settings| {
+        runtime.opt_level = settings.level;
+        runtime.profile = if (settings.release) .release else .debug;
+        runtime.debug_info = settings.debug_info;
+        // The plan already computed the cfgs for this package and target.
+        if (runtime.effective_cfg == null and r.rustflags.len == 0) {
+            var flags: std.ArrayList(m.Env) = .empty;
+            const prefix = "CARGO_CFG_";
+            for (unit.run_env) |v| {
+                if (!mem.startsWith(u8, v.name, prefix) or mem.eql(u8, v.name, "CARGO_CFG_FEATURE")) continue;
+                try flags.append(a, .{ .name = v.name[prefix.len..], .value = v.value });
+            }
+            runtime.effective_cfg = flags.items;
+        }
+    }
+    return complete(a, unit.run_env, runtime, unit.metadata_sources, metadata_by_unit);
 }
 
 test "rust.host script environment carries direct links across a target edge" {
@@ -209,4 +225,56 @@ test "rust.host script environment carries direct links across a target edge" {
         error.InvalidScriptValue,
         ofScript(a, script, runtime, &.{&.{.{ .name = "data", .value = "bad\x00" }}}),
     );
+}
+
+test "rust.host a named test profile gives the script its package optimization level" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const profile = @import("../package/profile.zig");
+    const rules = try profile.named(a, try @import("../package/toml.zig").parse(a,
+        \\[profile.fast]
+        \\inherits = "dev"
+        \\debug = 0
+        \\opt-level = 1
+        \\[profile.fast.package."*"]
+        \\opt-level = 2
+    ), "fast");
+    const pkg: m.Package = .{
+        .name = "dep",
+        .version = "1.0.0",
+        .targets = &.{
+            .{ .kind = .build, .name = "build", .path = "build.rs" },
+            .{ .kind = .lib, .name = "dep", .path = "src/lib.rs" },
+        },
+    };
+    var opts: m.Options = .own;
+    opts.cargo_profile = "fast";
+    const list = try units.emit(a, &.{.{
+        .pkg = pkg,
+        .host = false,
+        .root = false,
+        .checks = try profile.of(rules, pkg, false),
+        .features = &.{},
+        .edges = &.{},
+    }}, opts);
+    const dir = if (@import("builtin").os.tag == .windows) "C:\\bin" else "/bin";
+    const completed = try ofScript(a, list[0], .{
+        .out_dir = dir,
+        .cargo = dir,
+        .rustc_probe = dir,
+        .rustdoc = dir,
+        .jobs = 1,
+        .debug_info = true,
+        .opt_level = .@"0",
+        .profile = .debug,
+        .rustflags = &.{},
+    }, &.{});
+    for ([_][2]S{ .{ "OPT_LEVEL", "2" }, .{ "DEBUG", "false" }, .{ "PROFILE", "debug" } }) |pair| {
+        for (completed) |v| {
+            if (!mem.eql(u8, v.name, pair[0])) continue;
+            try testing.expectEqualStrings(pair[1], v.value);
+            break;
+        } else return error.MissingProfileSetting;
+    }
 }

@@ -127,6 +127,8 @@ pub const Options = struct {
     testing: bool = false,
     /// Build the package in the selected directory even if it declares other default members.
     single_package: bool = false,
+    workspace_features: bool = false,
+    cargo_profile: S = "",
     features: []const S = &.{},
     all_features: bool = false,
     default_features: bool = true,
@@ -144,6 +146,8 @@ pub const Options = struct {
     pub fn library(o: Options) Options {
         var x = o;
         x.testing = false;
+        x.workspace_features = false;
+        x.cargo_profile = "";
         x.features = &.{};
         x.all_features = false;
         x.default_features = true;

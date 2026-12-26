@@ -293,7 +293,10 @@ test "rust.mono the key of the library's names holds every input" {
             else => &.{"other"},
         };
         // The package's test targets and features do not change the standard library.
-        if (comptime std.mem.endsWith(u8, field, "features") or std.mem.eql(u8, field, "testing")) {
+        if (comptime std.mem.endsWith(u8, field, "features") or
+            std.mem.eql(u8, field, "testing") or
+            std.mem.eql(u8, field, "cargo_profile"))
+        {
             try t.expectEqual(seen.keys()[0], try key(a, one, o, ""));
         } else {
             try seen.putNoClobber(a, try key(a, one, o, ""), {});

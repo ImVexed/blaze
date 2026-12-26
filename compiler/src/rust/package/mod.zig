@@ -309,14 +309,49 @@ pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
     return out;
 }
 
+/// Resolve features with all members, then keep only the selected packages and
+/// their dependencies. Only selected packages need their dev dependencies.
+fn requestedNodes(a: A, all: []m.Node, roots: []const m.Package) ![]m.Node {
+    var chosen: StringHashMapUnmanaged(void) = .empty;
+    for (roots) |root| try chosen.put(a, root.dir, {});
+    const positions = try a.alloc(?usize, all.len);
+    @memset(positions, null);
+    var order: std.ArrayList(usize) = .empty;
+    for (all, 0..) |*n, i| {
+        n.root = n.root and chosen.contains(n.pkg.dir);
+        if (!n.root) continue;
+        positions[i] = order.items.len;
+        try order.append(a, i);
+    }
+    if (order.items.len != chosen.count()) return error.MissingWorkspaceMember;
+    var at: usize = 0;
+    while (at < order.items.len) : (at += 1) {
+        const n = &all[order.items[at]];
+        var edges: std.ArrayList(m.Edge) = .empty;
+        for (n.edges) |edge| {
+            if (!n.root and n.pkg.deps[edge.dep].kind == .dev) continue;
+            if (positions[edge.node] == null) {
+                positions[edge.node] = order.items.len;
+                try order.append(a, edge.node);
+            }
+            try edges.append(a, .{ .dep = edge.dep, .node = positions[edge.node].? });
+        }
+        n.edges = edges.items;
+    }
+    const out = try a.alloc(m.Node, order.items.len);
+    for (out, order.items) |*to, i| to.* = all[i];
+    return out;
+}
+
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     c.options = opts;
     const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
     if (c.configure_registry) |configure| try configure(c, w.dir);
     for (w.roots) |p| try no_script.check(c, p.dir, p.edition, p.targets);
-    const nodes = try resolve(a, Selection{ .c = c }, .{
-        .roots = w.roots,
+    const members = if (opts.workspace_features) (try ws.readSelected(a, c.io, dir, .all)).roots else w.roots;
+    const all = try resolve(a, Selection{ .c = c }, .{
+        .roots = members,
         .patches = w.patches,
         .clash = &c.clash,
         .together = c.together,
@@ -325,9 +360,14 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
         .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{},
     });
     c.clash = "";
-    if (w.profile.len != 0) {
+    const nodes = if (opts.workspace_features) try requestedNodes(a, all, w.roots) else all;
+    const rules = if (opts.cargo_profile.len == 0)
+        w.profile
+    else
+        try ws.namedProfile(a, c.io, w.dir, opts.cargo_profile);
+    if (rules.len != 0) {
         for (nodes) |*n| {
-            n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
+            n.checks = try @import("profile.zig").of(rules, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
         }
     }
     try @import("build_reads.zig").settle(a, c.io, w.dir, c.src_dir, try c.checkoutDirs(a), nodes, &c.clash);
@@ -359,7 +399,10 @@ pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
     c.note = "";
     c.project_root = null;
     c.clash = "";
-    if (try project.locate(a, c, dir)) |location| return project.plan(a, c, location, opts, false);
+    if (try project.locate(a, c, dir)) |location| {
+        if (opts.workspace_features or opts.cargo_profile.len != 0) return error.ExpectedCargoWorkspace;
+        return project.plan(a, c, location, opts, false);
+    }
     const nodes = try selected(a, c, dir, opts);
     if (opts.testing) {
         const own = try a.dupe(m.Node, nodes);
@@ -953,4 +996,69 @@ test "rust.package locked git rejects ambiguous duplicates and never falls back 
         error.GitVersionMismatch,
         cache.resolveGit("https://github.com/org/dup", rev, "dup", "2.0.0", "*"),
     );
+}
+
+test "rust.package a named test profile and workspace features leave only the selected harness" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[workspace]
+        \\members = ["app", "leaf", "other", "helper"]
+        \\resolver = "2"
+        \\[profile.dev.package.leaf]
+        \\overflow-checks = false
+        \\[profile.fast]
+        \\inherits = "dev"
+        \\debug-assertions = false
+        \\panic = "abort"
+        \\[profile.fast.package.app]
+        \\debug-assertions = true
+    });
+    for ([_]struct { S, S }{
+        .{ "app", "[dependencies]\nleaf = { path = '../leaf' }" },
+        .{ "other", "[dev-dependencies]\nleaf = { path = '../leaf', features = ['extra'] }" },
+        .{ "leaf", "[features]\nextra = []\n[dev-dependencies]\nhelper = { path = '../helper' }" },
+        .{ "helper", "" },
+    }) |case| {
+        try tmp.dir.createDirPath(t.io, try fs.path.join(a, &.{ case[0], "src" }));
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fs.path.join(a, &.{ case[0], "Cargo.toml" }),
+            .data = try fmt.allocPrint(a, "[package]\nname = '{s}'\nversion = '1.0.0'\nedition = '2021'\n{s}\n", case),
+        });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try fs.path.join(a, &.{ case[0], "src/lib.rs" }), .data = "" });
+    }
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    for ([_]bool{ false, true }) |united| {
+        var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
+        var opts: Options = .own;
+        opts.testing = true;
+        opts.workspace_features = united;
+        opts.cargo_profile = "fast";
+        const built = try plan(a, &c, dir, opts);
+        try t.expectEqual(3, built.len);
+        var harnesses: usize = 0;
+        for (built) |u| {
+            const app = mem.eql(u8, u.package.name, "app");
+            try t.expect(app or mem.eql(u8, u.package.name, "leaf"));
+            try t.expectEqual(app, u.primary);
+            harnesses += @intFromBool(u.harness);
+            var assertions = false;
+            var overflow = false;
+            for (u.cfgs) |f| {
+                if (mem.eql(u8, f, "debug_assertions")) assertions = true;
+                if (mem.eql(u8, f, "overflow_checks")) overflow = true;
+            }
+            try t.expectEqual(app, overflow);
+            try t.expectEqual(app, assertions);
+            if (!app) {
+                try t.expectEqual(@intFromBool(united), u.features.len);
+                if (united) try t.expectEqualStrings("extra", u.features[0]);
+            }
+        }
+        try t.expectEqual(1, harnesses);
+    }
 }

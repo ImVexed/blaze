@@ -327,6 +327,10 @@ pub fn profileOf(a: A, io: Io, dir: S) ![]const profile.Rule {
     return profile.read(a, (try Document.open(a, io, dir)).tables);
 }
 
+pub fn namedProfile(a: A, io: Io, dir: S, name: S) ![]const profile.Rule {
+    return profile.named(a, (try Document.open(a, io, dir)).tables, name);
+}
+
 pub fn load(a: A, io: Io, dir: S) ![]const m.Package {
     return (try read(a, io, dir)).roots;
 }

@@ -226,6 +226,8 @@ const How = struct {
     goal: @FieldType(project.Options, "goal") = .targets,
     member: ?S = null,
     single_package: bool = false,
+    cargo_profile: S = "",
+    workspace_features: bool = false,
     tests: bool = false,
     stored_macros: bool = false,
     records: ?*Records = null,
@@ -506,6 +508,8 @@ fn openQueries(
         .target = target.triple(),
         .testing = how.tests,
         .single_package = how.single_package,
+        .cargo_profile = how.cargo_profile,
+        .workspace_features = how.workspace_features,
         .features = how.features,
         .all_features = how.all_features,
         .profile = how.profile,
@@ -1438,6 +1442,8 @@ pub const BuildOptions = struct {
     /// This process builds more after this, as a session does. The next library needs the address of this one.
     stays: bool = false,
     single_package: bool = false,
+    cargo_profile: S = "",
+    workspace_features: bool = false,
     dir: S = ".",
     bin: ?S = null,
     /// Only the code of this `#[blaze::module]` function, for a running program.
@@ -1535,13 +1541,27 @@ pub const BuildOptions = struct {
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
         return fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}{s}{s}", .{
-            try o.withoutKey(a),                      if (o.sample_run) "sample-map " else "",
-            prefix,                                   if (o.single_package) "package " else "",
-            target,                                   o.tests,
-            o.stored_macros,                          o.each,
-            o.until orelse "",                        o.bin orelse "",
-            if (o.module == null) "" else " module ", o.module orelse "",
-            if (place == null) "" else " output ",    place orelse "",
+            if (o.cargo_profile.len == 0 and !o.workspace_features)
+                try o.withoutKey(a)
+            else
+                try fmt.allocPrint(a, "{s}cargo {s} {} ", .{
+                    try o.withoutKey(a),
+                    o.cargo_profile,
+                    o.workspace_features,
+                }),
+            if (o.sample_run) "sample-map " else "",
+            prefix,
+            if (o.single_package) "package " else "",
+            target,
+            o.tests,
+            o.stored_macros,
+            o.each,
+            o.until orelse "",
+            o.bin orelse "",
+            if (o.module == null) "" else " module ",
+            o.module orelse "",
+            if (place == null) "" else " output ",
+            place orelse "",
         });
     }
 
@@ -2155,8 +2175,20 @@ pub const TestOptions = struct {
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?TestOptions {
         var o: TestOptions = .{};
+        var cargo_profile: S = "";
+        var workspace_features = false;
         var rest: ArrayList(S) = .empty;
         for (args, 0..) |arg, i| {
+            if (i != 0 and std.mem.eql(u8, args[i - 1], "--cargo-profile")) {
+                if (cargo_profile.len != 0 or arg.len == 0 or arg[0] == '-') return null;
+                for (arg) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return null;
+                cargo_profile = arg;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--cargo-profile") and !expectsValue(args, i)) {
+                if (i + 1 == args.len) return null;
+                continue;
+            }
             if (i != 0 and std.mem.eql(u8, args[i - 1], "--limit")) {
                 if (o.limit != null) return null;
                 o.limit = fmt.parseInt(u32, arg, 10) catch return null;
@@ -2166,7 +2198,9 @@ pub const TestOptions = struct {
                 if (i + 1 == args.len) return null;
                 continue;
             }
-            const flag = if (std.mem.eql(u8, arg, "--rerun"))
+            const flag = if (std.mem.eql(u8, arg, "--workspace-features"))
+                &workspace_features
+            else if (std.mem.eql(u8, arg, "--rerun"))
                 &o.rerun
             else if (std.mem.eql(u8, arg, "--weak"))
                 &o.weak
@@ -2185,6 +2219,8 @@ pub const TestOptions = struct {
         }
         if (o.inventory and o.list) return null;
         o.build = BuildOptions.parse(rest.items) orelse return null;
+        o.build.workspace_features = workspace_features;
+        o.build.cargo_profile = cargo_profile;
         if (o.build.explain != null or o.build.profile != null) return null;
         if (!o.weak and o.limit != null) return null;
         if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null)) {
@@ -2374,6 +2410,8 @@ pub fn make(
         .from = from,
         .depth = .graph,
         .single_package = build_options.single_package,
+        .cargo_profile = build_options.cargo_profile,
+        .workspace_features = build_options.workspace_features,
         .tests = build_options.tests,
         .stored_macros = build_options.stored_macros,
         .until = build_options.until,
@@ -6653,4 +6691,24 @@ test "rust.check listing a harness leaves test walks for the first run" {
         try t.expectEqual(2, plan.record.tests.len);
         for (plan.record.tests) |row| try t.expectEqual(list, row.unread);
     }
+}
+
+test "project.test a named test profile and workspace features are separate from execution filters" {
+    const t = testing;
+    var arena = Arena.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed = (try TestOptions.parse(
+        a,
+        &.{ "--cargo-profile", "fast", "--workspace-features", "app", "--list" },
+    )) orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings("fast", parsed.build.cargo_profile);
+    try t.expect(parsed.list and parsed.build.workspace_features);
+    try t.expectEqualStrings("app", parsed.build.dir);
+    for ([_][]const S{
+        &.{"--cargo-profile"},
+        &.{ "--cargo-profile", "--list" },
+        &.{ "--cargo-profile", "dev", "--cargo-profile", "fast" },
+        &.{ "--workspace-features", "--workspace-features" },
+    }) |words| try t.expectEqual(null, try TestOptions.parse(a, words));
 }

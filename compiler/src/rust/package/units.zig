@@ -24,6 +24,7 @@ pub const Unit = struct {
     env: []const m.Env,
     /// Executor supplies output paths, compiler, jobs and DEP_* values.
     run_env: []const m.Env,
+    script_profile: ?@import("profile.zig").Script = null,
     dependencies: []const Dependency,
     build_script: ?usize,
     host: bool,
@@ -246,6 +247,7 @@ const Plan = struct {
             .cfgs = flags.items,
             .env = env.items,
             .run_env = if (build) try environment.planned(a, n, self.opts) else &.{},
+            .script_profile = if (build and self.opts.cargo_profile.len != 0) n.checks.script else null,
             .dependencies = deps.list.items,
             .metadata_sources = metadata.items,
             .build_script = script,

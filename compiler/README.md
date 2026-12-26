@@ -6,6 +6,14 @@ How the optimizer gets past LLVM: [the optimizer](/compiler/design/optimizer.md)
 
 ## Build and test
 
+For a Cargo workspace, `blaze test --cargo-profile NAME --workspace-features DIR` reads the named
+profile and its parents. Package overrides control assertions, overflow checks and the optimization
+level and debug information reported to build scripts. Tests use unwind on targets that support it.
+Blaze uses its own code generator and `--opt` settings. It does not reproduce rustc's codegen units.
+
+`--workspace-features` resolves features across workspace members and their test dependencies.
+Only the requested packages get test harnesses. You can use either option on its own.
+
 Use Zig 0.17.1. The build refuses other versions and says where to look.
 
 | Goal | Command, run in `compiler/` |

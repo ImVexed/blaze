@@ -1,4 +1,4 @@
-//! Which runtime checks a package is compiled with: `[profile.dev]` of the workspace's root manifest, and what it says
+//! Which runtime checks a package is compiled with, from the workspace profile and what it says
 //! for one package. Programs of build scripts and of macros do not take it. Their outputs are shared by all projects.
 const std = @import("std");
 const m = @import("model.zig");
@@ -21,7 +21,15 @@ const Key = enum {
     }
 };
 
+pub const Level = enum { @"0", @"1", @"2", @"3", s, z };
+pub const Script = struct {
+    level: Level = .@"0",
+    debug_info: bool = true,
+    release: bool = false,
+};
+
 pub const Checks = struct {
+    script: Script = .{},
     on: std.EnumArray(Key, bool) = .initFill(true),
     pub const none: Checks = .{ .on = .initFill(false) };
     pub const arithmetic: Checks = .{ .on = .init(.{ .@"overflow-checks" = true, .@"debug-assertions" = false }) };
@@ -34,8 +42,12 @@ pub const Checks = struct {
 
 pub const Rule = struct {
     of: union(enum) { all, others, one: struct { name: S, version: ?semver.Req } },
-    key: Key,
-    on: bool,
+    setting: union(enum) {
+        check: struct { key: Key, on: bool },
+        level: Level,
+        debug_info: bool,
+        release,
+    },
 };
 
 fn eq(x: S, y: S) bool {
@@ -43,23 +55,62 @@ fn eq(x: S, y: S) bool {
 }
 
 pub fn read(a: A, tables: []const toml.Table) ![]const Rule {
+    return named(a, tables, "dev");
+}
+
+/// A test profile inherits package overrides as well as the defaults. Apply
+/// parents before children within each rank of package selectors.
+pub fn named(a: A, tables: []const toml.Table, name: S) ![]const Rule {
+    var chain: std.ArrayList(S) = .empty;
+    var next = name;
+    while (true) {
+        for (chain.items) |seen| if (eq(seen, next)) return error.ManifestProfile;
+        try chain.append(a, next);
+        if (eq(next, "dev") or eq(next, "release")) break;
+        var parent: ?S = null;
+        for (tables) |t| {
+            if (t.path.len == 2 and eq(t.path[0], "profile") and eq(t.path[1], next))
+                parent = t.get("inherits");
+        }
+        next = parent orelse if (eq(next, "test")) "dev" else return error.ManifestProfile;
+    }
     var out: std.ArrayList(Rule) = .empty;
+    if (eq(next, "release")) {
+        try out.append(a, .{ .of = .all, .setting = .release });
+    }
+    while (chain.pop()) |current| try append(a, tables, current, &out);
+    return out.items;
+}
+
+fn append(a: A, tables: []const toml.Table, name: S, out: *std.ArrayList(Rule)) !void {
     for (tables) |t| {
-        if (t.path.len < 2 or !eq(t.path[0], "profile") or !eq(t.path[1], "dev")) continue;
+        if (t.path.len < 2 or !eq(t.path[0], "profile") or !eq(t.path[1], name)) continue;
         const one = t.path.len == 4 and eq(t.path[2], "package");
         if (t.path.len != 2 and !one) continue;
+        const scope: @FieldType(Rule, "of") = if (!one)
+            .all
+        else if (eq(t.path[3], "*"))
+            .others
+        else
+            try package(a, t.path[3]);
+        if (t.get("opt-level")) |v| {
+            const level = std.meta.stringToEnum(Level, v) orelse return error.ManifestProfile;
+            try out.append(a, .{ .of = scope, .setting = .{ .level = level } });
+        }
+        if (t.get("debug")) |v| {
+            const enabled = !eq(v, "false") and !eq(v, "0") and !eq(v, "none");
+            try out.append(a, .{ .of = scope, .setting = .{ .debug_info = enabled } });
+        }
         for (std.enums.values(Key)) |key| {
             const f = t.field(@tagName(key)) orelse continue;
             const on = !f.quoted and f.array == null and eq(f.value, "true");
             if (!on and (f.quoted or f.array != null or !eq(f.value, "false"))) return error.ManifestProfile;
             try out.append(a, .{
-                .of = if (!one) .all else if (eq(t.path[3], "*")) .others else try package(a, t.path[3]),
-                .key = key,
-                .on = on,
+                .of = scope,
+                .setting = .{ .check = .{ .key = key, .on = on } },
             });
         }
     }
-    return out.items;
 }
 
 /// `name`, `name@1.2` or `name:1.2`. A package named by its source's address is refused.
@@ -83,7 +134,15 @@ pub fn of(rules: []const Rule, p: m.Package, member: bool) !Checks {
                 .others => !member,
                 .one => |x| eq(x.name, p.name) and (x.version == null or x.version.?.matches(try .parse(p.version))),
             };
-            if (holds) out.on.set(r.key, r.on);
+            if (holds) switch (r.setting) {
+                .check => |x| out.on.set(x.key, x.on),
+                .level => |level| out.script.level = level,
+                .debug_info => |enabled| out.script.debug_info = enabled,
+                .release => {
+                    out = .none;
+                    out.script = .{ .level = .@"3", .debug_info = false, .release = true };
+                },
+            };
         }
     }
     return out;
