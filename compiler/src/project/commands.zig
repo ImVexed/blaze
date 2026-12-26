@@ -54,6 +54,7 @@ const heap = std.heap;
 const json = std.json;
 const meta = std.meta;
 const testing = std.testing;
+const process = std.process;
 
 const read_word = "read";
 const home_folder = ".blaze";
@@ -1876,8 +1877,9 @@ fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requ
         with_rows.build = o;
         return @import("weak.zig").run(a, io, with_rows, lease.pool, w);
     }
-    o.select = try passed.Filter.of(a, args);
-    const made = try make(a, io, try store(o), null, o, lease.pool, w);
+    // Inventory filters the names separately. Leave the walks in the saved graph until a test runs.
+    o.select = if (asked.list) passed.Filter.none else try passed.Filter.of(a, args);
+    const made = try make(a, io, try store(o), testLibrary(), o, lease.pool, w);
     defer made.leave(w, o.stays);
     if (made.status != 0) return made.status;
     var with_rows = asked;
@@ -2083,7 +2085,7 @@ fn unitOf(a: A, made: Made, file: S, tests: bool) !?*const project.Unit {
 }
 
 /// What a test program of `unit` is started with, which is part of why its tests may stay out.
-fn testEnvironment(a: A, io: Io, made: Made, unit: ?*const project.Unit) !std.process.Environ.Map {
+fn testEnvironment(a: A, io: Io, made: Made, unit: ?*const project.Unit) !process.Environ.Map {
     var env = try confined.environment(a);
     _ = try confined.programPaths(a, io, &env, made.started);
     if (unit) |u| for (u.package.env) |v| try env.put(v.name, v.value);
@@ -4629,7 +4631,7 @@ test "rust.check build writes a program for every target from any machine" {
             );
             continue;
         }
-        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        const got = try process.run(a, t.io, .{ .argv = &.{file} });
         try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
     }
     try tmp.dir.writeFile(t.io, .{
@@ -4861,7 +4863,7 @@ test "rust.check a program that uses std runs" {
     );
     try t.expectEqual(0, made.status);
     @import("../rust/flow/drops/audit.zig").allow(.states);
-    const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
+    const got = try process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
     try t.expectEqualStrings("", got.stderr);
     const neon = if (builtin.cpu.arch == .aarch64) "vpaddlq_u8 510\n" else "";
     try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
@@ -6602,5 +6604,53 @@ test "rust.world typed facts one forty-line function and a package cold and warm
             previous = text;
             past = .{ .key = past.key, .bytes = past.left orelse past.bytes };
         }
+    }
+}
+
+test "rust.check listing a harness leaves test walks for the first run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    if (os_fast.envVar("BLAZE_STD") == null) return error.SkipZigTest;
+    defer @import("../rust/flow/drops/audit.zig").allow(.states);
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'\n",
+    });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "src/lib.rs",
+        .data = "#[test] fn one() {} #[test] #[ignore] fn later() { panic!() }",
+    });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var live: Persistent = try .init(t.io);
+    defer live.deinit();
+    try live.loadTestLibrary(dir);
+    live.enter();
+    defer live.exit();
+    const file = try fs.path.join(a, &.{ dir, "target", "blaze", "deps", "sample-tests" });
+    const env: process.Environ.Map = .init(a);
+    for ([_]bool{ true, true, false }) |list| {
+        var events: Io.Writer.Allocating = .init(a);
+        var out: Io.Writer.Allocating = .init(a);
+        errdefer debug.print("{s}{s}", .{ out.written(), events.written() });
+        const options: TestOptions = .{
+            .build = .{ .dir = dir },
+            .list = list,
+            .inventory = !list,
+            .events = &events.writer,
+            .quiet = true,
+        };
+        try t.expectEqual(0, try runTests(t.io, options, &.{}, &out.writer));
+        try t.expectEqual(2, std.mem.count(u8, events.written(), "\"listed\""));
+        try t.expectEqual(@as(usize, if (list) 0 else 2), std.mem.count(u8, events.written(), "\"result\""));
+        const plan = (try passed.plan(a, t.io, file, &.{}, &env, false, dir, .build)) orelse return error.SkipZigTest;
+        try t.expectEqual(2, plan.record.tests.len);
+        for (plan.record.tests) |row| try t.expectEqual(list, row.unread);
     }
 }

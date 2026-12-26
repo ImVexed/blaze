@@ -154,7 +154,10 @@ fn rowsOf(a: A, old: Record, tests: []const footprint.Test, ignored: []const ?bo
 /// The words after `--`, if a test does the same with them as without. Others may give two tests one thread or show
 /// what they print.
 pub const Filter = struct {
-    words: []const S,
+    /// Listing needs every name and no walk. A run with no words takes every test.
+    pub const none: Filter = .{ .words = null, .exact = false };
+
+    words: ?[]const S,
     exact: bool,
 
     pub fn of(a: A, args: []const S) !?Filter {
@@ -174,8 +177,9 @@ pub const Filter = struct {
 
     /// As `filter_tests` of the library's `test`.
     pub fn takes(f: Filter, name: S) bool {
-        if (f.words.len == 0) return true;
-        for (f.words) |w| if (if (f.exact) mem.eql(u8, w, name) else mem.find(u8, name, w) != null) return true;
+        const words = f.words orelse return false;
+        if (words.len == 0) return true;
+        for (words) |w| if (if (f.exact) mem.eql(u8, w, name) else mem.find(u8, name, w) != null) return true;
         return false;
     }
 };
