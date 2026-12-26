@@ -2039,10 +2039,12 @@ pub fn Constraints(comptime Q: type) type {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
                     if (info.flags.phantom_data) return s.each(tr, v.args);
-                    for (info.variants) |variant| for (variant.fields) |f| {
-                        const field_ty = try fold.subst(s.ts, try s.q.typeOf(f), v.args);
-                        try s.autoField(tr, .of(.ty, try s.land(field_ty, .unknown)));
-                    };
+                    for (info.variants) |variant| {
+                        for (variant.fields) |f| {
+                            const field_ty = try fold.subst(s.ts, try s.q.typeOf(f), v.args);
+                            try s.autoField(tr, .of(.ty, try s.land(field_ty, .unknown)));
+                        }
+                    }
                 },
                 .coroutine => {
                     const captures = try s.captured(self);
