@@ -18,6 +18,8 @@ const Map = @import("../map.zig").Map;
 const ArrayList = std.ArrayList;
 const meta = std.meta;
 const debug = std.debug;
+const heap = std.heap;
+const mem = std.mem;
 
 /// What the crates that were read again say else. A crate comes after all that it uses.
 pub const Changes = struct {
@@ -191,7 +193,7 @@ fn token(old: *const Crate, new: *const Crate, v: tt.View, w: tt.View, i: u32, j
     const x, const y = .{ v.tokens.origin.at(i), w.tokens.origin.at(j) };
     inline for (comptime meta.fieldNames(@TypeOf(x))) |name| {
         // Where it stood says nothing in another crate.
-        if (comptime std.mem.eql(u8, name, "span") or std.mem.eql(u8, name, "context")) continue;
+        if (comptime mem.eql(u8, name, "span") or mem.eql(u8, name, "context")) continue;
         if (@field(x, name) != @field(y, name)) return false;
     }
     return marked(old, new, x.context, y.context);
@@ -311,7 +313,7 @@ pub fn same(comptime T: type, x: T, y: T) bool {
 }
 
 fn among(comptime name: []const u8) bool {
-    for (apart) |x| if (std.mem.eql(u8, x, name)) return true;
+    for (apart) |x| if (mem.eql(u8, x, name)) return true;
     return false;
 }
 
@@ -430,7 +432,7 @@ test "rust.names a crate that stays says the same as one that is read over what 
     const random = prng.random();
     var kept: [Sample.high.len][2]usize = @splat(@splat(0));
     for (0..150) |_| {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const symbols = try a.create(@import("../symbols.zig").Symbols);
@@ -480,6 +482,11 @@ test "rust.names a crate that stays keeps its imports after an edit below it" {
     const exported = "#[macro_export] " ++ make;
     const call = "low::make!();";
     for ([_]struct { S, S, S, bool }{
+        .{ one, "pub fn one<T>() {}", named, false },
+        .{ "pub fn one<T>() {}", "pub fn one<T,U>() {}", named, false },
+        .{ "pub fn one<T>() {}", "pub fn one<#[cfg(any())] T>() {}", named, false },
+        .{ exported ++ "one() {} } }", exported ++ "one() {} } ; () => {} }", call, false },
+        .{ exported ++ "one() {} } }", exported ++ "one () {} } }", call, false },
         // A glob gains or loses a name even when the importer never spells it.
         .{ one, two, glob, false },
         .{ two, one, glob, false },
@@ -498,7 +505,7 @@ test "rust.names a crate that stays keeps its imports after an edit below it" {
     }) |row| {
         const before, const after, const above, const stays = row;
         errdefer debug.print("{s} -> {s} under {s}\n", .{ before, after, above });
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        var arena: heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const symbols = try a.create(@import("../symbols.zig").Symbols);
@@ -524,7 +531,7 @@ test "rust.names a crate that stays keeps its imports after an edit below it" {
 
 test "rust.names imports depend on constructor access and the kind of a macro" {
     const t = std.testing;
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    var arena: heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(@import("../symbols.zig").Symbols);
@@ -545,4 +552,48 @@ test "rust.names imports depend on constructor access and the kind of a macro" {
         checked += 1;
     }
     try t.expectEqual(2, checked);
+}
+
+test "rust.names a change to the whole crate cannot stay local to its names" {
+    const t = std.testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    Sample.text = "pub fn one() {}";
+    const old = try Sample.crate(a, symbols, "low", 0, null, null);
+    try whole(old, old);
+    // Keep the name table fixed while varying one property at a time.
+    inline for (.{ "obligations", "unchecked_lints", "quotes", "lost", "procedural" }) |name| {
+        var new = old.*;
+        @field(new, name) = true;
+        try t.expectError(error.NotSpliced, whole(old, &new));
+        try t.expectError(error.NotSpliced, whole(&new, old));
+    }
+    var changed = old.*;
+    changed.included[0] ^= 1;
+    try t.expectError(error.NotSpliced, whole(old, &changed));
+    changed = old.*;
+    changed.table.prelude = old.table.root;
+    try t.expectError(error.NotSpliced, whole(old, &changed));
+    try t.expectError(error.NotSpliced, whole(&changed, old));
+    try t.expectError(error.NotSpliced, whole(&changed, &changed));
+    inline for (.{ "langs", "diagnostics", "given_traits", "loaded", "remembers" }) |name| {
+        var new = old.*;
+        const list = &@field(new, name);
+        list.* = try list.clone(a);
+        try list.append(a, mem.zeroes(@TypeOf(list.items[0])));
+        try t.expectError(error.NotSpliced, whole(old, &new));
+    }
+    for ([_][]const u8{ "pub use unknown::one;", "#![no_std] pub fn one() {}" }) |text| {
+        errdefer debug.print("{s}\n", .{text});
+        Sample.text = text;
+        const new = try Sample.crate(a, symbols, "low", 0, null, old);
+        try t.expectError(error.NotSpliced, whole(old, new));
+    }
+    Sample.text = "#![feature(staged_api)]";
+    const staged = try Sample.crate(a, symbols, "low", 0, null, null);
+    try t.expectEqual(0, staged.faults().len);
+    try t.expectError(error.NotSpliced, whole(staged, staged));
 }
