@@ -468,3 +468,81 @@ test "rust.names a crate that stays says the same as one that is read over what 
         try t.expect(n[1] > 60);
     }
 }
+
+test "rust.names a crate that stays keeps its imports after an edit below it" {
+    const t = std.testing;
+    const S = []const u8;
+    const glob = "pub use low::*;";
+    const one = "pub fn one() {}";
+    const two = one ++ " pub fn two() {}";
+    const named = "pub use low::one;";
+    const make = "macro_rules! make { () => { pub fn ";
+    const exported = "#[macro_export] " ++ make;
+    const call = "low::make!();";
+    for ([_]struct { S, S, S, bool }{
+        // A glob gains or loses a name even when the importer never spells it.
+        .{ one, two, glob, false },
+        .{ two, one, glob, false },
+        .{ one, two, named, true },
+        .{ one, one ++ " fn two() {}", "pub use low::one; fn two() {}", true },
+        .{ one, "pub fn one() { pub fn two() {} }", "pub use low::one; fn two() {}", true },
+        .{ "pub fn one<T>() {}", "pub fn one<const T:usize>() {}", named, false },
+        .{ "pub struct One;", "pub struct One(pub u8);", "pub use low::One;", false },
+        .{ exported ++ "one() {} } }", exported ++ "two() {} } }", call, false },
+        .{
+            exported ++ "one() {} } }",
+            "#[macro_export(local_inner_macros)] " ++ make ++ "one() {} } }",
+            call,
+            false,
+        },
+    }) |row| {
+        const before, const after, const above, const stays = row;
+        errdefer debug.print("{s} -> {s} under {s}\n", .{ before, after, above });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(@import("../symbols.zig").Symbols);
+        try symbols.init(a);
+        Sample.text = before;
+        const old = try Sample.crate(a, symbols, "low", 0, null, null);
+        Sample.text = above;
+        const high = try Sample.crate(a, symbols, "high", 1, old, null);
+        Sample.text = after;
+        const new = try Sample.crate(a, symbols, "low", 0, null, old);
+        var changes: Changes = .{ .a = a };
+        try t.expectEqual(0, old.faults().len);
+        try t.expectEqual(0, high.faults().len);
+        try changes.add(old, new, &.{high});
+        old.* = new.*;
+        try t.expectEqual(stays, changes.stays(high, try .of(a, high)));
+        Sample.text = above;
+        const fresh = try Sample.crate(a, symbols, "high", 1, old, null);
+        try t.expectEqual(0, fresh.faults().len);
+        if (stays) try Sample.expectSame(high, fresh);
+    }
+}
+
+test "rust.names imports depend on constructor access and the kind of a macro" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    Sample.text = "pub struct One; #[macro_export] macro_rules! make { () => {} }";
+    const old = try Sample.crate(a, symbols, "low", 0, null, null);
+    const new = try Sample.crate(a, symbols, "low", 0, null, old);
+    // Hold the tokens and attributes fixed to test what the import table contributes on its own.
+    var checked: usize = 0;
+    for (old.rows.items(.kind), 0..) |kind, i| {
+        const d: Def = .{ .crate = 0, .index = @intCast(i) };
+        switch (kind) {
+            .constructor => try new.table.sealed_ctors.put(a, d, {}),
+            .macro => try new.table.sorts.put(a, d, .both),
+            else => continue,
+        }
+        try t.expectEqual(false, try alike(old, new, d));
+        checked += 1;
+    }
+    try t.expectEqual(2, checked);
+}
