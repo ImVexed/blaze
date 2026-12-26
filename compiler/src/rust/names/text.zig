@@ -65,7 +65,14 @@ pub const Text = struct {
     /// Two files with the same have each token, each line and each column at the same place. `starts` are those of its
     /// tokens.
     pub fn tokensOf(t: *const Text, starts: anytype) u128 {
-        return digestOf(&.{ mem.asBytes(&t.len), mem.sliceAsBytes(t.lines), mem.sliceAsBytes(t.rest), starts.bytes() });
+        // The same bytes can encode packed distances or full offsets.
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        const shape = [_]u32{ t.len, @intCast(t.lines.len), @intCast(t.rest.len), starts.n, starts.far };
+        h.update(mem.sliceAsBytes(&shape));
+        h.update(mem.sliceAsBytes(t.lines));
+        h.update(mem.sliceAsBytes(t.rest));
+        h.update(starts.bytes());
+        return mem.readInt(u128, h.finalResult()[0..16], .little);
     }
 
     /// How many of `list`, which rises, are at most `at`.
@@ -172,4 +179,18 @@ test "rust.names the text of a file gives the line and column of any offset" {
     try t.expectEqualStrings("four", try text.read(t.allocator, Again.read));
     text.len = 5;
     try t.expectError(error.SourceChanged, text.read(t.allocator, Again.read));
+}
+
+test "rust.names identical bytes can describe different token positions" {
+    if (@import("builtin").cpu.arch.endian() != .little) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Near = @import("../../store/near.zig").Near;
+    const narrow = try Near.of(a, &.{ 0, 1, 2, 3 });
+    const wide = try Near.of(a, &.{ 0, 65536, 196610 });
+    try t.expectEqualSlices(u8, narrow.bytes(), wide.bytes());
+    const file: Text = .{ .file = "lib.rs", .len = 196610, .lines = &.{0}, .rest = &.{} };
+    try t.expect(file.tokensOf(narrow) != file.tokensOf(wide));
 }

@@ -930,11 +930,10 @@ pub const Kept = struct {
                     add(&h, observed);
                     if (!observed) continue;
                 }
-                add(&h, .{ text.lines, text.rest, text.len });
+                add(&h, src.tokens.starts != null);
                 if (src.tokens.starts) |starts| {
-                    add(&h, starts.len());
-                    for (0..starts.len()) |j| add(&h, starts.at(@intCast(j)));
-                }
+                    add(&h, text.tokens orelse text.tokensOf(starts));
+                } else add(&h, .{ text.lines, text.rest, text.len });
             }
         }
         const flags: u128 = if (scoped) 3 else @intFromBool(positions);
