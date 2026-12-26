@@ -44,12 +44,12 @@ pub const Renewal = struct {
     around: ArrayList(Def) = .empty,
     /// Crates that were read again.
     crates: ArrayList(ids.Crate) = .empty,
-    /// So many definitions can the crates still have that are read again. Each later build reads them once more, for
-    /// only a build that reads all leaves a new image.
+    /// Space for definitions in the crates read again.
     room: usize,
-    /// A spliced buffer has new tokens appended out of order. It cannot be spliced again.
-    spliced: bool = false,
     scanned: usize = 0,
+    /// Keep the old image for position changes alone. Only a new body
+    /// justifies keeping a buffer that must be reread on its next edit.
+    has_position_only_splice: bool = false,
 
     pub fn init(
         a: A,
@@ -148,7 +148,6 @@ pub const Renewal = struct {
         const works = splice.look(r.a, a, c, program, written, changed.items) catch |err|
             return if (err == error.NotSpliced) r.again(c) else err;
         const macros = try plan.answering(r.a, plan.built, unit);
-        r.spliced = true;
         try r.take(c, try splice.into(r.a, scratch, @constCast(c), program, macros, changed.items, works));
         return c;
     }
@@ -159,6 +158,7 @@ pub const Renewal = struct {
     }
 
     fn take(r: *Renewal, c: *const Crate, out: splice.Out) !void {
+        if (out.functions.len == 0) r.has_position_only_splice = true;
         const db = r.db;
         const id = @backingInt(c.options.id);
         if (c.rows.len > db.room(id)) return no("too many definitions are new since the image was written");

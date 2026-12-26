@@ -377,6 +377,7 @@ pub fn look(
     var names: AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
     for (changed, works) |file, *w| {
         const text = c.texts.getPtr(file.buffer) orelse return no("the file was not read as a source");
+        if (text.spliced) return no("the buffer already has tokens out of order");
         if (text.fixed) return no("something read the text of the file, and not only its tokens");
         const old = c.view(file.buffer);
         // As `files.zig` reads it, or `include!`.
@@ -502,6 +503,7 @@ pub fn into(
     var around: ArrayList(Def) = .empty;
     for (changed, works) |file, *w| {
         w.start = try grow(keep, a, c, c.view(file.buffer), w.new, file.src, w.edits);
+        w.text.spliced = true;
         c.texts.getPtr(file.buffer).?.* = w.text;
     }
     // Any body can name a new function.

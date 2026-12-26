@@ -23,6 +23,9 @@ pub const Text = struct {
     part: bool = false,
     /// For `splice.zig`: no edit can be put in, and what its comments on items say.
     fixed: bool = false,
+    /// A refreshed image can keep a buffer with tokens appended out of order.
+    /// The next edit of this buffer must read the crate again.
+    spliced: bool = false,
     docs: u64 = 0,
     /// `tokensOf`, once the crate comes out of an image. Null for a file that an edit gave another text.
     tokens: ?u128 = null,

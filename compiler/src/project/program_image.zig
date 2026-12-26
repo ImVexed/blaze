@@ -254,7 +254,7 @@ pub const Program = struct {
             }
         }
         for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
-        const refresh = r.crates.items.len != 0 and !r.spliced;
+        const refresh = r.crates.items.len != 0 and !r.has_position_only_splice;
         if (refresh) {
             // Keep the readers of untouched files as well as the new reads. The next edit
             // needs both, including the crates that looked for a file and did not find it.
@@ -3561,6 +3561,49 @@ test "rust.reuse only the crate that read a changed source searches its buffers"
             try t.expectEqual(@as(?usize, 1), again.edited);
             try t.expectEqual(0, again.again);
             try t.expectEqual(1, again.scanned);
+        }
+    }
+}
+
+test "rust.reuse a crate read alongside a body edit stays read on the next landing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    const lib = "mod part; pub fn f()->i32 {part::n()}";
+    const new = "pub struct Wrap(pub i32); mod part; pub fn f()->i32 {Wrap(part::n()).0}";
+    const first = "fn main() {} fn start(x:i32)->i32 {app::f() ^ x}";
+    const edit = "fn main() {} fn start(x:i32)->i32 {app::f() | x}";
+    const Row = struct { lib: S, main: S, n: u8 };
+    for ([_]Row{
+        .{ .lib = lib, .main = first, .n = 1 },
+        .{ .lib = new, .main = edit, .n = 1 },
+        .{ .lib = new, .main = edit, .n = 2 },
+        .{ .lib = new, .main = first, .n = 2 },
+        .{ .lib = lib, .main = edit, .n = 3 },
+    }, 0..) |row, i| {
+        if (i != 2) {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = row.lib });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = row.main });
+        }
+        if (i != 1 and i != 3) try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/part.rs",
+            .data = try fmt.allocPrint(a, "pub fn n()->i32 {{{d}}}", .{row.n}),
+        });
+        const whole = try rig.run(a, false, true);
+        const kept_ = try rig.run(a, true, true);
+        errdefer debug.print("edit {d}: {s}\n{s}{s}", .{ i, kept_.whole, whole.text, kept_.text });
+        try t.expect(!whole.faults and !kept_.faults);
+        try t.expectEqualSlices(u8, whole.code, kept_.code);
+        try t.expectEqualStrings(whole.data, kept_.data);
+        if (i == 1 or i == 2) {
+            try t.expectEqual(@as(?usize, 1), kept_.edited);
+            try t.expectEqual(@as(usize, if (i == 1) 1 else 0), kept_.again);
         }
     }
 }
