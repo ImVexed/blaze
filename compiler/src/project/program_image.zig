@@ -551,6 +551,8 @@ const Rig = struct {
     lanes: u32,
     app: S = "app",
     archives: []const mono.Archive = &.{},
+    /// Links what the root exports, and not `start`.
+    library: bool = false,
     /// By file and row, the body that `mono.Product.standing` said to be there, in lasting numbers.
     stood: *std.AutoHashMapUnmanaged(struct { [32]u8, u32 }, u64),
 
@@ -746,7 +748,11 @@ const Rig = struct {
     fn make(rig: Rig, a: A, mem: A, db: *session.Database, root: *const names.Crate, by: ?*Program, said: *Said) !void {
         var product: mono.Product = .{
             .archives = rig.archives,
-            .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
+            .library = rig.library,
+            .roots = if (rig.library)
+                &.{}
+            else
+                &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }},
         };
         var shelf: ?@import("instances.zig").Shelf = if (by) |x|
             .{ .io = t.io, .home = rig.root, .own = &x.own, .maps = &x.maps }
@@ -799,7 +805,7 @@ const Rig = struct {
             };
             try meta.Child(@TypeOf(shelf)).close(x, mem, &product);
             // What comes next needs nothing of what the walk left.
-            try t.expectEqual(0, shelf.?.room.capacity());
+            if (!rig.library) try t.expectEqual(0, shelf.?.room.capacity());
             try rig.native(a, mem, &product);
             if (product.standing) |s| {
                 said.about = s.file;
@@ -1443,7 +1449,12 @@ test "rust.reuse a build follows the last program" {
         // Nobody keeps a function with a value that follows from a line, or the program with it, and an edit above that
         // line can change a static.
         .{ .lib = .{ .a = "both(3, N)", .b = "both(3, W)", .rest = line }, .grown = true },
+        // The build before read the crate again in an image, where definitions keep their numbers. Now the package is
+        // read, and their numbers follow the text.
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, W)", .rest = line }, .grown = true },
+        .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, W)", .rest = line } },
+        .{ .lib = .{ .a = "\n\n\nboth(3, N)", .b = "both(3, W)", .rest = line } },
+        .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, W)", .rest = line } },
         .{ .lib = .{ .a = "\nboth(4, N)", .b = "both(3, V)", .rest = line } },
         .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, V)", .rest = line } },
         .{ .lib = .{ .a = "\n\nboth(4, N)", .b = "both(3, *P)", .rest = line } },
@@ -1801,12 +1812,13 @@ test "rust.reuse exported functions come in the order of the text, whichever of 
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const rig: Rig = try .init(a, tmp.dir, 2);
+    var rig: Rig = try .init(a, tmp.dir, 2);
+    rig.library = true;
     defer rig.pool.deinit();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "pub fn one()->i32 {1}" });
-    const first = "#[no_mangle] pub fn first(x:i32)->i32 {x} ";
-    const second = "#[no_mangle] pub fn second(x:i32)->i32 {start(x)} ";
-    const third = "#[no_mangle] pub fn third(_x:i32)->i32 {3} ";
+    const first = "#[no_mangle] pub extern \"C\" fn first(x:i32)->i32 {x} ";
+    const second = "#[no_mangle] pub extern \"C\" fn second(_x:i32)->i32 {2} ";
+    const third = "#[no_mangle] pub extern \"C\" fn third(_x:i32)->i32 {3} ";
     for ([_]S{
         first ++ third,
         first ++ second ++ third,
