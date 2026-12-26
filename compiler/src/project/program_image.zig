@@ -77,8 +77,17 @@ fn most(bodies: usize) usize {
 const methods_ahead = 32;
 
 pub const Program = struct {
-    /// The key of the record of this check.
-    key: [32]u8,
+    /// Only the latest plan in a record's slot has a comparison for the next check.
+    pub const Record = struct {
+        key: [32]u8,
+        slot: u16,
+
+        pub fn of(record: *const Settled) Record {
+            return .{ .key = record.key, .slot = record.slot };
+        }
+    };
+
+    record: Record,
     /// What was edited since the last check without a fault. Null where nobody knows all of it: no image is used then.
     compared: ?Settled.Compared,
     /// Why nobody knows it.
@@ -139,7 +148,7 @@ pub const Program = struct {
         var h = std.crypto.hash.Blake3.init(.{});
         h.update("program 3");
         h.update(&sources.library);
-        h.update(&p.key);
+        h.update(&p.record.key);
         const under: [2]u64 = .{
             lower.identity(),
             if (l.dependencies) |d| (d.names orelse return null).identity() else 0,
@@ -147,7 +156,7 @@ pub const Program = struct {
         h.update(dense.one(&under));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
-        place.kind = .program;
+        place.kind = .{ .program = p.record.slot };
         return place;
     }
 
@@ -686,7 +695,7 @@ const Rig = struct {
             null;
         // Its own record, as in a build.
         const lines: ?@import("settled.zig").Programs = if (building) .{} else null;
-        var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
+        var program: Program = .{ .record = .of(&record), .compared = compared, .witness = &witness };
         defer program.close();
         if (keeping) options.program = &program;
         var p = ready.open(mem, &l, t.io, options, &witness) catch |err|
@@ -1236,7 +1245,12 @@ test "rust.reuse an image stays when a build finds out more about the library, a
     for ([_]Row{
         .{ .lib = "pub fn f(x:i32)->i32 {x}", .edited = null, .grew = true },
         // Nobody read the names of the dependency before.
-        .{ .lib = "pub fn f(x:i32)->i32 {let one_more=dep::one(); one_more}", .edited = null, .grew = true },
+        .{
+            .lib = "pub fn f(x:i32)->i32 {let one_more=dep::one(); one_more}",
+            .edited = null,
+            .whole = "an edited body names a crate that nothing named before",
+            .grew = true,
+        },
         // The next image has all names of this program, also those that this one does not.
         .{ .lib = "pub fn f(x:i32)->i32 {let another=dep::two(); another}", .edited = 1, .grew = true },
         .{ .lib = "pub fn f(x:i32)->i32 {let the_last=x; the_last}", .edited = 1, .grew = false },
@@ -3616,5 +3630,70 @@ fn mixedEdits(edit: S, changed: usize) !void {
             try t.expectEqual(@as(?usize, if (i == 1) changed else 1), kept_.edited);
             try t.expectEqual(@as(usize, if (i == 1) 1 else 0), kept_.again);
         }
+    }
+}
+
+test "rust.reuse a changed plan replaces the previous image of the same program" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }",
+    });
+    const manifest = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n";
+    const dep = "[dependencies]\ndep={path='../src/dep-1.0.0'}\n";
+    const Revision = struct { plan: ?S = null, body: S, collect: bool = false };
+    for ([_]Revision{
+        .{ .plan = manifest ++ dep, .body = "dep::one()" },
+        .{ .plan = manifest, .body = "x" },
+        .{ .body = "3" },
+        .{ .plan = manifest ++ dep, .body = "dep::two()" },
+        .{ .body = "dep::one()" },
+        .{ .body = "let _ = dep::one(); x", .collect = true },
+        .{ .body = "dep::two()" },
+    }) |step| {
+        if (step.collect) {
+            const gc = @import("../store/gc.zig");
+            // Collect only images. The instances and checked bodies stay for the next edit.
+            const path = "home/" ++ @import("image_room.zig").place;
+            const isolated = comptime "isolated/" ++ fs.path.basename(path);
+            try tmp.dir.createDirPath(t.io, "isolated");
+            try tmp.dir.renamePreserve(path, tmp.dir, isolated, t.io);
+            const root = try fs.path.join(a, &.{ rig.root, "isolated" });
+            const cfg: gc.Config = .{ .max_bytes = 0, .min_age_secs = 0, .reserve_free = 0 };
+            try t.expectEqual(1, (try gc.run(a, t.io, root, cfg, .live)).reclaimed_entries);
+            try tmp.dir.renamePreserve(isolated, tmp.dir, path, t.io);
+        }
+        if (step.plan) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = data });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "pub fn f(x:i32)->i32 {{{s}}}", .{step.body}),
+        });
+        const whole = try rig.run(a, false, true);
+        const saved = try rig.run(a, true, true);
+        try t.expect(!whole.faults and saved.refused == null);
+        try t.expectEqualStrings(whole.text, saved.text);
+        try t.expectEqualSlices(u8, whole.code, saved.code);
+        try t.expectEqualStrings(whole.data, saved.data);
+        if (step.collect) try t.expectEqual(null, saved.edited);
+        if (!step.collect and step.plan == null) {
+            errdefer debug.print("body {s}: {s}\n", .{ step.body, saved.whole });
+            try t.expectEqual(@as(?usize, 1), saved.edited);
+        }
+        const images = try tmp.dir.openDir(t.io, "home/" ++ @import("image_room.zig").place, .{ .iterate = true });
+        defer images.close(t.io);
+        var it = images.iterate();
+        var count: usize = 0;
+        while (try it.next(t.io)) |e| {
+            if (std.mem.endsWith(u8, e.name, ".program")) count += 1;
+        }
+        try t.expectEqual(1, count);
     }
 }

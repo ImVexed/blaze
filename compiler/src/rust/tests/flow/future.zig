@@ -339,6 +339,35 @@ test "rust.flow coroutine is Send when what it holds across a suspension is" {
     }});
 }
 
+test "rust.flow a deep field of a wrapped future must satisfy its own auto trait bounds" {
+    const defs = tasks ++ kinds ++
+        \\ trait Key { type Value; }
+        \\ struct Id<T>(T);
+        \\ impl<T:'static> Key for Id<T> { type Value=T; }
+        \\ struct Data<P:Key>(P::Value);
+        \\ struct Layer<T>(T);
+        \\ fn spawn<F:Future+Send+'static>(_:F) {}
+        \\ fn wrap<T>(f:impl Future<Output=T>)->impl Future<Output=T> { async move {f.await} }
+        \\ async fn worker(x:Owned) {}
+    ;
+    const layers =
+        \\ type Eight<T>=Layer<Layer<Layer<Layer<Layer<Layer<Layer<Layer<T>>>>>>>>;
+        \\ type Deep<T>=Eight<Eight<Eight<Eight<Eight<Eight<T>>>>>>;
+    ;
+    const owned = defs ++ layers ++ " struct Owned(Deep<Data<Id<&'static u8>>>);";
+    const call = "fn f(x:Owned){spawn(wrap(worker(x)))}";
+    const local = defs ++ layers ++ " struct Owned(Deep<Data<Id<N>>>);";
+    const specific = owned ++ " struct Only<T>(*const T); unsafe impl<T:'static> Send for Only<T>{}";
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ call ++ owned, 0 },
+        .{ "fn f(x:Owned){spawn(async move {use_(x)})}" ++ local, 277 },
+        .{ "fn f(x:Deep<Only<&'static u8>>){send(x)}" ++ specific, 0 },
+        .{ "fn f(x:Deep<Only<&u8>>){send(x)}" ++ specific, 1 },
+        .{ "fn f(x:&Owned){spawn(wrap(borrow(x)))} async fn borrow(x:&Owned){}" ++ owned, 1 },
+        .{ "fn f(){let x=1u8; spawn(wrap(borrow(&x)))} async fn borrow(x:&u8){}" ++ owned, 597 },
+    });
+}
+
 test "rust.flow coroutine is Send for the lifetimes that it captured" {
     const impls =
         \\ struct Iv<L,T>(*const u8,fn(L)->L,fn(T)->T); unsafe impl<L> Send for Iv<L,L>{} struct St<T>(*const u8,T); unsafe impl Send for St<&'static u8>{}

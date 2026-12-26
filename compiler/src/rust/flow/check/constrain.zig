@@ -205,6 +205,7 @@ pub fn Constraints(comptime Q: type) type {
         records: IdMap(Callee, ?Record) = .empty,
         sealed: bool = false,
         autos: [2]IdMap(T, bool) = @splat(.empty),
+        fields_due: ArrayList(T) = .empty,
         /// Structs whose fields `implied` has read.
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
@@ -1509,6 +1510,7 @@ pub fn Constraints(comptime Q: type) type {
             // Without an impl the proof is one of the language, and `trait` says of those only what they relate.
             if (!(try s.q.trait(tr)).flags.auto and try s.picked(tr, args) == null) return false;
             try s.trait(tr, args, 0);
+            try s.proveFields(0, 0);
             return !s.vague and
                 s.hard.items.len +
                     s.returned.items.len +
@@ -1779,6 +1781,18 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn prove(s: *S, pred: T, depth: usize) anyerror!void {
+            const start = s.fields_due.items.len;
+            try s.proveOne(pred, depth);
+            try s.proveFields(start, depth);
+        }
+
+        /// An auto trait on an aggregate asks the same question of its fields. Keep the depth
+        /// of the enclosing impls. Each new goal spends fuel in proveOne, which also closes cycles.
+        fn proveFields(s: *S, start: usize, depth: usize) !void {
+            while (s.fields_due.items.len > start) try s.proveOne(s.fields_due.pop().?, depth);
+        }
+
+        fn proveOne(s: *S, pred: T, depth: usize) anyerror!void {
             if (s.outlives_only and !outlives.is(s.ts, pred)) return;
             if ((try s.goals.getOrPut(s.a, .{ .pred = pred, .thorough = @intFromBool(s.thorough) })).found_existing) {
                 return;
@@ -1862,7 +1876,7 @@ pub fn Constraints(comptime Q: type) type {
             const items = s.ts.items(args);
             const self = items[0].term();
             const lang = s.q.langOf(tr);
-            if (lang != null and lang.? == .sized) return s.sized(self, 0);
+            if (lang != null and lang.? == .sized) return s.sized(self);
             if (outlives.indifferent(lang)) return;
             const erased = try s.erase(args);
             const written = try s.find(s.env, .is_trait, tr, erased);
@@ -1936,32 +1950,36 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         /// A projection declared `?Sized` can have a size for some lifetimes only.
-        fn sized(s: *S, t: T, depth: usize) anyerror!void {
-            // The last field of a type without a projection can have one, by an impl that answers for a debt.
-            if (!s.thorough and (!s.ts.flags(t).has_alias or try s.quiet(t))) return;
-            if (depth == max_depth) return s.lose(&.{t});
-            switch (s.ts.get(t)) {
-                .alias => {
-                    const tr = s.q.lang(.sized) orelse return;
-                    const args = try s.ts.list(&.{.of(.ty, t)});
-                    const erased = try s.erase(args);
-                    if (try s.find(try s.own(t), .is_trait, tr, erased) != .nothing) return;
-                    switch (try s.find(s.env, .is_trait, tr, erased)) {
-                        .one => |p| try s.equate(s.ts.get(p).is_trait.args, args),
-                        .several => try s.lose(&.{args}),
-                        .nothing => {},
-                    }
-                },
-                .tuple => |v| {
-                    const elems = s.ts.items(v.elems);
-                    if (elems.len != 0) try s.sized(elems[elems.len - 1].term(), depth + 1);
-                },
-                .adt => |v| {
-                    const info = try s.q.adt(v.def);
-                    if (info.kind != .struct_ or info.variants[0].fields.len == 0) return;
-                    try s.sized(try s.field(t, 0, @intCast(info.variants[0].fields.len - 1), null), depth + 1);
-                },
-                else => {},
+        fn sized(s: *S, start: T) anyerror!void {
+            // Only the last field can be unsized. A projection there can depend on an impl's lifetimes.
+            var t = start;
+            while (s.thorough or (s.ts.flags(t).has_alias and !try s.quiet(t))) {
+                try s.spend();
+                t = switch (s.ts.get(t)) {
+                    .alias => {
+                        const tr = s.q.lang(.sized) orelse return;
+                        const args = try s.ts.list(&.{.of(.ty, t)});
+                        const erased = try s.erase(args);
+                        if (try s.find(try s.own(t), .is_trait, tr, erased) != .nothing) return;
+                        switch (try s.find(s.env, .is_trait, tr, erased)) {
+                            .one => |p| try s.equate(s.ts.get(p).is_trait.args, args),
+                            .several => try s.lose(&.{args}),
+                            .nothing => {},
+                        }
+                        return;
+                    },
+                    .tuple => |v| last: {
+                        const elems = s.ts.items(v.elems);
+                        if (elems.len == 0) return;
+                        break :last elems[elems.len - 1].term();
+                    },
+                    .adt => |v| last: {
+                        const info = try s.q.adt(v.def);
+                        if (info.kind != .struct_ or info.variants[0].fields.len == 0) return;
+                        break :last try s.field(t, 0, @intCast(info.variants[0].fields.len - 1), null);
+                    },
+                    else => return,
+                };
             }
         }
 
@@ -2012,41 +2030,38 @@ pub fn Constraints(comptime Q: type) type {
                 if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return;
                 const given = try query.front(s.q, s.ts, alias.def, alias.args);
                 const concrete = try fold.subst(s.ts, try s.q.revealed(alias.def), given);
-                if (s.ts.tag(concrete) == .coroutine) return s.heldAuto(tr, concrete, 0, depth, true);
-                if (!outlives.mentions(s.ts, concrete)) try s.each(tr, try s.ts.list(&.{.of(.ty, concrete)}), depth);
+                if (s.ts.tag(concrete) == .coroutine) return s.heldAuto(tr, concrete, 0, true);
+                if (!outlives.mentions(s.ts, concrete)) try s.autoField(tr, .of(.ty, concrete));
                 return;
             }
             if (try s.select(tr, args, depth) != null) return;
             switch (s.ts.get(self)) {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
-                    if (info.flags.phantom_data) return s.each(tr, v.args, depth);
-                    for (info.variants) |variant| for (variant.fields) |f|
-                        try s.each(
-                            tr,
-                            try s.ts.list(&.{.of(
-                                .ty,
-                                try s.land(try fold.subst(s.ts, try s.q.typeOf(f), v.args), .unknown),
-                            )}),
-                            depth,
-                        );
+                    if (info.flags.phantom_data) return s.each(tr, v.args);
+                    for (info.variants) |variant| {
+                        for (variant.fields) |f| {
+                            const field_ty = try fold.subst(s.ts, try s.q.typeOf(f), v.args);
+                            try s.autoField(tr, .of(.ty, try s.land(field_ty, .unknown)));
+                        }
+                    }
                 },
                 .coroutine => {
                     const captures = try s.captured(self);
-                    try s.each(tr, captures, depth);
-                    try s.heldAuto(tr, self, s.ts.items(captures).len, depth, proved);
+                    try s.each(tr, captures);
+                    try s.heldAuto(tr, self, s.ts.items(captures).len, proved);
                 },
-                .closure, .coroutine_closure => try s.each(tr, try s.captured(self), depth),
-                .tuple => |v| try s.each(tr, v.elems, depth),
-                inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), depth),
-                inline .pattern, .ref, .ptr => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
+                .closure, .coroutine_closure => try s.each(tr, try s.captured(self)),
+                .tuple => |v| try s.each(tr, v.elems),
+                inline .slice, .array => |v| try s.autoField(tr, .of(.ty, v.elem)),
+                inline .pattern, .ref, .ptr => |v| try s.autoField(tr, .of(.ty, v.ty)),
                 else => if (!proved) try s.lose(&.{args}),
             }
         }
 
         // A caller cannot choose lifetimes for a suspended local. A type without
         // any can still use an impl whose bounds refer to the lifetimes of its fields.
-        fn heldAuto(s: *S, tr: Def, task: T, skip: usize, depth: usize, proved: bool) !void {
+        fn heldAuto(s: *S, tr: Def, task: T, skip: usize, proved: bool) !void {
             std.debug.assert(s.ts.tag(task) == .coroutine);
             const v = s.ts.get(task).coroutine;
             const list = try fold.subst(s.ts, try s.q.held(v.def), v.args);
@@ -2054,15 +2069,20 @@ pub fn Constraints(comptime Q: type) type {
             const proof = s.auto();
             for (s.ts.items(list)[skip..]) |arg| {
                 if (!outlives.mentions(s.ts, arg.term())) {
-                    try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
+                    try s.autoField(tr, arg);
                 } else if (!proved and !try proof.holds(tr, try s.erase(arg.term()), 0)) return error.GapOutlives;
             }
         }
 
-        fn each(s: *S, tr: Def, list: T, depth: usize) !void {
+        fn each(s: *S, tr: Def, list: T) !void {
             for (s.ts.items(list)) |arg| {
-                if (arg.sort == .ty) try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
+                if (arg.sort == .ty) try s.autoField(tr, arg);
             }
+        }
+
+        fn autoField(s: *S, tr: Def, arg: Arg) !void {
+            const goal = try s.ts.traitGoal(tr, try s.ts.list(&.{arg}));
+            try s.fields_due.append(s.a, goal);
         }
 
         /// The value of a projection, or itself when nothing more is known.
@@ -3639,7 +3659,7 @@ pub fn Constraints(comptime Q: type) type {
             const sizes = s.q.lang(.sized);
             var owed: IdMap(T, void) = .empty;
             for (s.locals, s.b.locals) |t, l| {
-                try s.sized(t, 0);
+                try s.sized(t);
                 // Its well-formedness gives the lifetimes that the projections in its fields ask for. What is paid
                 // names no lifetime, so two locals of one type pay the same.
                 if (s.paid != null and !(try owed.getOrPut(s.a, l.ty)).found_existing) {

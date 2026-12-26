@@ -104,7 +104,7 @@ pub const Place = struct {
     key: heap_image.Key,
     /// Who takes the room, `image_room.builder`.
     owner: u64,
-    kind: enum { names, library, below, dependencies, program } = .names,
+    kind: union(enum) { names, library, below, dependencies, program: u16 } = .names,
 
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
     /// before the library is read, so what changes meanwhile has another key at the next build.
@@ -146,6 +146,12 @@ pub const Place = struct {
     pub const Name = struct { bytes: [80]u8 = undefined };
 
     pub fn name(p: Place, buf: *Name) S {
+        // A change of plan replaces the program in this slot. The header still checks its full key.
+        if (p.kind == .program) {
+            return std.fmt.bufPrint(&buf.bytes, "{x}-{x}" ++ @import("../store/image_files.zig").program, .{
+                sources.library, p.kind.program,
+            }) catch unreachable;
+        }
         return std.fmt.bufPrint(&buf.bytes, "{x}.{t}", .{ p.key, p.kind }) catch unreachable;
     }
 

@@ -7,6 +7,7 @@ const session = @import("../rust/session.zig");
 const reuse = @import("../rust/reuse.zig");
 const names = @import("../rust/names/crate.zig");
 const mono = @import("../rust/mono/mod.zig");
+const files_of = @import("../store/instance_files.zig");
 const publication = @import("../store/publication.zig");
 const heap_image = @import("../store/heap_image.zig");
 const last = @import("../rust/last.zig");
@@ -37,8 +38,6 @@ pub const Shelf = struct {
     /// What the programs know of each other. It goes when the last of them is made, which is before its machine code.
     room: Arena = .init(general),
     last: bool = false,
-
-    const slots = 1 << 8;
 
     pub fn deinit(s: *Shelf) void {
         s.room.deinit();
@@ -88,8 +87,10 @@ pub const Shelf = struct {
         h.update(&from.key);
         var key: verdicts.Key = undefined;
         h.final(&key);
-        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/instances-2/{x:0>2}", .{ s.home, name[0] });
-        comptime std.debug.assert(slots == 1 << 8);
+        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/" ++ files_of.directory ++ "/{x:0>2}", .{
+            s.home, name[0],
+        });
+        comptime std.debug.assert(files_of.slots == 1 << 8);
         try s.maps.ensureUnusedCapacity(a, 2);
         var files: Kept.Files = @splat(&.{});
         for (&files, 0..) |*to, i| {
@@ -142,11 +143,11 @@ pub const Shelf = struct {
     }
 
     fn programOf(a: A, path: []const u8) ![]const u8 {
-        return mem.concat(a, u8, &.{ path, "-program" });
+        return mem.concat(a, u8, &.{ path, files_of.program });
     }
 
     fn fileOf(a: A, path: []const u8, n: u1) ![]const u8 {
-        return if (n == 0) path else mem.concat(a, u8, &.{ path, "-since" });
+        return if (n == 0) path else mem.concat(a, u8, &.{ path, files_of.since });
     }
 
     /// After the program is linked, or was refused. Null for `product` if it was.

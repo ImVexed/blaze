@@ -5,6 +5,7 @@ const gpa = std.testing.allocator;
 const gc = @import("../gc.zig");
 const debug = std.debug;
 const heap = std.heap;
+const Io = std.Io;
 
 fn gcEntry(index: u16) gc.Entry {
     var key: [32]u8 = @splat(0);
@@ -238,7 +239,7 @@ test "env.index generations branch rollback and integrity" {
         time.* = support.elapsed(tick);
     }
     debug.print("env.index warm median rollback {d} ns\n", .{support.median(&times)});
-    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try store.indexPath(first), .data = empty });
+    try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try store.indexPath(first), .data = empty });
     try t.expectError(error.DigestMismatch, store.rollback());
     try t.expectEqual(third.id, (try store.current()).?.id);
 }
@@ -278,7 +279,7 @@ test "env.index project pin and shell delta" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = "[blaze]\ngeneration='stable'\n" });
     for ([_]env_index.Shell{ .zsh, .bash, .fish }) |shell| {
         var buffer: [1024]u8 = undefined;
-        var out = std.Io.Writer.fixed(&buffer);
+        var out = Io.Writer.fixed(&buffer);
         const start = support.now();
         try env_index.computeEnvDelta(store.root, store, shell, &out);
         debug.print("{s} delta {d} ns\n", .{ @tagName(shell), support.elapsed(start) });
@@ -289,4 +290,131 @@ test "env.index project pin and shell delta" {
         try t.expect(std.mem.endsWith(u8, out.buffered(), expected));
         try t.expectEqual(1, std.mem.count(u8, out.buffered(), "$(false)"));
     }
+}
+
+test "store gc: a recent update keeps the base of its program" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const dir = try tmp.dir.createDirPathOpen(io, "instances-2", .{});
+    defer dir.close(io);
+    const unit = 4096;
+    const cold = [_][]const u8{ "00", "00-program" };
+    const warm = [_][]const u8{ "01", "01-since", "01-program" };
+    const sizes = [_]usize{ 5, 1, 12, 1, 1 };
+    // Publish both sets at the same timestamp, ahead of the process clock.
+    const written: Io.Timestamp = .{
+        .nanoseconds = Io.Clock.real.now(io).nanoseconds + std.time.ns_per_s,
+    };
+    for (cold ++ warm, sizes) |name, count| {
+        const file = try dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.setLength(io, count * unit);
+        try dir.setTimestamps(io, name, .{
+            .access_timestamp = .{ .new = written },
+            .modify_timestamp = .{ .new = written },
+        });
+    }
+    // A build touched only the update. Its base is the largest file in the store.
+    const before = try dir.statFile(io, "01-since", .{});
+    const used = @max(before.mtime.nanoseconds, before.ctime.nanoseconds) + std.time.ns_per_s;
+    const touch: Io.Timestamp = .{ .nanoseconds = used };
+    if (before.atime != null) {
+        try dir.setTimestamps(io, "01-since", .{ .access_timestamp = .{ .new = touch } });
+        const after = try dir.statFile(io, "01-since", .{});
+        try t.expect(after.atime.?.toSeconds() > @max(after.mtime.toSeconds(), after.ctime.toSeconds()));
+    } else {
+        // Without access times the collector can observe only a write.
+        try dir.setTimestamps(io, "01-since", .{ .modify_timestamp = .{ .new = touch } });
+        const after = try dir.statFile(io, "01-since", .{});
+        try t.expect(after.mtime.toSeconds() > @max(before.mtime.toSeconds(), after.ctime.toSeconds()));
+    }
+    const cfg: gc.Config = .{ .max_bytes = 20 * unit, .reserve_free = 0, .min_age_secs = 0 };
+    const preview = try gc.run(a, io, root, cfg, .dry_run);
+    const sweep = try gc.run(a, io, root, cfg, .live);
+    for (warm) |name| try dir.access(io, name, .{});
+    for (cold) |name| try t.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    try t.expectEqual(6 * unit, sweep.reclaimed_bytes);
+    try t.expectEqual(preview.reclaimed_bytes, sweep.reclaimed_bytes);
+}
+
+test "store gc: a partial sweep drops a program before the base it came from" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const dir = try tmp.dir.createDirPathOpen(io, "instances-2", .{});
+    defer dir.close(io);
+    const unit = 4096;
+    for ([_][]const u8{ "fe", "fe-since", "fe-program" }, [_]usize{ 6, 3, 3 }) |name, count| {
+        const file = try dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.setLength(io, count * unit);
+    }
+    const cfg: gc.Config = .{ .max_bytes = 12 * unit, .reserve_free = 0, .min_age_secs = 0 };
+    const sweep = try gc.run(a, io, root, cfg, .live);
+    try dir.access(io, "fe", .{});
+    try dir.access(io, "fe-since", .{});
+    try t.expectError(error.FileNotFound, dir.access(io, "fe-program", .{}));
+    try t.expectEqual(3 * unit, sweep.reclaimed_bytes);
+}
+
+test "store gc: equal costs per byte keep the same rank as they age" {
+    var small = gcEntry(0);
+    small.rebuild_cost_us = small.size_bytes;
+    var large = gcEntry(1);
+    large.size_bytes *= 3;
+    large.rebuild_cost_us = large.size_bytes;
+    for (501..564) |now| try std.testing.expectEqual(small.value(now, .{}), large.value(now, .{}));
+}
+
+test "store gc: cold program images make room without disturbing a reader or its library" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.createDirPathOpen(io, "images-1", .{});
+    defer dir.close(io);
+    const key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const program = key ++ "-3ed.program";
+    const files = [_][]const u8{ program, program ++ ".used", program ++ ".seal" };
+    const other = [_][]const u8{ key ++ ".library", "notes.program", "nested/" ++ program };
+    try dir.createDirPath(io, "nested");
+    for (files ++ other) |name| try dir.writeFile(io, .{ .sub_path = name, .data = "data" });
+    const cfg: gc.Config = .{ .max_bytes = 0, .reserve_free = 0, .min_age_secs = 0 };
+    var sweep = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .live);
+    {
+        const reader = try dir.openFile(io, program, .{ .lock = .shared });
+        defer reader.close(io);
+        try t.expect(try sweep.step(null));
+        try t.expectEqual(0, sweep.report.reclaimed_bytes);
+        const held = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .dry_run);
+        try t.expectEqual(0, held.report.reclaimed_bytes);
+    }
+    for (files) |name| try dir.access(io, name, .{});
+    sweep = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .live);
+    try dir.writeFile(io, .{ .sub_path = program ++ ".used", .data = "again" });
+    try t.expect(try sweep.step(null));
+    try t.expectEqual(0, sweep.report.reclaimed_bytes);
+    const preview = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .dry_run);
+    try t.expectEqual(13, preview.report.reclaimed_bytes);
+    for (files) |name| try dir.access(io, name, .{});
+    sweep = try gc.Sweep.prepare(a, io, tmp.dir, cfg, .live);
+    try t.expect(try sweep.step(null));
+    try t.expectEqual(preview.report.reclaimed_bytes, sweep.report.reclaimed_bytes);
+    for (files) |name| try t.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    for (other) |name| try dir.access(io, name, .{});
 }
