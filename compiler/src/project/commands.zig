@@ -80,7 +80,12 @@ const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const 
 
 /// What makes a check with no fault the last one until something changes.
 /// `crates` is the key of the image of the package: see `program_image.zig`.
-const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *files.Witness, crates: [32]u8 };
+const Settling = struct {
+    record: *Settled,
+    compared: ?Settled.Compared,
+    witness: *files.Witness,
+    crates: ProgramImage.Record,
+};
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -627,10 +632,10 @@ fn openQueries(
                 }
             }
             // A check and all builds of one package read the same crates.
-            const crates = if (how.from == .kept)
-                record.key
+            const crates = ProgramImage.Record.of(if (how.from == .kept)
+                record
             else
-                Settled.of(io, home, below.key, by, &ready, dir, file, if (how.tests) "tests" else "").key;
+                &Settled.of(io, home, below.key, by, &ready, dir, file, if (how.tests) "tests" else ""));
             settling = .{ .record = record, .compared = compared, .witness = witness, .crates = crates };
         }
     }
@@ -676,7 +681,12 @@ fn openQueries(
         if (!mixed) {
             if (settling) |s| {
                 const image = try a.create(ProgramImage);
-                image.* = .{ .key = s.crates, .compared = s.compared, .against = s.record.against, .witness = witness };
+                image.* = .{
+                    .record = s.crates,
+                    .compared = s.compared,
+                    .against = s.record.against,
+                    .witness = witness,
+                };
                 above.program = image;
             }
         }

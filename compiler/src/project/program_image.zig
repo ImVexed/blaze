@@ -77,8 +77,17 @@ fn most(bodies: usize) usize {
 const methods_ahead = 32;
 
 pub const Program = struct {
-    /// The key of the record of this check.
-    key: [32]u8,
+    /// Only the latest plan in a record's slot has a comparison for the next check.
+    pub const Record = struct {
+        key: [32]u8,
+        slot: u16,
+
+        pub fn of(record: *const Settled) Record {
+            return .{ .key = record.key, .slot = record.slot };
+        }
+    };
+
+    record: Record,
     /// What was edited since the last check without a fault. Null where nobody knows all of it: no image is used then.
     compared: ?Settled.Compared,
     /// Why nobody knows it.
@@ -137,7 +146,7 @@ pub const Program = struct {
         var h = std.crypto.hash.Blake3.init(.{});
         h.update("program 3");
         h.update(&sources.library);
-        h.update(&p.key);
+        h.update(&p.record.key);
         const under: [2]u64 = .{
             lower.identity(),
             if (l.dependencies) |d| (d.names orelse return null).identity() else 0,
@@ -145,7 +154,7 @@ pub const Program = struct {
         h.update(dense.one(&under));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
-        place.kind = .program;
+        place.kind = .{ .program = p.record.slot };
         return place;
     }
 
@@ -651,7 +660,7 @@ const Rig = struct {
             null;
         // Its own record, as in a build.
         const lines: ?@import("settled.zig").Programs = if (building) .{} else null;
-        var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
+        var program: Program = .{ .record = .of(&record), .compared = compared, .witness = &witness };
         defer program.close();
         if (keeping) options.program = &program;
         var p = ready.open(mem, &l, t.io, options, &witness) catch |err|
@@ -3128,4 +3137,45 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
     // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes
     // ten to twenty times the instructions of a release, where it is 40,000, and the most beside other work.
     try t.expect(spent[2][0] -| spent[0][0] <= 180 * 1_000_000);
+}
+
+test "rust.reuse a changed plan replaces the previous image of the same program" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 { app::f(x) }",
+    });
+    const manifest = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n";
+    const dep = "[dependencies]\ndep={path='../src/dep-1.0.0'}\n";
+    const plans = [_]?S{ manifest ++ dep, manifest, null, manifest ++ dep, null };
+    for (plans, [_]S{ "dep::one()", "x", "3", "dep::two()", "dep::one()" }) |plan, body| {
+        if (plan) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = data });
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "pub fn f(x:i32)->i32 {{{s}}}", .{body}),
+        });
+        const whole = try rig.run(a, false, true);
+        const saved = try rig.run(a, true, true);
+        try t.expect(!whole.faults and saved.refused == null);
+        try t.expectEqualStrings(whole.text, saved.text);
+        try t.expectEqualSlices(u8, whole.code, saved.code);
+        try t.expectEqualStrings(whole.data, saved.data);
+        if (plan == null) try t.expectEqual(1, saved.edited.?);
+        const images = try tmp.dir.openDir(t.io, "home/" ++ @import("image_room.zig").place, .{ .iterate = true });
+        defer images.close(t.io);
+        var it = images.iterate();
+        var count: usize = 0;
+        while (try it.next(t.io)) |e| {
+            if (std.mem.endsWith(u8, e.name, ".program")) count += 1;
+        }
+        try t.expectEqual(1, count);
+    }
 }
