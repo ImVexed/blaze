@@ -148,7 +148,7 @@ pub const Place = struct {
     pub fn name(p: Place, buf: *Name) S {
         // A change of plan replaces the program in this slot. The header still checks its full key.
         if (p.kind == .program) {
-            return std.fmt.bufPrint(&buf.bytes, "{x}-{x}.program", .{
+            return std.fmt.bufPrint(&buf.bytes, "{x}-{x}" ++ @import("../store/image_files.zig").program, .{
                 sources.library, p.kind.program,
             }) catch unreachable;
         }

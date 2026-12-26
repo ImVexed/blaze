@@ -3155,12 +3155,32 @@ test "rust.reuse a changed plan replaces the previous image of the same program"
     });
     const manifest = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n";
     const dep = "[dependencies]\ndep={path='../src/dep-1.0.0'}\n";
-    const plans = [_]?S{ manifest ++ dep, manifest, null, manifest ++ dep, null };
-    for (plans, [_]S{ "dep::one()", "x", "3", "dep::two()", "dep::one()" }) |plan, body| {
-        if (plan) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = data });
+    const Revision = struct { plan: ?S = null, body: S, collect: bool = false };
+    for ([_]Revision{
+        .{ .plan = manifest ++ dep, .body = "dep::one()" },
+        .{ .plan = manifest, .body = "x" },
+        .{ .body = "3" },
+        .{ .plan = manifest ++ dep, .body = "dep::two()" },
+        .{ .body = "dep::one()" },
+        .{ .body = "let _ = dep::one(); x", .collect = true },
+        .{ .body = "dep::two()" },
+    }) |step| {
+        if (step.collect) {
+            const gc = @import("../store/gc.zig");
+            // Collect only images. The instances and checked bodies stay for the next edit.
+            const path = "home/" ++ @import("image_room.zig").place;
+            const isolated = comptime "isolated/" ++ fs.path.basename(path);
+            try tmp.dir.createDirPath(t.io, "isolated");
+            try tmp.dir.renamePreserve(path, tmp.dir, isolated, t.io);
+            const root = try fs.path.join(a, &.{ rig.root, "isolated" });
+            const cfg: gc.Config = .{ .max_bytes = 0, .min_age_secs = 0, .reserve_free = 0 };
+            try t.expectEqual(1, (try gc.run(a, t.io, root, cfg, .live)).reclaimed_entries);
+            try tmp.dir.renamePreserve(isolated, tmp.dir, path, t.io);
+        }
+        if (step.plan) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = data });
         try tmp.dir.writeFile(t.io, .{
             .sub_path = "app/src/lib.rs",
-            .data = try fmt.allocPrint(a, "pub fn f(x:i32)->i32 {{{s}}}", .{body}),
+            .data = try fmt.allocPrint(a, "pub fn f(x:i32)->i32 {{{s}}}", .{step.body}),
         });
         const whole = try rig.run(a, false, true);
         const saved = try rig.run(a, true, true);
@@ -3168,7 +3188,11 @@ test "rust.reuse a changed plan replaces the previous image of the same program"
         try t.expectEqualStrings(whole.text, saved.text);
         try t.expectEqualSlices(u8, whole.code, saved.code);
         try t.expectEqualStrings(whole.data, saved.data);
-        if (plan == null) try t.expectEqual(1, saved.edited.?);
+        if (step.collect) try t.expectEqual(null, saved.edited);
+        if (!step.collect and step.plan == null) {
+            errdefer debug.print("body {s}: {s}\n", .{ step.body, saved.whole });
+            try t.expectEqual(@as(?usize, 1), saved.edited);
+        }
         const images = try tmp.dir.openDir(t.io, "home/" ++ @import("image_room.zig").place, .{ .iterate = true });
         defer images.close(t.io);
         var it = images.iterate();
