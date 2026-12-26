@@ -3235,6 +3235,8 @@ test "rust.reuse test executable positions come from files with caller locations
     for ([_]Row{
         .{ .lib = lib, .part = part, .stands = false },
         .{ .lib = lib ++ hidden, .part = part, .stands = true },
+        .{ .lib = lib ++ "\n#[cfg(any())] static X:i32=4;\n", .part = part, .stands = true },
+        .{ .lib = lib ++ hidden, .part = part, .stands = true },
         .{ .lib = lib ++ hidden, .part = "\n" ++ part, .stands = false },
         .{ .lib = lib, .part = "\n" ++ part, .stands = true },
         .{ .lib = lib, .part = part, .stands = false },
@@ -3443,4 +3445,35 @@ test "rust.reuse growing thread locals move the numbers of compiled C" {
             again.walked orelse "followed",
         );
     }
+}
+
+test "rust.reuse replacing a declaration behind a false cfg keeps the crate" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const prefix = "mod part; pub fn first()->i32 {1}\n";
+    const off = prefix ++ "#[cfg(never)] ";
+    const old = off ++ "#[allow(dead_code)] static X:i32 = {1; 4};\n";
+    const changed = off ++ "#[path=\"missing.rs\"] mod missing;\n";
+    const tail = "pub fn after()->i32 {first()}";
+    try compareSteps(0, &.{
+        .{ .lib = old ++ tail, .part = "", .edited = null, .faults = false },
+        .{ .lib = changed ++ tail, .part = "", .edited = 0, .faults = false },
+        .{ .lib = changed ++ "pub fn after()->i32 {true}", .part = "", .edited = 1, .faults = true },
+        .{ .lib = off ++ "use missing::x;\n" ++ tail, .part = "", .edited = 0, .faults = false },
+        .{
+            .lib = off ++ "const X:i32=1; const Y:i32=true;\n" ++ tail,
+            .part = "",
+            .edited = 0,
+            .again = 1,
+            .faults = true,
+        },
+        .{
+            .lib = prefix ++ "#[cfg(all())] const X:i32=true;\n" ++ tail,
+            .part = "",
+            .edited = 0,
+            .again = 1,
+            .faults = true,
+        },
+        // A syntax error prevents renewal of the crate and forces a full read.
+        .{ .lib = off ++ "static X:i32=;\n" ++ tail, .part = "", .edited = null, .faults = true },
+    });
 }

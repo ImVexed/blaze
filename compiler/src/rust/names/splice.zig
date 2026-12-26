@@ -384,6 +384,7 @@ pub fn look(
         const all = try bodies(a, c, file.buffer);
         const list = try outer(a, all);
         const now_text: Text = try .of(keep, text.file, file.src);
+        var file_tree: FileTree = .{};
         const edits = try renumbered(
             a,
             c,
@@ -391,15 +392,14 @@ pub fn look(
             new,
             now_text,
             list,
-            try compare(a, old, new, file.src, list, all, try slots(a, c, file.buffer), &now),
+            try compare(a, c, &file_tree, old, new, file.src, list, all, try slots(a, c, file.buffer), &now),
         );
         if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) {
             return no("a comment that documents an item changed, and the crate has procedural macros of its own");
         }
         for (edits) |x| {
             if (x.new == null and x.of.def == Def.none) {
-                const again = try @import("../syntax/parse.zig").parseFull(a, &new.tokens);
-                if (again.tree.faults().len != 0) return no("the file has a syntax error");
+                _ = try file_tree.checked(a, new);
                 break;
             }
         }
@@ -591,9 +591,95 @@ fn unread(_: A, _: Str) anyerror!Str {
     return no("an edited body asks for a file");
 }
 
+/// Check the syntax of the whole file once, even when several items that
+/// were left out of the crate change together.
+const FileTree = struct {
+    parsed: ?@import("../syntax/entry.zig").Parsed = null,
+
+    fn checked(f: *FileTree, a: A, v: tt.View) !*const @import("../syntax/entry.zig").Parsed {
+        if (f.parsed == null) {
+            f.parsed = try @import("../syntax/parse.zig").parseFull(a, &v.tokens);
+            if (f.parsed.?.tree.faults().len != 0) return no("the file has a syntax error");
+        }
+        return &f.parsed.?;
+    }
+};
+
+/// A declaration ending in a semicolon. Its first attribute must be the
+/// condition that left it out, before any of its other attributes mattered.
+fn condition(t: *const tree.Tree, n: tree.Index) ?u32 {
+    const attributes = switch (t.get(n)) {
+        .item_mod => |x| if (x.inline_ == .file) x.attrs else return null,
+        inline .item_const, .item_static, .item_type, .item_use => |x| x.attrs,
+        else => return null,
+    };
+    if (attributes.len == 0) return null;
+    const first = t.list(attributes)[0];
+    if (t.tag(first) != .attr) return null;
+    return @backingInt(t.token(first));
+}
+
+fn terminator(v: tt.View, from: u32) ?u32 {
+    var i = from;
+    while (i < v.tokens.tags.len) : (i += 1) switch (v.tokens.tags[i]) {
+        .l_brace, .l_bracket, .l_paren => i = v.mate(i),
+        .semi => return i,
+        .eof, .r_brace, .r_bracket, .r_paren => return null,
+        else => {},
+    };
+    return null;
+}
+
+/// Only replace a complete item. Parsing the file also proves the new
+/// semicolon belongs to it, even if brackets or attributes changed.
+fn disabled(
+    a: A,
+    c: *const Crate,
+    file_tree: *FileTree,
+    old: tt.View,
+    new: tt.View,
+    src: Str,
+    at: Slot,
+    from: u32,
+) !?Edit {
+    if (at.after == .none or at.parent != c.table.root) return null;
+    if (!c.inactive.contains(.{ .buffer = old.buffer, .node = at.after })) return null;
+    const first = condition(c.ast(old.buffer), at.after) orelse return null;
+    if (first != at.at or old.tokens.tags[first] != .pound or old.tokens.text.at(first + 2) != known("cfg")) {
+        return null;
+    }
+    const end = old.mate(first + 1);
+    if (old.tokens.tags[first + 3] != .l_paren or old.mate(first + 3) + 1 != end) return null;
+    const cfg = @import("cfg.zig");
+    var needs: cfg.Needs = .{};
+    if (cfg.eval(old, first + 4, end - 1, c.unkeyed.cfg, &needs) catch return null) return null;
+    if (new.tokens.tags.len - from <= end - first) return null;
+    for (first..end + 1, from..) |i, j| {
+        if (!try alike(old, new, src, @intCast(i), @intCast(j))) return null;
+    }
+    const parsed = try file_tree.checked(a, new);
+    const t = &parsed.tree;
+    for (t.list(t.as(.root, parsed.node).items)) |n| {
+        if ((condition(t, n) orelse continue) != from) continue;
+        return .{
+            .of = .{
+                .def = .none,
+                .node = at.after,
+                .open = first,
+                .close = terminator(old, first) orelse return null,
+            },
+            .from = from,
+            .to = terminator(new, from) orelse return null,
+        };
+    }
+    return null;
+}
+
 /// Walks both files at once, over the bodies too. `now` gets those of the new file, and the new functions.
 fn compare(
     a: A,
+    c: *const Crate,
+    file_tree: *FileTree,
     old: tt.View,
     new: tt.View,
     src: Str,
@@ -622,8 +708,21 @@ fn compare(
         const loose = opens or (slot < places.len and places[slot].at == i + 1);
         if (!if (loose) try alike(old, new, src, i, j) else try same(old, new, src, i, j)) {
             if (slot == 0) return no("something outside of the bodies of functions changed");
-            const f = function(new, last.j) orelse return no("something outside of the bodies of functions changed");
             const at = places[slot - 1];
+            const f = function(new, last.j) orelse {
+                const edit = try disabled(a, c, file_tree, old, new, src, at, last.j) orelse
+                    return no("something outside of the bodies of functions changed");
+                if (i > edit.of.close or j > edit.to) return no("the edit extends past an inactive declaration");
+                out.shrinkRetainingCapacity(last.out);
+                now.shrinkRetainingCapacity(last.now);
+                try out.append(a, edit);
+                i = edit.of.close + 1;
+                j = edit.to + 1;
+                next = last.next;
+                while (next < list.len and list[next].open < i) next += 1;
+                while (slot < places.len and places[slot].at < i) slot += 1;
+                continue;
+            };
             out.shrinkRetainingCapacity(last.out);
             now.shrinkRetainingCapacity(last.now);
             next = last.next;
