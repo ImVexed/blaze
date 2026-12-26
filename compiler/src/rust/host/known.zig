@@ -28,7 +28,7 @@ pub const Identity = extern struct {
 };
 const Row = extern struct { is: Identity, digest: Digest };
 /// Some systems count the time of a file in steps of some milliseconds: a second write in one step looks like none.
-pub const step = 100 * std.time.ns_per_ms;
+const step = 100 * std.time.ns_per_ms;
 
 pub const Known = struct {
     a: A,
@@ -64,6 +64,12 @@ pub const Known = struct {
     pub fn file(known: ?*Known, io: Io, dir: Io.Dir, path: S) !Digest {
         const k = known orelse return cache.fileHash(io, dir, path);
         const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
+        return k.fileAt(dir, path, stat);
+    }
+
+    /// A directory walk already checked the entry without following links.
+    pub fn fileAt(k: *Known, dir: Io.Dir, path: S, stat: Io.File.Stat) !Digest {
+        const io = k.io;
         if (stat.kind != .file) return cache.fileHash(io, dir, path);
         const is: Identity = .of(stat);
         if (try k.find(is)) |digest| return digest;

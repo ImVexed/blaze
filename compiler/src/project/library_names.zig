@@ -132,7 +132,7 @@ pub const Place = struct {
                 else => |T| @compileError("the key of the names cannot hold " ++ @typeName(T)),
             }
         }
-        h.update(dense.one(&(try unpacked(io, dir) orelse try tree(a, io, dir))));
+        h.update(dense.one(&(try unpacked(io, dir) orelse try tree(a, io, home, dir))));
         var key: heap_image.Key = undefined;
         h.final(&key);
         return .{ .io = io, .home = home, .key = key, .owner = try image_room.builder(a, io) };
@@ -228,14 +228,19 @@ fn unpacked(io: Io, dir: S) !?u128 {
 
 /// Every name, size and time below a mutable library directory. A write that
 /// restores the old mtime can leave the ctime unchanged within one clock tick.
-fn tree(a: A, io: Io, dir: S) !u128 {
+fn tree(a: A, io: Io, home: S, dir: S) !u128 {
+    const Known = @import("../rust/host/known.zig").Known;
+    const path = try fs.path.join(a, &.{ home, ".blaze", "store", "library-files-1" });
+    var known = Known.open(a, io, path) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => Known{ .a = a, .io = io, .path = path },
+    };
     const root = try Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true });
     defer root.close(io);
     var walk = try root.walk(a);
     defer walk.deinit();
     // The order of a directory is the system's.
     var sum: u128 = 0;
-    const start = Io.Clock.real.now(io).nanoseconds;
     while (try walk.next(io)) |entry| {
         if (entry.kind == .directory) continue;
         const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
@@ -245,13 +250,13 @@ fn tree(a: A, io: Io, dir: S) !u128 {
         for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| {
             h.update(dense.one(&n));
         }
-        if (stat.kind == .file and start - stat.ctime.nanoseconds < @import("../rust/host/known.zig").step) {
-            h.update(&try @import("../store/file_hash.zig").of(io, entry.dir, entry.basename));
-        }
+        if (stat.kind == .file) h.update(&try known.fileAt(entry.dir, entry.basename, stat));
         var out: [16]u8 = undefined;
         h.final(&out);
         sum +%= @bitCast(out);
     }
+    // A read-only home still gives the same key.
+    if (known.used.count() != 0) known.keep() catch {};
     return sum;
 }
 
