@@ -214,7 +214,7 @@ pub const Witness = struct {
     pub const Identity = @import("../rust/host/known.zig").Identity;
     const Asked = struct { file: u32, unit: u32 };
 
-    fn asked(w: *Witness, file: S, unit: u32) !void {
+    pub fn asked(w: *Witness, file: S, unit: u32) !void {
         try w.lock.lock(w.io);
         defer w.lock.unlock(w.io);
         const at = w.files.getIndex(file) orelse return;

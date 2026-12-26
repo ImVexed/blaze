@@ -302,6 +302,8 @@ pub const Edit = struct {
     around: []const Def,
     crates: []const ids.Crate = &.{},
     sought: []const @import("items/index.zig").Key,
+    /// All changed sources were parsed as complete crates, so their tokens are in source order.
+    refresh: bool = false,
     /// What was read to find `sought`: the answers stay in the database.
     reads: *const Reads,
 };
@@ -431,6 +433,17 @@ pub const Reuse = struct {
     /// The same where `r` is `after` an edit.
     pub fn knownAfter(r: *const Reuse, edit: *const Edit) A.Error!Known {
         return .after(r.a, r.facts, edit);
+    }
+
+    /// Join the reads of an edit to the questions that held. A removed definition still had a
+    /// position when we followed its readers. It has none in the graph that we leave.
+    pub fn refresh(r: *Reuse, past: *Past, workers: []const *Database.Worker, team: Team) !void {
+        r.buckets = past.known.?.buckets;
+        r.holds = try .initEmpty(r.a, r.facts.names.len * 4);
+        r.places = try placesOf(r.a, r.backing, &r.facts, &r.old);
+        r.key = try r.world(past.key);
+        past.world = r.key;
+        past.left = try r.save(r.a, past.lanes, workers, team);
     }
 
     /// Null for a place without a definition, or none.

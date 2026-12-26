@@ -251,6 +251,20 @@ pub const Program = struct {
             }
         }
         for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
+        const refresh = r.crates.items.len != 0 and !r.spliced;
+        if (refresh) {
+            // Keep the readers of untouched files as well as the new reads. The next edit
+            // needs both, including the crates that looked for a file and did not find it.
+            for (root.files) |file| {
+                for (file.in) |at| {
+                    const id = own[at].options.id;
+                    if (std.mem.findScalar(@TypeOf(id), r.crates.items, id) == null)
+                        try p.witness.asked(file.path, @intCast(r.units[at]));
+                }
+            }
+            for (witness.units.keys()) |x| try p.witness.asked(witness.files.keys()[x.file], x.unit);
+        }
+        if (witness.unsure) p.witness.unsure = true;
         // What an edited crate asks its macros now comes on top.
         for (compared.trees.keys(), compared.trees.values()) |dir, is| try p.witness.tree(dir, is);
         front.global = root.global;
@@ -261,6 +275,7 @@ pub const Program = struct {
             .gone = r.gone.items,
             .around = r.around.items,
             .crates = r.crates.items,
+            .refresh = refresh,
             .sought = sought,
             .reads = asked,
         };
@@ -282,7 +297,12 @@ pub const Program = struct {
             const row = compared.files.get(file.path) orelse
                 return no("the last build read other files than the one that left the image");
             const is: ?files.Witness.Identity = if (row.kind == .missing) null else row.is;
-            if (!compared.edited.contains(file.path) and meta.eql(is, file.is)) continue;
+            if (!compared.edited.contains(file.path)) {
+                if (meta.eql(is, file.is)) continue;
+                if (compared.rewritten.get(file.path)) |then| {
+                    if (meta.eql(file.is, @as(?files.Witness.Identity, then))) continue;
+                }
+            }
             if (file.in.len == 0) return no("a file changed that no crate asked for");
             const text: ?S = if (!row.kind.editable()) null else again.ofAny(a, file.path) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -394,7 +414,8 @@ pub const Program = struct {
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
     fn wanted(p: *const Program, l: *const Library) bool {
-        return p.image == null and l.names != null and (l.dependencies == null or l.dependencies.?.names != null);
+        if (p.image != null and !p.own.edit.?.refresh) return false;
+        return l.names != null and (l.dependencies == null or l.dependencies.?.names != null);
     }
 
     /// After a check that found and skipped nothing. `db` is what it asked.
@@ -416,12 +437,17 @@ pub const Program = struct {
         const own = db.crates.unkept[front.base.?.crates.unkept.len..];
         var raw: StringHashMapUnmanaged(void) = .empty;
         for (own) |c| for (c.raw.items) |file| try raw.put(a, file, {});
-        for (own) |c| try splice.prepare(backing, @constCast(c), &raw);
+        for (own) |c| {
+            if (p.own.edit) |e| {
+                if (std.mem.findScalar(@TypeOf(c.options.id), e.crates, c.options.id) == null) continue;
+            }
+            try splice.prepare(backing, @constCast(c), &raw);
+        }
         timer.lap("names ready");
         // One that has no answers and no terms.
         front.global = null;
         const fresh = try a.create(session.Database);
-        fresh.* = try front.queries(@intCast(lanes));
+        fresh.* = try session.emptyLike(front, @intCast(lanes), db);
         fresh.index = db.index;
         // They come from terms.
         for (fresh.index.shapes) |*shape| shape.store(0, .monotonic);
@@ -3128,4 +3154,44 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
     // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes
     // ten to twenty times the instructions of a release, where it is 40,000, and the most beside other work.
     try t.expect(spent[2][0] -| spent[0][0] <= 180 * 1_000_000);
+}
+
+test "rust.reuse an unrelated edit does not read a changed crate a second time" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    const lib = "mod part; pub fn f()->i32 {part::n()}";
+    const main = "fn main() {} fn start(x:i32)->i32 {app::f() ^ x}";
+    const new = "pub struct Wrap(pub i32); mod part; pub fn f()->i32 {Wrap(part::n()).0}";
+    const changed = "fn main() {} fn start(x:i32)->i32 {app::f() | x}";
+    const Row = struct { lib: S, main: S, n: u8, again: ?usize = null };
+    for ([_]Row{
+        .{ .lib = lib, .main = main, .n = 2 },
+        .{ .lib = new, .main = main, .n = 3, .again = 1 },
+        .{ .lib = new, .main = changed, .n = 3, .again = 0 },
+        .{ .lib = new, .main = changed, .n = 4 },
+        .{ .lib = lib, .main = changed, .n = 5 },
+    }, 0..) |row, i| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = row.lib });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = row.main });
+        const part = try fmt.allocPrint(a, "pub fn n()->i32 {{{d}}}", .{row.n});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/part.rs", .data = part });
+        const whole = try rig.run(a, false, true);
+        const kept_ = try rig.run(a, true, true);
+        errdefer debug.print("edit {d}: {s}\n{s}{s}", .{ i, kept_.whole, whole.text, kept_.text });
+        try t.expect(!whole.faults and !kept_.faults);
+        try t.expectEqualStrings(whole.text, kept_.text);
+        try t.expectEqualSlices(u8, whole.code, kept_.code);
+        try t.expectEqualStrings(whole.data, kept_.data);
+        if (row.again) |n| {
+            try t.expect(kept_.edited != null);
+            try t.expectEqual(n, kept_.again);
+        }
+    }
 }

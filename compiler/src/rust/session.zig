@@ -30,10 +30,23 @@ pub const Session = front.Front(struct {
 });
 
 fn ask(s: *Session, lanes: u32) !Database {
+    return queries(s, lanes, null);
+}
+
+/// An image's facts use positions in the checked database, including gaps from deleted items.
+pub fn emptyLike(s: *Session, lanes: u32, db: *const Database) !Database {
+    return queries(s, lanes, db);
+}
+
+fn queries(s: *Session, lanes: u32, like: ?*const Database) !Database {
     // The front of the plan is built. A crate added later fills a new lane.
     s.lane.release();
     const counts = try s.a.alloc(usize, s.crates.items.len);
-    for (s.crates.items, counts) |c, *count| {
+    for (s.crates.items, counts, 0..) |c, *count, i| {
+        if (like) |db| {
+            count.* = db.room(@intCast(i));
+            continue;
+        }
         count.* = c.rows.len + if (c.options.again) @import("names/splice.zig").spare else @as(usize, 0);
     }
     if (s.global == null) {
@@ -59,6 +72,11 @@ fn ask(s: *Session, lanes: u32) !Database {
         s.base,
         s.above orelse &@import("mono/mod.zig").above,
     );
+    if (like) |source| {
+        std.debug.assert(mem.eql(usize, db.offsets, source.offsets));
+        @memcpy(db.definitions, source.definitions);
+        @memcpy(db.places, source.places);
+    }
     if (s.common) |c| db.common = c.of;
     return db;
 }

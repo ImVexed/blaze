@@ -45,6 +45,8 @@ pub const Renewal = struct {
     /// So many definitions can the crates still have that are read again. Each later build reads them once more, for
     /// only a build that reads all leaves a new image.
     room: usize,
+    /// A spliced buffer has new tokens appended out of order. It cannot be spliced again.
+    spliced: bool = false,
 
     pub fn init(
         a: A,
@@ -140,6 +142,7 @@ pub const Renewal = struct {
         const works = splice.look(r.a, a, c, program, written, changed.items) catch |err|
             return if (err == error.NotSpliced) r.again(c) else err;
         const macros = try plan.answering(r.a, plan.built, unit);
+        r.spliced = true;
         try r.take(c, try splice.into(r.a, scratch, @constCast(c), program, macros, changed.items, works));
         return c;
     }

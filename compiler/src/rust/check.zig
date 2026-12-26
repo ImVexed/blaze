@@ -1129,10 +1129,14 @@ fn either(
         past.?.known = try past_answers.known(team);
         past.?.world = past_answers.key;
     }
+    var refresh: ?reuse.Reuse = null;
     const left: ?[3][]const Def = if (edit) |change| blk: {
         var past_answers: reuse.Reuse = try .after(a, backing, db, change);
         var asked = try past_answers.left(change, workers, team);
-        if (past) |p| p.known = try past_answers.knownAfter(&change);
+        if (past) |p| {
+            p.known = try past_answers.knownAfter(&change);
+            if (change.refresh) refresh = past_answers;
+        }
         for (&asked, [_]reads.Ask{ .answer, .rule, .body }) |*list, ask| {
             var some: ArrayList(Def) = .empty;
             for (list.*) |definition| {
@@ -1198,6 +1202,7 @@ fn either(
     if (edit != null) {
         if (past) |p| {
             p.lanes = try mem.concat(a, *const reads.Reads, &.{ &.{edit.?.reads}, try finished(a, lanes) });
+            if (refresh) |*r| try r.refresh(p, workers, team);
         }
     }
     if (past) |p| {

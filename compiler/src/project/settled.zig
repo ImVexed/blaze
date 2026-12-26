@@ -196,6 +196,8 @@ pub const Settled = struct {
         files: StringHashMapUnmanaged(Row),
         /// Those of `files` that say something else now.
         edited: StringHashMapUnmanaged(void),
+        /// Previous identities of files whose bytes and resolved paths still match.
+        rewritten: StringHashMapUnmanaged(Identity),
         /// Packages that a macro could read, none of which changed.
         trees: Trees,
     };
@@ -240,6 +242,7 @@ pub const Settled = struct {
         try files.Witness.compare(a, s.io, looks, team);
         try s.known.ensureTotalCapacity(a, @intCast(rows.len));
         for (rows) |row| s.known.putAssumeCapacity(row.file, row.row);
+        var rewritten: StringHashMapUnmanaged(Identity) = .empty;
         var written = false;
         var lost = false;
         for (rows, looks) |*row, *x| {
@@ -249,7 +252,9 @@ pub const Settled = struct {
                     lost = true;
                     continue;
                 }
+                const then = row.row.is;
                 if (s.onlyWritten(row)) {
+                    try rewritten.put(a, row.file, then);
                     bytes[row.at..][0..@sizeOf(Row)].* = mem.toBytes(row.row);
                     x.changed = false;
                     written = true;
@@ -282,7 +287,7 @@ pub const Settled = struct {
                 written = true;
             }
         }
-        const compared: Compared = .{ .files = s.known, .edited = edited, .trees = trees };
+        const compared: Compared = .{ .files = s.known, .edited = edited, .rewritten = rewritten, .trees = trees };
         if (edited.count() != 0 or lost) return .{ .edited = compared };
         if (written) {
             bytes[0..32].* = sum(bytes[32..]);
