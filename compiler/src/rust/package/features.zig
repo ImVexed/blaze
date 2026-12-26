@@ -9,6 +9,7 @@ const Names = std.StringArrayHashMapUnmanaged(void);
 
 const Alias = struct {
     optional: bool = false,
+    available: bool = false,
     suppressed: bool = false,
     active: bool = false,
     forwarded: Names = .empty,
@@ -23,7 +24,19 @@ const Alias = struct {
     }
 };
 
+pub const Domain = struct {
+    opts: m.Options,
+    host: bool,
+
+    pub fn includes(d: Domain, dep: m.Dep) !bool {
+        const expr = dep.target orelse return true;
+        const host = d.host or dep.kind == .build;
+        return @import("cfg.zig").matches(expr, if (host) d.opts.host else d.opts.target, if (host) .host else .target);
+    }
+};
+
 const Closure = struct {
+    domain: ?Domain = null,
     a: A,
     aliases: std.StringArrayHashMapUnmanaged(Alias) = .empty,
     declarations: std.StringArrayHashMapUnmanaged([]const S) = .empty,
@@ -35,7 +48,10 @@ const Closure = struct {
         for (p.deps) |dep| {
             const entry = try self.aliases.getOrPut(self.a, dep.name);
             if (!entry.found_existing) entry.value_ptr.* = .{};
-            if (dep.optional) entry.value_ptr.optional = true;
+            if (dep.optional) {
+                entry.value_ptr.optional = true;
+                if (self.domain == null or try self.domain.?.includes(dep)) entry.value_ptr.available = true;
+            }
         }
         for (p.features) |feature| {
             const entry = try self.declarations.getOrPut(self.a, feature.name);
@@ -83,7 +99,9 @@ const Closure = struct {
         }
         const alias = self.aliases.getPtr(name) orelse return error.UnknownFeatureDependency;
         if (weak and !alias.optional) return error.WeakRequiredDependency;
-        if (!weak and alias.optional) {
+        // Forwarding implies the local feature only through an active dependency.
+        // A direct request for the feature still counts on every target.
+        if (!weak and alias.optional and alias.available) {
             alias.active = true;
             if (self.implicit(name) or self.declarations.contains(name)) try self.enable(name);
         }
@@ -109,7 +127,19 @@ pub fn every(a: A, p: m.Package) ![]const S {
 
 /// All temporary storage and the returned slices live in the plan arena.
 pub fn expand(a: A, p: m.Package, requested: []const S, defaults: bool, testing: bool, unknown: *S) !m.Expansion {
-    var c: Closure = .{ .a = a, .unknown = unknown };
+    return expandIn(a, p, requested, defaults, testing, unknown, null);
+}
+
+pub fn expandIn(
+    a: A,
+    p: m.Package,
+    requested: []const S,
+    defaults: bool,
+    testing: bool,
+    unknown: *S,
+    domain: ?Domain,
+) !m.Expansion {
+    var c: Closure = .{ .a = a, .unknown = unknown, .domain = domain };
     if (requested.len != 0 or defaults) {
         try c.index(p);
         if (defaults and (c.declarations.contains("default") or c.implicit("default"))) try c.enable("default");
@@ -202,4 +232,32 @@ test "rust.package feature closure, renamed and weak forwarding, implicit names 
     try t.expectError(error.UnknownFeature, expand(a, p, &.{"absent"}, true, false, &unknown));
     try t.expectEqualStrings("absent", unknown);
     try t.expectError(error.WeakRequiredDependency, expand(a, p, &.{"z?/flag"}, false, true, &unknown));
+}
+
+test "rust.package forwarding to an inactive target does not enable its implicit feature" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pkg = @import("mod.zig");
+    var cache: pkg.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    const root: m.Package = .{
+        .name = "app",
+        .dir = "app",
+        .version = "1.0.0",
+        .resolver = 2,
+        .deps = &.{.{ .name = "other", .package = "other", .optional = true, .target = "cfg(windows)" }},
+        .features = &.{
+            .{ .name = "forward", .values = &.{"other/sub"} },
+            .{ .name = "direct", .values = &.{"other"} },
+        },
+    };
+    for ([_]S{ "direct", "forward" }, [_]usize{ 2, 1 }) |feature, count| {
+        var opts: m.Options = .to("x86_64-unknown-linux-gnu");
+        opts.features = &.{feature};
+        const nodes = try pkg.resolve(a, pkg.Historical{ .c = &cache }, .{ .roots = &.{root}, .opts = opts });
+        try t.expectEqual(1, nodes.len);
+        try t.expectEqual(count, nodes[0].features.len);
+        try t.expectEqualStrings(feature, nodes[0].features[0]);
+    }
 }

@@ -322,13 +322,15 @@ const Solver = struct {
             s.nodes.items[id].queued = false;
             const n = s.nodes.items[id];
             var unknown: S = "";
-            const exp = @import("features.zig").expand(
+            const platform: @import("features.zig").Domain = .{ .opts = opts, .host = n.host };
+            const exp = @import("features.zig").expandIn(
                 s.a,
                 n.p,
                 n.requested.keys(),
                 n.defaults,
                 n.root and opts.testing,
                 &unknown,
+                if (s.in.roots[0].resolver == 1) null else platform,
             ) catch |err| {
                 if (err == error.UnknownFeature) {
                     if (s.in.clash) |to| {
@@ -349,16 +351,7 @@ const Solver = struct {
             try active.ensureTotalCapacity(s.a, exp.requests.len);
             for (exp.requests) |r| {
                 const d = n.p.deps[r.dep];
-                const host = n.host or d.kind == .build;
-                if (d.target) |expr| {
-                    if (!try @import("cfg.zig").matches(
-                        expr,
-                        if (host) opts.host else opts.target,
-                        if (host) .host else .target,
-                    )) {
-                        continue;
-                    }
-                }
+                if (!try platform.includes(d)) continue;
                 active.appendAssumeCapacity(r);
             }
             try provider.prepare(s.a, n.p.deps, active.items, s.in.patches);
