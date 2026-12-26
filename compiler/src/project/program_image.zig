@@ -634,6 +634,7 @@ const Rig = struct {
         /// `mono.Standing.file`, and how many functions are as a row there.
         about: [32]u8 = @splat(0),
         standing: usize = 0,
+        bodies_without_rows: usize = 0,
     };
 
     /// What is left for the next check, and what an earlier one left, only when `keeping`.
@@ -838,6 +839,7 @@ const Rig = struct {
             if (product.standing) |s| {
                 said.about = s.file;
                 for (s.rows) |row| said.standing += @intFromBool(row != std.math.maxInt(u32));
+                said.bodies_without_rows = product.module.functions.items.len - said.standing;
             }
         }
     }
@@ -3242,5 +3244,47 @@ test "rust.reuse test executable positions come from files with caller locations
         }
         try t.expectEqual(row.stands, again.stands);
         previous = whole;
+    }
+}
+
+test "rust.reuse native code knows the bodies of shims in the saved program" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    const lib =
+        \\#![feature(lang_items,intrinsics)]
+        \\#[lang="panic_location"] pub struct Location<'a> {filename:&'a str,pub line:u32,pub col:u32}
+        \\#[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;
+        \\#[track_caller] pub fn here()->i32 {caller_location().line as i32}
+        \\#[lang="unsize"] pub trait Unsize<T:?Sized> {}
+        \\#[lang="coerce_unsized"] pub trait CoerceUnsized<T> {}
+        \\impl<'a,T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<&'a U> for &'a T {}
+        \\pub fn object(f:&dyn Fn(i32)->i32)->i32 {f(1)}
+        \\pub fn apply(x:i32)->i32 {let f:fn()->i32=here; object(&move |y| x ^ y) ^ f()}
+        \\
+    ;
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "app/src/main.rs",
+        .data = "fn main() {} fn start(x:i32)->i32 {app::apply(x) ^ app::value()}",
+    });
+    for ([_]S{ "7", "7", "9", "7" }, 0..) |value, i| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "app/src/lib.rs",
+            .data = try fmt.allocPrint(a, "{s}pub fn value()->i32 {{{s}}}", .{ lib, value }),
+        });
+        const whole = try rig.run(a, false, true);
+        const again = try rig.run(a, true, true);
+        errdefer debug.print("step {d} {s}\n{s}{s}", .{ i, again.walked orelse "followed", whole.text, again.text });
+        try t.expect(!whole.faults and !again.faults);
+        try t.expectEqualSlices(u8, whole.code, again.code);
+        try t.expectEqualStrings(whole.data, again.data);
+        if (i != 0) try t.expect(again.walked == null);
+        if (i <= 1) try t.expectEqual(0, again.bodies_without_rows);
     }
 }

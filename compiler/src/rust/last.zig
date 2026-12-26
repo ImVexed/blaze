@@ -36,6 +36,7 @@ const past = @import("code/past.zig");
 /// No number of a need or a datum that the body does not name.
 const unknown = math.maxInt(u32);
 pub const no_row = math.maxInt(u32);
+const last_instance = math.maxInt(@FieldType(record.From.Held, "row"));
 const renumber = @import("mono/renumber.zig");
 const Map = renumber.Map;
 
@@ -52,7 +53,8 @@ pub const Program = struct {
     definitions: definitions.Definitions,
     /// By function, the name of the kept instance, or zero for one that is in `rest`.
     called: []const u128,
-    /// By function, its row in the first file, or `no_row`.
+    /// By function, its row in the first file, or a number above `last_instance`
+    /// for an original body in `rest`. A changed or unknown body has `no_row`.
     rows: []const u32,
     /// By function, what the program says beside the instance.
     attrs: []const Attrs,
@@ -226,6 +228,9 @@ pub fn capture(k: *Kept, a: A, p: *const mono.Product, rewritten: [2]bool) !?Pro
         h.update(name);
         h.update("\x00");
     }
+    // The native file can also name bodies made by the walk itself. Their
+    // instructions, including the original numbers, must agree across walks.
+    ssa.digest.add(&h, rest.items);
     var id: Key = undefined;
     h.final(&id);
     return .{
@@ -292,6 +297,18 @@ pub fn locateRows(k: *const Kept, a: A, p: *Program, rows: ?[]const u32) !void {
                 no_row;
         }
     }
+    // A follow retains these numbers through renumbering. Grown.functions
+    // clears the row of every body that it makes, including replacements.
+    var rest: usize = 0;
+    for (p.called, out, 0..) |name, *row, i| {
+        if (name != 0) continue;
+        defer rest += 1;
+        if (k.followed == null) {
+            if (p.rest[rest].machine == null and i < no_row - last_instance - 1) {
+                row.* = no_row - 1 - @as(u32, @intCast(i));
+            }
+        } else if (p.rows[i] > last_instance) row.* = p.rows[i];
+    }
     p.rows = out;
 }
 
@@ -335,6 +352,11 @@ pub fn standingIn(
     for ([_][]const u32{ linked.replaced, if (new == null) linked.moved else &.{} }) |list| {
         for (list) |i| {
             rows[i] = no_row;
+        }
+    }
+    if (next) |program| {
+        for (program.rows, rows) |row, *to| {
+            if (row > last_instance and row != no_row) to.* = row;
         }
     }
     return .{ .file = file, .rows = rows };
@@ -1096,6 +1118,7 @@ pub const Follow = struct {
                 m.body(to) catch return e.wrong.store(.names, .monotonic);
             }
             if (!other) e.standing[i] = @intCast(from.at);
+            if (from.kind == .rest and e.p.rows[i] > last_instance) e.standing[i] = e.p.rows[i];
         }
     };
 };
