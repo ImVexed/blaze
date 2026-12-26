@@ -5,6 +5,7 @@ const gpa = std.testing.allocator;
 const gc = @import("../gc.zig");
 const debug = std.debug;
 const heap = std.heap;
+const Io = std.Io;
 
 fn gcEntry(index: u16) gc.Entry {
     var key: [32]u8 = @splat(0);
@@ -238,7 +239,7 @@ test "env.index generations branch rollback and integrity" {
         time.* = support.elapsed(tick);
     }
     debug.print("env.index warm median rollback {d} ns\n", .{support.median(&times)});
-    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try store.indexPath(first), .data = empty });
+    try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try store.indexPath(first), .data = empty });
     try t.expectError(error.DigestMismatch, store.rollback());
     try t.expectEqual(third.id, (try store.current()).?.id);
 }
@@ -278,7 +279,7 @@ test "env.index project pin and shell delta" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = "[blaze]\ngeneration='stable'\n" });
     for ([_]env_index.Shell{ .zsh, .bash, .fish }) |shell| {
         var buffer: [1024]u8 = undefined;
-        var out = std.Io.Writer.fixed(&buffer);
+        var out = Io.Writer.fixed(&buffer);
         const start = support.now();
         try env_index.computeEnvDelta(store.root, store, shell, &out);
         debug.print("{s} delta {d} ns\n", .{ @tagName(shell), support.elapsed(start) });
@@ -306,14 +307,25 @@ test "store gc: a recent update keeps the base of its program" {
     const cold = [_][]const u8{ "00", "00-program" };
     const warm = [_][]const u8{ "01", "01-since", "01-program" };
     const sizes = [_]usize{ 5, 1, 12, 1, 1 };
+    // Publish both sets at the same timestamp, ahead of the process clock.
+    const written: Io.Timestamp = .{
+        .nanoseconds = Io.Clock.real.now(io).nanoseconds + std.time.ns_per_s,
+    };
     for (cold ++ warm, sizes) |name, count| {
         const file = try dir.createFile(io, name, .{});
         defer file.close(io);
         try file.setLength(io, count * unit);
+        try dir.setTimestamps(io, name, .{
+            .access_timestamp = .{ .new = written },
+            .modify_timestamp = .{ .new = written },
+        });
     }
     // A build touched only the update. Its base is the largest file in the store.
-    const used = std.Io.Clock.real.now(io).nanoseconds + std.time.ns_per_s;
+    const before = try dir.statFile(io, "01-since", .{});
+    const used = @max(before.mtime.nanoseconds, before.ctime.nanoseconds) + std.time.ns_per_s;
     try dir.setTimestamps(io, "01-since", .{ .access_timestamp = .{ .new = .{ .nanoseconds = used } } });
+    const after = try dir.statFile(io, "01-since", .{});
+    try t.expect(after.atime.?.toSeconds() > @max(after.mtime.toSeconds(), after.ctime.toSeconds()));
     const cfg: gc.Config = .{ .max_bytes = 20 * unit, .reserve_free = 0, .min_age_secs = 0 };
     const preview = try gc.run(a, io, root, cfg, .dry_run);
     const sweep = try gc.run(a, io, root, cfg, .live);
