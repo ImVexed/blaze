@@ -861,6 +861,7 @@ const Rig = struct {
             const back: @import("../rust/mono/renumber.zig").Map = .{
                 .numbers = both.lasting,
                 .pieces = &.{},
+                .wanted = &.{},
                 .places = &.{},
                 .askers = &.{},
                 .ends = @splat(0),
@@ -1313,6 +1314,10 @@ test "rust.reuse a build follows the last program" {
         .{ .lib = .{ .a = "read(&One(x))", .rest = by_trait }, .grown = true },
         .{ .lib = .{ .a = "read(&One(x))", .rest = by_type }, .grown = true },
         .{ .lib = .{ .a = "read(&One(x))", .rest = by_trait }, .grown = true },
+        .{ .grown = true },
+        // A static containing the address of a closure.
+        .{ .lib = .{ .a = "static CALL:fn(i32)->i32=|y| both(y,1); CALL(x)" }, .grown = true },
+        .{ .lib = .{ .a = "static CALL:fn(i32)->i32=|y| both(y,2); CALL(x)" }, .grown = true },
         .{ .grown = true },
         // A static in a body, and the other static that its initializer asks for.
         .{ .lib = .{ .a = "static DATA:i32=3; static SITE:&i32=&DATA; both(x, *SITE)" }, .grown = true },
@@ -1796,6 +1801,8 @@ test "rust.reuse a build that follows any edits makes the program of a build fro
             .{ .items = "pub static TWO:i32=6; pub static ONE:i32=5;", .asks = "both(ONE, TWO)" },
             .{ .items = "pub static ONE:i32=7; pub static TWO:&i32=&ONE;", .asks = "both(ONE, *TWO)" },
             .{ .items = "pub static ONE:i32=7;", .asks = "ONE" },
+            .{ .asks = "{ static CALL:fn(i32)->i32=|y| both(y,1); CALL(x) }" },
+            .{ .asks = "{ static CALL:fn(i32)->i32=|y| both(y,2); CALL(x) }" },
             .{ .asks = "{ static DATA:i32=3; static SITE:&i32=&DATA; both(x, *SITE) }" },
             .{ .asks = "{ static DATA:i32=7; static SITE:&i32=&DATA; both(x, *SITE) }" },
             .{ .items = "#[thread_local] pub static ONE:i32=7;", .asks = "ONE" },

@@ -48,6 +48,7 @@ fn address(x: Area, at: *u32, p: ssa.DataPointer, object: *u32) error{Gone}!void
 pub const Map = struct {
     numbers: ssa.Numbers,
     pieces: []const u32,
+    wanted: []const u32,
     /// By old number of a piece.
     places: []const u32,
     /// By new number of a function, the one that asked first, or its own.
@@ -71,6 +72,7 @@ pub const Map = struct {
                 .globals = try areaOf(a, all, notes.pieces, r.places, notes.first[1], true),
             },
             .pieces = try a.dupe(u32, r.numbers[@backingInt(Kind.piece)]),
+            .wanted = try a.dupe(u32, r.numbers[@backingInt(Kind.wanted)]),
             .places = try a.dupe(u32, r.places),
             .askers = try a.dupe(u32, askers),
             .ends = r.ends,

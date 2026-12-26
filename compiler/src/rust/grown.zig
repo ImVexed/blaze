@@ -98,7 +98,7 @@ const Grown = struct {
             mem.writeInt(u32, out.module.globals.items[x.offset + l.at[1] ..][0..4], x.column, .little);
         }
         g.notes.pieces = try g.withoutStale(&out.module);
-        const available = try l.parts.retire(g.a, &f.k.stale_pieces, g.notes.homes);
+        const available = try l.parts.retire(g.a, &f.k.stale_data, g.notes.homes);
         g.past = .{
             .a = g.scratch,
             .namer = last.namer(f.k),
@@ -264,9 +264,10 @@ const Grown = struct {
     /// What only a walk of the whole program can give a place to.
     fn check(g: *Grown, map: *const Map) !void {
         const l = g.l;
-        // An unchanged function or another part can still reach a table by its old number.
-        for (g.past.names.retired) |piece| {
-            if (map.pieces[piece] != gone) return g.refuse("the program still needs changed data");
+        // An unchanged function or another part can still reach data by its old number.
+        for (g.past.names.retired) |event| {
+            const numbers = if (event.kind == .wanted) map.wanted else map.pieces;
+            if (numbers[event.at] != gone) return g.refuse("the program still needs changed data");
         }
         const module = &g.q.out.module;
         const old = l.module.extern_syms.items.len;

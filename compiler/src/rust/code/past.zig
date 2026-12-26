@@ -15,6 +15,7 @@ const Map = @import("../map.zig").Map;
 const Kind = requests.Kind;
 const Notes = requests.Notes;
 const Piece = ssa.Module.Piece;
+const math = std.math;
 const Target = @FieldType(ssa.DataPointer, "target");
 
 /// What a function is made for.
@@ -201,33 +202,43 @@ pub const Names = struct {
     threads: []const u128,
     wanted: []const Wanted,
     tables: []const Table,
-    /// No old reference to one of these pieces may survive.
-    retired: []const u32 = &.{},
+    /// No old reference to one of these pieces or addresses may survive.
+    retired: []const requests.Event = &.{},
 
     pub const Function = struct { name: u128, number: u32 };
     pub const Wanted = struct { name: u128, to: Target };
     pub const Table = struct { name: u128, piece: u32 };
 
     /// Keep the old numbers for the replay, but give new requests new places.
-    pub fn retire(x: *const Names, a: A, stale: *const Map(u32, void), homes: []const u32) A.Error!Names {
+    pub fn retire(x: *const Names, a: A, stale: *const Map(requests.Event, void), homes: []const u32) A.Error!Names {
         if (stale.count() == 0) return x.*;
         var out = x.*;
-        var retired: std.ArrayList(u32) = .empty;
+        var retired: std.ArrayList(requests.Event) = .empty;
         try retired.appendSlice(a, x.retired);
         const tables = try a.dupe(Table, x.tables);
         for (tables) |*t| {
-            if (!stale.contains(t.piece)) continue;
+            const key: requests.Event = .{ .kind = .piece, .at = math.cast(u29, t.piece) orelse continue };
+            if (!stale.contains(key)) continue;
             t.name = 0;
-            try retired.append(a, t.piece);
+            try retired.append(a, key);
         }
         out.tables = tables;
         const statics = try a.dupe(u128, x.statics);
         for (statics, homes) |*name, piece| {
-            if (!stale.contains(piece)) continue;
+            const key: requests.Event = .{ .kind = .piece, .at = math.cast(u29, piece) orelse continue };
+            if (!stale.contains(key)) continue;
             name.* = 0;
-            try retired.append(a, piece);
+            try retired.append(a, key);
         }
         out.statics = statics;
+        const wanted = try a.dupe(Wanted, x.wanted);
+        for (wanted, 0..) |*item, i| {
+            const key: requests.Event = .{ .kind = .wanted, .at = math.cast(u29, i) orelse continue };
+            if (!stale.contains(key)) continue;
+            item.name = 0;
+            try retired.append(a, key);
+        }
+        out.wanted = wanted;
         out.retired = retired.items;
         return out;
     }
@@ -273,10 +284,10 @@ pub const Names = struct {
 /// Finds numbers by names.
 const Index = struct {
     slots: []u32 = &.{},
-    const none = std.math.maxInt(u32);
+    const none = math.maxInt(u32);
 
     fn init(a: A, n: usize) A.Error!Index {
-        const slots = try a.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(16, 2 * n)));
+        const slots = try a.alloc(u32, math.ceilPowerOfTwoAssert(usize, @max(16, 2 * n)));
         @memset(slots, none);
         return .{ .slots = slots };
     }

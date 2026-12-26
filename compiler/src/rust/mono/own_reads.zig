@@ -3,6 +3,7 @@
 //! knows whether an edit reaches them.
 const std = @import("std");
 const reads = @import("../types/reads.zig");
+const Event = @import("../code/requests.zig").Event;
 const record = @import("record.zig");
 const Def = @import("../ids.zig").Def;
 const Map = @import("../map.zig").Map;
@@ -48,15 +49,27 @@ pub const OwnReads = struct {
     }
 
     /// An initializer can put several statics in the program. Each depends on the whole request.
-    pub fn pieces(own: *OwnReads, by_piece: *Map(u32, reads.Ref), list: []const u32) A.Error!void {
+    pub fn pieces(own: *OwnReads, data: *Map(Event, reads.Ref), list: []const u32) A.Error!void {
         const ref = own.r.close();
-        for (list) |piece| try own.add(by_piece, piece, ref);
+        for (list) |piece| try own.add(data, .piece, piece, ref);
     }
 
-    fn add(own: *OwnReads, by_piece: *Map(u32, reads.Ref), piece: u32, ref: reads.Ref) A.Error!void {
+    /// The program asks for a function address after it has placed the data that names it.
+    pub fn wanted(own: *OwnReads, data: *Map(Event, reads.Ref), number: u32) A.Error!void {
+        try own.add(data, .wanted, number, own.r.close());
+    }
+
+    fn add(
+        own: *OwnReads,
+        data: *Map(Event, reads.Ref),
+        kind: @FieldType(Event, "kind"),
+        number: u32,
+        ref: reads.Ref,
+    ) A.Error!void {
         const r = own.r;
         if (ref == reads.Ref.none) return;
-        const entry = try by_piece.getOrPutValue(own.a, piece, ref);
+        const at = std.math.cast(u29, number) orelse return own.asked.put(own.a, ref, {});
+        const entry = try data.getOrPutValue(own.a, .{ .kind = kind, .at = at }, ref);
         if (entry.value_ptr.* == ref) return;
         r.open();
         r.touch(entry.value_ptr.*);

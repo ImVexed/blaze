@@ -2027,24 +2027,22 @@ pub const Queue = struct {
     /// Demands the functions that newly placed memory points at. A record names that memory, so the body that
     /// happened to place it does not ask for them.
     pub fn placed(self: *Queue, depth: u32) anyerror!void {
+        try self.placeAddresses(depth, null);
+    }
+
+    fn placeAddresses(self: *Queue, depth: u32, own: ?*OwnReads) anyerror!void {
         const asks = self.mute();
         defer self.asks = asks;
         const log = &self.pool.log;
         try log.act(.settle);
         while (self.pool.wanted.pop()) |item| {
             const mark = log.open();
+            if (own) |o| o.r.open();
             try self.demand(item.function, depth);
             try self.addressed(item.function, depth);
             try log.end(mark, .wanted, item.number);
+            if (own) |o| try o.wanted(self.out.kept.?.data_reads, item.number);
         }
-    }
-
-    /// The same for an instance, which does not say what those functions are.
-    fn placedFor(self: *Queue, depth: u32) !void {
-        const own = if (self.pool.wanted.items.len > 0) self.own else null;
-        if (own) |o| o.r.open();
-        try self.placed(depth);
-        if (own) |o| try o.part();
     }
 
     pub fn hold(self: *Queue, lit: @FieldType(@FieldType(cfg.Constant, "value"), "bytes")) !void {
@@ -2331,7 +2329,7 @@ pub const Queue = struct {
             own.own = .made;
         }
         own.kept = from != null and own.code != null;
-        try self.placedFor(job.depth + 1);
+        try self.placeAddresses(job.depth + 1, self.own);
         self.workOf(i).linked = own;
         return true;
     }
@@ -2339,7 +2337,7 @@ pub const Queue = struct {
     /// Where a static has no piece of its own, only a walk can replace it.
     fn staticReads(self: *Queue, own: *OwnReads, d: Def, added: []const u32) !void {
         const Notes = requests.Notes;
-        const pieces = self.out.kept.?.piece_reads;
+        const pieces = self.out.kept.?.data_reads;
         if (added.len != 0) {
             if (mem.findScalar(u32, added, Notes.none) != null) return own.part();
             return own.pieces(pieces, added);
@@ -2376,7 +2374,7 @@ pub const Queue = struct {
             const number = try self.provide(need, job.depth);
             if (own) |o| {
                 const added = log.homes.items[homes..];
-                const separate = self.out.kept.?.piece_reads;
+                const separate = self.out.kept.?.data_reads;
                 if (need == .table and number != null and added.len == 0) {
                     const piece = self.pool.pieces.get(.{ .offset = number.?.number, .global = 0 }).?;
                     try o.pieces(separate, &.{piece});

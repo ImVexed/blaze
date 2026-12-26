@@ -576,7 +576,7 @@ pub const Follow = struct {
         var timer = @import("../accel/platform.zig").Timer.start();
         if (!f.starts()) return "the program starts with another function";
         // The first file can still have the reads of a piece that the second file dropped.
-        for (f.l.parts.retired) |piece| _ = f.k.stale_pieces.remove(piece);
+        for (f.l.parts.retired) |event| _ = f.k.stale_data.remove(event);
         if (try f.choose()) |why| return why;
         timer.lap("last choose");
         if (try f.remember()) |why| return why;
@@ -586,7 +586,7 @@ pub const Follow = struct {
         if (others == .refused) return others.refused;
         timer.lap("last remake");
         // A declaration can limit what a function does, and only a function that is made again is asked for that.
-        if (others == .same and !f.declared and f.k.stale_pieces.count() == 0 and try f.locate(true) == null) {
+        if (others == .same and !f.declared and f.k.stale_data.count() == 0 and try f.locate(true) == null) {
             timer.lap("last locate");
             for (f.others.items) |*x| try f.link(x);
             const why = try f.finish(f.l) orelse {
@@ -640,17 +640,17 @@ pub const Follow = struct {
 
     /// The instructions still hold, but they must ask for the new addresses when linked.
     fn needsData(f: *const Follow, i: usize) bool {
-        const stale = &f.k.stale_pieces;
+        const stale = &f.k.stale_data;
         if (stale.count() == 0 or f.l.notes == .none) return false;
         const notes = &f.l.notes.notes;
         const range = notes.bodies[i];
         for (notes.events[range.start..][0..range.len]) |e| {
-            const piece = switch (e.kind) {
-                .piece => e.at,
-                .static => notes.homes[e.at],
+            const key: @TypeOf(e) = switch (e.kind) {
+                .piece, .wanted => e,
+                .static => .{ .kind = .piece, .at = math.cast(u29, notes.homes[e.at]) orelse continue },
                 else => continue,
             };
-            if (stale.contains(piece)) return true;
+            if (stale.contains(key)) return true;
         }
         return false;
     }
