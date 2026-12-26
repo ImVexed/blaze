@@ -171,7 +171,7 @@ pub const Shelf = struct {
         const n = p.kept.choice();
         var timer = @import("../accel/platform.zig").Timer.start();
         const rewritten: [2]bool = .{ n == 0, n != null };
-        var program = if (builtin.os.tag == .windows)
+        var program: ?Program = if (builtin.os.tag == .windows)
             null
         else if (p.kept.followed == null)
             try last.capture(p.kept, room, made, rewritten)
