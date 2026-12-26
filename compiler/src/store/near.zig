@@ -45,7 +45,8 @@ pub const Near = struct {
     pub fn bytes(s: Near) []const u8 {
         const from = s.before();
         const width: usize = if (s.far == wide) 4 else 2;
-        return std.mem.sliceAsBytes((s.whole() - from)[0..from]).ptr[0 .. from * 4 + s.n * width];
+        const begin: [*]const u8 = @ptrCast(s.whole() - from);
+        return begin[0 .. from * 4 + s.n * width];
     }
 
     /// How many words stand before the address.
@@ -191,6 +192,10 @@ test "store.near every number is the one that was given" {
             });
             try t.expectEqual(16, @sizeOf(Near));
             try t.expectEqual(n, s.len());
+            if (s.far == Near.wide) {
+                try t.expectEqual(@intFromPtr(s.past), @intFromPtr(s.bytes().ptr));
+                try t.expectEqualSlices(u8, std.mem.sliceAsBytes(list[0..n]), s.bytes());
+            }
             for (list[0..n], 0..) |x, i| try t.expectEqual(x, s.at(i));
         }
     }
