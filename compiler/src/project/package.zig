@@ -69,12 +69,24 @@ pub const Ready = struct {
     keys: []const session.Key,
 
     pub fn of(a: A, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Ready {
+        var observed: graph.Observed = undefined;
+        return withTargets(a, cache, scripts, o, &observed);
+    }
+
+    /// Only the check that plans these targets can use their current stats.
+    /// A Ready can outlive that check, so it must not retain them.
+    pub fn withTargets(a: A, cache: *graph.Cache, scripts: ?Scripts, o: Options, observed: *graph.Observed) !Ready {
         const start = now();
         const meter = Meter.start(.thread);
+        observed.* = .{ .a = a };
         const units = if (o.file) |name|
             try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)})
-        else
-            try graph.plan(a, cache, o.dir, o.graph);
+        else blk: {
+            const previous = cache.observed;
+            cache.observed = observed;
+            defer cache.observed = previous;
+            break :blk try graph.plan(a, cache, o.dir, o.graph);
+        };
         if (units.len == 0) return error.NoTargets;
         const requested = switch (o.goal) {
             .main => if (o.file != null)
@@ -96,7 +108,10 @@ pub const Ready = struct {
         } else requested;
         if (o.goal == .targets) {
             // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
-            plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
+            plan.printed = .{
+                .dir = if (o.file == null) observed.workspace orelse try graph.workspaceDir(a, cache, o.dir) else o.dir,
+                .as = "",
+            };
         }
         // A crate without its script's output is built, and `missingOutput` says so.
         plan.scoring = true;

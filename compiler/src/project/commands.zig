@@ -542,7 +542,8 @@ fn openQueries(
         .rust_version = how.rust_version,
     };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
-    const planned = project.Ready.of(a, &cache, from, project_options);
+    var targets: graph.Observed = undefined;
+    const planned = project.Ready.withTargets(a, &cache, from, project_options, &targets);
     if (cache.note.len != 0) try messages.print("{s}\n", .{cache.note});
     var ready: project.Ready = planned catch |err| switch (err) {
         error.BuildScriptInBlaze2027 => {
@@ -567,7 +568,7 @@ fn openQueries(
             try project.fetchMissing(a, io, dir, options, messages);
             cache = try project.registry(a, io, null);
             cache.configure_registry = project.configureRegistry;
-            break :blk try .of(a, &cache, from, project_options);
+            break :blk try .withTargets(a, &cache, from, project_options, &targets);
         },
         else => return err,
     };
@@ -597,9 +598,13 @@ fn openQueries(
             const record = try a.create(Settled);
             const by = try @import("../store/artifact_cache.zig").compilerId(io);
             record.* = .of(io, home, below.key, by, &ready, dir, file, build_of);
-            const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.reader(io), .{
-                .pool = workers,
-            })) {
+            const compared: ?Settled.Compared = switch (try record.afterPlan(
+                a,
+                corpus,
+                ready.reader(io),
+                .{ .pool = workers },
+                targets.files,
+            )) {
                 .yes => |x| reuse: {
                     if (how.tests and
                         how.from == .built and

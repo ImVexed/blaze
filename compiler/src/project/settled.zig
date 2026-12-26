@@ -207,6 +207,18 @@ pub const Settled = struct {
     /// Whether the check with this key found nothing, and none of its files changed since, or only sources. `corpus`
     /// has the outputs of the library's scripts, and `reader` reads the sources of the package.
     pub fn holds(s: *Settled, a: A, corpus: S, reader: files.Reader, team: Team) !Held {
+        return s.afterPlan(a, corpus, reader, team, .empty);
+    }
+
+    /// The target stats must come from this invocation, never a saved plan.
+    pub fn afterPlan(
+        s: *Settled,
+        a: A,
+        corpus: S,
+        reader: files.Reader,
+        team: Team,
+        observed: StringHashMapUnmanaged(Io.File.Stat),
+    ) !Held {
         const bytes = try publication.read(s.io, Io.Dir.cwd(), try s.path(a), a, .@"1") orelse
             return s.no("there is no record", "");
         if (bytes.len < @sizeOf(Head)) return s.no("the record is damaged", "");
@@ -239,6 +251,9 @@ pub const Settled = struct {
         }
         const rows, const looks = .{ all[0..n], all_looks[0..n] };
         if (at != bytes.len) return error.CorruptCheckRecord;
+        for (looks) |*x| {
+            if (observed.get(x.file)) |stat| x.compared = meta.eql(x.is, @as(?Identity, .of(stat)));
+        }
         try files.Witness.compare(a, s.io, looks, team);
         try s.known.ensureTotalCapacity(a, @intCast(rows.len));
         for (rows) |row| s.known.putAssumeCapacity(row.file, row.row);
@@ -481,6 +496,17 @@ pub const Settled = struct {
     }
 };
 
+const TargetStats = struct {
+    threadlocal var count: usize = 0;
+
+    fn stat(ctx: ?*anyopaque, dir: Io.Dir, file: S, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+        const info = try std.testing.io.vtable.dirStatFile(ctx, dir, file, options);
+        const name = fs.path.basename(file);
+        if (mem.eql(u8, name, "lib.rs") or mem.eql(u8, name, "main.rs")) count += 1;
+        return info;
+    }
+};
+
 test "rust.check a package is settled until a file that its check read or missed changes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -578,12 +604,28 @@ test "rust.check a package is settled until a file that its check read or missed
         try record.keep(a, uses, &witness, try opened.made(a), null);
         if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
-        cache = try project.registry(a, t.io, null);
+        var table = t.io.vtable.*;
+        table.dirStatFile = TargetStats.stat;
+        var counted = t.io;
+        counted.vtable = &table;
+        TargetStats.count = 0;
+        cache = try project.registry(a, counted, null);
         // It has no store.
         const corpus = root;
-        const after: project.Ready = try .of(a, &cache, null, o);
-        var now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null, "");
-        try t.expectEqual(case.settled, try now.holds(a, corpus, after.reader(t.io), .{}) == .yes);
+        var targets: @import("../rust/package/mod.zig").Observed = undefined;
+        const after: project.Ready = try .withTargets(a, &cache, null, o, &targets);
+        var now: Settled = .of(counted, root, @splat(case.base), @splat(0), &after, dir, null, "");
+        try t.expectEqual(
+            case.settled,
+            try now.afterPlan(a, corpus, after.reader(counted), .{}, targets.files) == .yes,
+        );
+        // One successful stat of each target, from discovery through validation.
+        if (i == 0) {
+            try t.expectEqual(@as(usize, 2), TargetStats.count);
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = "mod part; pub fn g() {}" });
+            try t.expect(try now.holds(a, corpus, after.reader(counted), .{}) != .yes);
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = "mod part; pub fn f() {}" });
+        }
         if (!case.settled) continue;
         try t.expectEqual(record.unchecked_lints, now.unchecked_lints);
         // Every byte counts, and so does every length of a write that stopped early.

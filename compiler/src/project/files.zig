@@ -284,7 +284,7 @@ pub const Witness = struct {
         return std.meta.eql(look(io, file) catch return false, is);
     }
 
-    pub const Known = struct { file: S, is: ?Identity, changed: bool = false };
+    pub const Known = struct { file: S, is: ?Identity, compared: bool = false, changed: bool = false };
 
     /// Marks what changed in `all`. A directory with several of them is read once, instead of a look at each. That also
     /// tells which directories in it are missing, and so all files that were looked for in those.
@@ -410,6 +410,7 @@ pub const Witness = struct {
             var at = dir.first;
             while (at != none) : (at = x.next[at]) {
                 const row = &x.all[at];
+                if (row.compared) continue;
                 switch (x.seen[at]) {
                     .same => continue,
                     .not => if ((dir.read or gone) and row.is == null) continue,

@@ -9,6 +9,8 @@ const Io = std.Io;
 const Table = toml.Table;
 const fmt = std.fmt;
 const mem = std.mem;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const fs = std.fs;
 
 const build_name = "build";
 const Targets = std.ArrayList(m.Target);
@@ -18,6 +20,18 @@ pub fn discover(a: A, io: Io, src: S, p: m.Package) ![]const m.Target {
 }
 
 pub fn discoverTables(a: A, io: Io, tables: []const Table, p: m.Package) ![]const m.Target {
+    return discoverWith(a, io, tables, p, null);
+}
+
+/// One package plan owns these observations, including the stats from
+/// discovering its targets. A later plan must look again.
+pub const Observed = struct {
+    a: A,
+    workspace: ?S = null,
+    files: StringHashMapUnmanaged(Io.File.Stat) = .empty,
+};
+
+pub fn discoverWith(a: A, io: Io, tables: []const Table, p: m.Package, seen: ?*Observed) ![]const m.Target {
     var package: ?Table = null;
     var lib: ?Table = null;
     var bin_count: usize = 0;
@@ -36,7 +50,7 @@ pub fn discoverTables(a: A, io: Io, tables: []const Table, p: m.Package) ![]cons
     const pkg = package orelse return error.MissingPackage;
     const dir = try Io.Dir.cwd().openDir(io, p.dir, .{});
     defer dir.close(io);
-    const source: Source = .{ .a = a, .io = io, .dir = dir, .package = p };
+    const source: Source = .{ .a = a, .io = io, .dir = dir, .package = p, .seen = seen };
     var out: Targets = .empty;
     if (try source.script(pkg)) |script| try out.append(a, script);
     const first = out.items.len;
@@ -172,7 +186,7 @@ fn requirements(t: Table) ![]const S {
 /// Target paths use `/` on every system, so a written path and a discovered one
 /// for the same file are equal.
 fn manifestPath(a: A, path: S) !S {
-    return std.fs.path.resolvePosix(a, &.{try @import("../paths.zig").slashed(a, path)});
+    return fs.path.resolvePosix(a, &.{try @import("../paths.zig").slashed(a, path)});
 }
 
 const Source = struct {
@@ -180,14 +194,23 @@ const Source = struct {
     dir: Io.Dir,
     io: Io,
     package: m.Package,
+    seen: ?*Observed = null,
 
     fn file(self: Source, path: S) !bool {
         if (mem.indexOfScalar(u8, path, 0) != null) return error.InvalidTargetPath;
+        const capture = if (fs.path.isAbsolute(path)) null else self.seen;
+        const key = if (capture) |seen|
+            try fs.path.join(seen.a, &.{ self.package.dir, path })
+        else
+            "";
+        if (capture) |seen| if (seen.files.contains(key)) return true;
         const stat = self.dir.statFile(self.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
-        return stat.kind == .file;
+        if (stat.kind != .file) return false;
+        if (capture) |seen| try seen.files.put(seen.a, key, stat);
+        return true;
     }
 
     /// The file that `stem` names with one of the extensions of a source file.
@@ -218,7 +241,7 @@ const Source = struct {
             if (!try self.file("build.rs")) return null;
             break :blk "build.rs";
         };
-        const name = try fmt.allocPrint(self.a, "build-script-{s}", .{std.fs.path.stem(path)});
+        const name = try fmt.allocPrint(self.a, "build-script-{s}", .{fs.path.stem(path)});
         return .{ .name = name, .kind = .build, .path = path };
     }
 
@@ -285,7 +308,7 @@ const Source = struct {
                         if (mem.endsWith(u8, entry.name, ext)) break;
                     } else continue;
                     const path = try fmt.allocPrint(self.a, folder ++ "/{s}", .{entry.name});
-                    break :blk .{ .kind = kind, .name = std.fs.path.stem(path), .path = path };
+                    break :blk .{ .kind = kind, .name = fs.path.stem(path), .path = path };
                 },
                 .directory => blk: {
                     const path = try self.default(try fmt.allocPrint(
@@ -310,13 +333,13 @@ const Source = struct {
         comptime kind: @FieldType(m.Target, "kind"),
     ) !void {
         const first = out.items.len;
-        var inferred: std.StringHashMapUnmanaged(?S) = .empty;
+        var inferred: StringHashMapUnmanaged(?S) = .empty;
         for (candidates) |candidate| {
             const entry = try inferred.getOrPut(self.a, candidate.name);
             entry.value_ptr.* = if (entry.found_existing) null else candidate.path;
         }
-        var names: std.StringHashMapUnmanaged(void) = .empty;
-        var paths: std.StringHashMapUnmanaged(void) = .empty;
+        var names: StringHashMapUnmanaged(void) = .empty;
+        var paths: StringHashMapUnmanaged(void) = .empty;
         for (tables) |t| {
             if (!t.is(@tagName(kind))) continue;
             const name = t.get("name") orelse return error.MissingBinaryName;

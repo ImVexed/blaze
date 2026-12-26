@@ -50,7 +50,10 @@ test {
 /// The day the scored crates were downloaded, and with them every version that they needed then.
 pub const corpus_date = "2026-12-22T00:00:00Z";
 
+pub const Observed = @import("targets.zig").Observed;
+
 pub const Cache = struct {
+    observed: ?*Observed = null,
     a: A,
     io: Io,
     index_dir: S,
@@ -125,7 +128,7 @@ pub const Cache = struct {
         while (roots.next()) |root| {
             if (!ws.within(root.*, dir)) continue;
             if (c.git_sources.get(dir)) |p| return p;
-            var p = try ws.singleBelow(c.a, c.io, dir, root.*);
+            var p = try ws.oneObserved(c.a, c.io, dir, root.*, c.observed);
             p.overflowing = .capped;
             try no_script.check(c, p.dir, p.edition, p.targets);
             try c.git_sources.put(c.a, p.dir, p);
@@ -133,7 +136,7 @@ pub const Cache = struct {
         }
         if (c.sources.get(dir)) |p| return p;
         const key = try c.a.dupe(u8, dir);
-        const p = ws.single(c.a, c.io, key) catch |err| blk: {
+        const p = ws.oneObserved(c.a, c.io, key, null, c.observed) catch |err| blk: {
             if (err == error.FileNotFound) if (try project.fromOutside(c, key)) |found| break :blk found;
             return err;
         };
@@ -145,7 +148,7 @@ pub const Cache = struct {
     pub fn readPublished(c: *Cache, dir: S) !m.Package {
         if (c.sources.get(dir)) |pkg| return pkg;
         const key = try c.a.dupe(u8, dir);
-        const p = try published(c.a, try ws.single(c.a, c.io, key));
+        const p = try published(c.a, try ws.oneObserved(c.a, c.io, key, null, c.observed));
         try no_script.check(c, p.dir, p.edition, p.targets);
         try c.sources.put(c.a, key, p);
         return p;
@@ -238,7 +241,9 @@ fn published(a: A, p: m.Package) !m.Package {
 }
 
 fn readWorkspace(a: A, c: *Cache, dir: S) !ws.Workspace {
-    if (c.src_dir.len == 0 or !mem.eql(u8, fs.path.dirname(dir) orelse "", c.src_dir)) return ws.read(a, c.io, dir);
+    if (c.src_dir.len == 0 or !mem.eql(u8, fs.path.dirname(dir) orelse "", c.src_dir)) {
+        return ws.readObserved(a, c.io, dir, .defaults, c.observed);
+    }
     // A published root is independent of any workspace enclosing the corpus.
     const roots = try a.alloc(m.Package, 1);
     roots[0] = try c.readPublished(dir);
@@ -346,10 +351,17 @@ fn requestedNodes(a: A, all: []m.Node, roots: []const m.Package) ![]m.Node {
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     c.options = opts;
-    const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
+    const w = if (opts.single_package)
+        try ws.readObserved(a, c.io, dir, .single, c.observed)
+    else
+        try readWorkspace(a, c, dir);
+    if (c.observed) |seen| seen.workspace = w.dir;
     if (c.configure_registry) |configure| try configure(c, w.dir);
     for (w.roots) |p| try no_script.check(c, p.dir, p.edition, p.targets);
-    const members = if (opts.workspace_features) (try ws.readSelected(a, c.io, dir, .all)).roots else w.roots;
+    const members = if (opts.workspace_features)
+        (try ws.readObserved(a, c.io, dir, .all, c.observed)).roots
+    else
+        w.roots;
     const all = try resolve(a, Selection{ .c = c }, .{
         .roots = members,
         .patches = w.patches,

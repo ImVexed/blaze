@@ -70,7 +70,7 @@ const Document = struct {
         return (try manifest.parseTables(a, root.tables, root.dir, root.tables, root.dir)).resolver;
     }
 
-    fn package(d: Document, a: A, io: Io, ws: ?Document) !m.Package {
+    fn package(d: Document, a: A, io: Io, ws: ?Document, seen: ?*targets.Observed) !m.Package {
         var p = try manifest.parseTables(
             a,
             d.tables,
@@ -78,7 +78,7 @@ const Document = struct {
             if (ws) |w| w.tables else null,
             if (ws) |w| w.dir else d.dir,
         );
-        p.targets = try targets.discoverTables(a, io, d.tables, p);
+        p.targets = try targets.discoverWith(a, io, d.tables, p, seen);
         return p;
     }
 
@@ -149,6 +149,10 @@ pub fn single(a: A, io: Io, dir: S) !m.Package {
 }
 
 pub fn singleBelow(a: A, io: Io, dir: S, limit: ?S) !m.Package {
+    return oneObserved(a, io, dir, limit, null);
+}
+
+pub fn oneObserved(a: A, io: Io, dir: S, limit: ?S, seen: ?*targets.Observed) !m.Package {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     // Check explicit targets before discovery probes the file system.
     if (limit) |base| {
@@ -161,7 +165,7 @@ pub fn singleBelow(a: A, io: Io, dir: S, limit: ?S) !m.Package {
     const ws = for (d.tables) |t| {
         if (t.get(workspace_key) != null or t.is(workspace_key)) break try d.workspace(a, io, limit);
     } else null;
-    const p = try d.package(a, io, ws);
+    const p = try d.package(a, io, ws, seen);
     if (limit) |base| {
         for (p.deps) |dep| {
             if (dep.path) |folder| if (!within(base, folder)) return error.OutsideGitCheckout;
@@ -343,18 +347,22 @@ const Selection = enum { defaults, all, single };
 
 /// An explicit member can be the workspace root, even when other packages are the defaults.
 pub fn readSelected(a: A, io: Io, dir: S, selection: Selection) !Workspace {
+    return readObserved(a, io, dir, selection, null);
+}
+
+pub fn readObserved(a: A, io: Io, dir: S, selection: Selection, seen: ?*targets.Observed) !Workspace {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     const ws = try d.workspace(a, io, null);
     const root = ws orelse d;
     return .{
-        .roots = try select(a, io, if (selection == .all) root else d, ws, selection),
+        .roots = try select(a, io, if (selection == .all) root else d, ws, selection, seen),
         .patches = try root.patchSources(a),
         .dir = root.dir,
         .profile = try profile.read(a, root.tables),
     };
 }
 
-fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]const m.Package {
+fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection, seen: ?*targets.Observed) ![]const m.Package {
     const table = d.get(workspace_key);
     if (table) |t| {
         for ([_]S{ "members", "default-members", "exclude" }) |key| {
@@ -367,7 +375,7 @@ fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]con
         (selection == .defaults and d.get(package_key) != null and defaults == null))
     {
         const result = try a.alloc(m.Package, 1);
-        result[0] = try d.package(a, io, ws);
+        result[0] = try d.package(a, io, ws, seen);
         if (ws) |root| {
             if (!eq(root.dir, d.dir)) {
                 result[0].resolver = try root.resolver(a);
@@ -386,7 +394,7 @@ fn select(a: A, io: Io, d: Document, ws: ?Document, selection: Selection) ![]con
         if (!eq(dir, d.dir) and !try holds(a, table.?, d.dir, dir)) continue;
         const member = if (eq(dir, d.dir)) d else try Document.open(a, io, dir);
         if (!eq(dir, d.dir) and member.get(workspace_key) != null) return error.NestedWorkspace;
-        var p = try member.package(a, io, ws);
+        var p = try member.package(a, io, ws, seen);
         p.resolver = resolver;
         try result.append(a, p);
         // In-tree path dependencies become members even when absent from 'members'.
